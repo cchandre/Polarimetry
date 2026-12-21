@@ -102,6 +102,7 @@ class RegistrationOptimizeWorker(QThread):
 
     progress = Signal(int, int, str)
     finished_ok = Signal(object)
+    cancelled = Signal()
     failed = Signal(str)
 
     def __init__(
@@ -138,7 +139,13 @@ class RegistrationOptimizeWorker(QThread):
                 ),
                 should_cancel=lambda: self._cancelled,
             )
+            if self._cancelled:
+                self.cancelled.emit()
+                return
             self.finished_ok.emit(result)
         except Exception as exc:
+            if self._cancelled:
+                self.cancelled.emit()
+                return
             logger.warning("4POLAR registration optimization failed: %s", exc)
             self.failed.emit(str(exc))

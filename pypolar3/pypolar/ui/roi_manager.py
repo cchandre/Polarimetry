@@ -530,8 +530,17 @@ class ROIManager(QDialog):
         )
         if not selected:
             return
+        try:
+            loaded = load_rois_from_file(Path(selected))
+        except Exception as exc:
+            prompt_action(
+                self,
+                f"Could not load ROI file:\n{exc}",
+                ("OK",),
+                title="Load ROIs Failed",
+            )
+            return
         self._record_undo()
-        loaded = load_rois_from_file(Path(selected))
         self._rois.clear()
         self._rois.extend(loaded)
         self.set_rois(self._rois)

@@ -200,6 +200,53 @@ class TestAnalysis(unittest.TestCase):
         self.assertEqual(row[0], "synth")
         self.assertAlmostEqual(float(row[5]), 45.0, delta=1.0)
 
+    def test_s4_is_invariant_to_stick_rotation_and_contour_stats_ignore_nans(self) -> None:
+        # 1. S4 must remain unchanged when stick_rotation is non-zero (e.g. 45 deg)
+        field0, ds0 = self._make_harmonic_stack(
+            rho_true_deg=30.0, s2_true=0.6, s4_true=0.35
+        )
+        field1, ds1 = self._make_harmonic_stack(
+            rho_true_deg=30.0, s2_true=0.6, s4_true=0.35
+        )
+        mask = np.ones((ds0.height, ds0.width), dtype=bool)
+        compute_fields(
+            field0, ds0, mask, method="SHG", polar_dir="counterclockwise", rotation=0.0
+        )
+        compute_fields(
+            field1, ds1, mask, method="SHG", polar_dir="counterclockwise", rotation=45.0
+        )
+        np.testing.assert_allclose(
+            ds1.get_var("S4").values, ds0.get_var("S4").values, atol=1e-6
+        )
+        np.testing.assert_allclose(ds1.get_var("S4").values, 0.35, atol=0.05)
+
+        # 2. Secondary contour statistics must filter NaNs outside the contour band
+        contour_map = np.full((ds0.height, ds0.width), np.nan, dtype=float)
+        contour_map[0, 0] = 20.0
+        contour_map[0, 1] = 20.0
+        field2, ds2 = self._make_harmonic_stack(
+            rho_true_deg=30.0, s2_true=0.6, s4_true=0.35
+        )
+        ds2.xct = np.full((ds2.height, ds2.width), np.nan)
+        ds2.yct = np.full((ds2.height, ds2.width), np.nan)
+        compute_fields(
+            field2,
+            ds2,
+            mask,
+            method="SHG",
+            polar_dir="counterclockwise",
+            edge_contours=contour_map,
+        )
+        roi_map = np.ones((1, ds2.height, ds2.width), dtype=np.int32)
+        row, header = compute_statistics_row(
+            ds2, roi_map, AnalysisParams(method="SHG")
+        )
+        col_map = dict(zip(header, row[8:]))
+        self.assertTrue(np.isfinite(float(col_map["MeanS2_contour"])))
+        self.assertTrue(np.isfinite(float(col_map["MeanS4_contour"])))
+        self.assertTrue(np.isfinite(float(col_map["MeanS_SHG_contour"])))
+        self.assertAlmostEqual(float(col_map["MeanS2_contour"]), 0.6, delta=0.05)
+
 
 if __name__ == "__main__":
     unittest.main()

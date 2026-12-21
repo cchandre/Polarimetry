@@ -68,9 +68,13 @@ from pypolar.io.readers import (
     read_csv,
 )
 from pypolar.io.writers import save_calibration_csv
-from pypolar.plotting.figures import fit_axes_to_image, plot_calibration_results
+from pypolar.plotting.figures import (
+    apply_figure_theme,
+    fit_axes_to_image,
+    plot_calibration_results,
+)
 from pypolar.plotting.toolbar import PyPOLARCanvasWidget
-from pypolar.theme import BG_CARD, BG_WINDOW, BORDER_COLOR, ORANGE, TEXT_PRIMARY
+from pypolar.theme import ORANGE, get_palette
 from pypolar.ui.widgets import (
     IconRegistry,
     ToggleSwitch,
@@ -282,7 +286,6 @@ class CropManagerDialog(QDialog):
             plt.figure(initial_num)
 
     def crop_figures(self) -> None:
-        self.get_axes()
         self.apply_crop_limits()
 
     def resize_plt_windows(self) -> None:
@@ -295,11 +298,14 @@ class CropManagerDialog(QDialog):
         if active_win is None:
             return
         active_size = active_win.size()
+        has_ds = hasattr(self.app, "datastack")
         for mgr in _pylab_helpers.Gcf.get_all_fig_managers():
             title = mgr.get_window_title()
             win = getattr(mgr, "window", None)
-            if win is not None and hasattr(self.app, "datastack") and (
-                self.app.datastack.stem in title or self.crop_all_check.isChecked()
+            if win is not None and (
+                self.crop_all_check.isChecked()
+                or (has_ds and self.app.datastack.stem in title)
+                or self.app.open_mode == "Open figure"
             ):
                 win.resize(active_size)
                 mgr.canvas.draw_idle()
@@ -308,7 +314,6 @@ class CropManagerDialog(QDialog):
     def create_roi_from_crop(self) -> None:
         if not hasattr(self.app, "datastack"):
             return
-        self.get_axes()
         x0, x1, y0, y1 = self.current_limits()
         roix = np.asarray([x0, x1, x1, x0], dtype=float)
         roiy = np.asarray([y1, y1, y0, y0], dtype=float)
@@ -332,6 +337,8 @@ class CropManagerDialog(QDialog):
             "indx": indx,
             "label": (vertices[0][0], vertices[1][0]),
             "vertices": vertices,
+            "shape": "Rectangle",
+            "angle": float(-fig_rot),
             "ILow": self.app.ilow_input.text(),
             "label 1": "",
             "label 2": "",
@@ -407,6 +414,12 @@ class CalibrationWorker(QThread):
         self._cancelled = True
 
     def run(self) -> None:
+        try:
+            self._run_impl()
+        except Exception as exc:
+            self.failed.emit(f"Calibration failed: {exc}")
+
+    def _run_impl(self) -> None:
         disklist = sorted(self._disk_dir.glob("Disk*.mat"))
         stacklist = sorted(self._stack_dir.glob("*.tif*"))
         errors = []
@@ -543,8 +556,8 @@ class CalibrationDialog(QDialog):
         self._worker: Optional[CalibrationWorker] = None
 
         self.setWindowTitle("Calibration for 1PF")
-        self.setMinimumWidth(680)
-        self.resize(700, 460)
+        self.setMinimumWidth(760)
+        self.resize(780, 460)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
@@ -595,6 +608,7 @@ class CalibrationDialog(QDialog):
         self.lowest_spin = QSpinBox(self)
         self.lowest_spin.setRange(1, 500)
         self.lowest_spin.setValue(20)
+        self.lowest_spin.setMinimumWidth(116)
         self.lowest_spin.setEnabled(False)
         self.lowest_spin.valueChanged.connect(self._refresh_lowest_text)
         controls.addWidget(self.lowest_spin)
@@ -603,29 +617,43 @@ class CalibrationDialog(QDialog):
 
         self.btn_start = QPushButton("Start", self)
         self.btn_start.setIcon(app.icons.get("play", color="#FFFFFF", size=18))
-        self.btn_start.setProperty("variant", "primary")
+        self.btn_start.setProperty("variant", "primary-inline")
+        self.btn_start.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_start.clicked.connect(self._on_start_or_cancel)
         controls.addWidget(self.btn_start)
 
         self.btn_load = QPushButton("Load CSV", self)
         self.btn_load.setIcon(app.icons.get("csv_file", size=18))
+        self.btn_load.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_load.clicked.connect(self.load_calibration)
         controls.addWidget(self.btn_load)
 
         self.btn_plot = QPushButton("Plot Lowest", self)
         self.btn_plot.setIcon(app.icons.get("plot_lowest", size=18))
+        self.btn_plot.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_plot.setEnabled(False)
         self.btn_plot.clicked.connect(lambda: self._plot_results(show_all=False))
         controls.addWidget(self.btn_plot)
 
         self.btn_plot_all = QPushButton("Plot All", self)
         self.btn_plot_all.setIcon(app.icons.get("plot_all", size=18))
+        self.btn_plot_all.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_plot_all.setEnabled(False)
         self.btn_plot_all.clicked.connect(lambda: self._plot_results(show_all=True))
         controls.addWidget(self.btn_plot_all)
 
         layout.addLayout(controls)
         apply_uniform_icon_spacing(self)
+        action_buttons = (
+            self.btn_start,
+            self.btn_load,
+            self.btn_plot,
+            self.btn_plot_all,
+        )
+        uniform_w = max(b.sizeHint().width() for b in action_buttons)
+        uniform_h = max(b.sizeHint().height() for b in action_buttons)
+        for btn in action_buttons:
+            btn.setFixedSize(uniform_w, uniform_h)
         self._play_icon = self.btn_start.icon()
         pad_px = max(0, self.btn_start.iconSize().width() - 18)
         self._cancel_icon = pad_icon_right(
@@ -654,8 +682,16 @@ class CalibrationDialog(QDialog):
         self.start_calibration()
 
     def start_calibration(self) -> None:
-        disk_dir = Path(self.disk_folder_edit.text().strip())
-        stack_dir = Path(self.stack_folder_edit.text().strip())
+        disk_text = self.disk_folder_edit.text().strip()
+        stack_text = self.stack_folder_edit.text().strip()
+        if not disk_text or not Path(disk_text).is_dir():
+            self.status_label.setText("ERROR: Please select a valid disk folder.")
+            return
+        if not stack_text or not Path(stack_text).is_dir():
+            self.status_label.setText("ERROR: Please select a valid stack folder.")
+            return
+        disk_dir = Path(disk_text)
+        stack_dir = Path(stack_text)
         self.app.method_combo.setCurrentText("1PF")
         base_params = self.app.current_analysis_params()
 
@@ -670,6 +706,7 @@ class CalibrationDialog(QDialog):
         self._worker.progress.connect(self._on_progress)
         self._worker.finished_ok.connect(self._on_finished)
         self._worker.failed.connect(self._on_failed)
+        self._worker.finished.connect(self._worker.deleteLater)
         self._worker.start()
 
     def _on_progress(self, current: int, total: int, message: str) -> None:
@@ -695,9 +732,10 @@ class CalibrationDialog(QDialog):
         self.status_label.setText(error_msg)
 
     def load_calibration(self) -> None:
+        stack_text = self.stack_folder_edit.text().strip()
         start_dir = (
-            self.stack_folder_edit.text().strip()
-            if Path(self.stack_folder_edit.text().strip()).exists()
+            stack_text
+            if stack_text and Path(stack_text).is_dir()
             else str(self.app.initial_dir())
         )
         selected, _ = QFileDialog.getOpenFileName(
@@ -708,8 +746,12 @@ class CalibrationDialog(QDialog):
         )
         if not selected:
             return
-        header, rows = read_csv(Path(selected))
-        self.calib_disk_data = organize_per_disk(rows, header)
+        try:
+            header, rows = read_csv(Path(selected))
+            self.calib_disk_data = organize_per_disk(rows, header)
+        except Exception as exc:
+            self.status_label.setText(f"Could not load calibration CSV: {exc}")
+            return
         self.status_label.setText(f"Loaded calibration data from '{Path(selected).name}'")
         self._enable_results_controls()
 
@@ -896,27 +938,30 @@ class RegistrationQualityDialog(QDialog):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
+        p = get_palette()
         self.canvas_widget: Optional[PyPOLARCanvasWidget] = None
+        self._figure: Optional[Figure] = None
         if overlay_images:
             self.resize(880, 740)
-            fig = Figure(figsize=(7.5, 6.2), facecolor=BG_WINDOW)
+            fig = Figure(figsize=(7.5, 6.2), facecolor=p.plot_bg)
+            self._figure = fig
             axs = fig.subplots(2, 2, sharex=True, sharey=True)
             if manders is not None and pearson is not None:
                 fig.suptitle(
                     f"Min Manders = {float(np.amin(manders)):.3f}   |   "
                     f"Min Pearson = {float(np.amin(pearson)):.3f}   "
                     f"(contrast = {contrast_threshold:.3f}, sigma = {sigma:.2f})",
-                    color=TEXT_PRIMARY,
+                    color=p.text_primary,
                     fontsize=10.5,
                     y=0.98,
                 )
             titles = ("UL", "UR", "LL", "LR")
             for im, title, ax in zip(overlay_images, titles, axs.ravel()):
-                ax.set_facecolor(BG_WINDOW)
+                ax.set_facecolor(p.plot_bg)
                 h = ax.imshow(im)
                 fit_axes_to_image(ax, im.shape[1], im.shape[0])
                 h.format_cursor_data = lambda _val: ""
-                ax.set_title(title, color=TEXT_PRIMARY, fontsize=11, pad=6)
+                ax.set_title(title, color=p.text_primary, fontsize=11, pad=6)
                 ax.set_axis_off()
                 ax.format_coord = lambda x, y: f"(x={x:.0f}, y={y:.0f})"
             fig.subplots_adjust(
@@ -930,12 +975,13 @@ class RegistrationQualityDialog(QDialog):
             self.setMinimumWidth(540)
 
         # Bottom control panel (metrics + action buttons)
-        footer = QFrame(self)
-        footer.setObjectName("RegQualityFooter")
-        footer.setStyleSheet(
-            f"QFrame#RegQualityFooter {{ background-color: {BG_CARD}; "
-            f"border-top: 1px solid {BORDER_COLOR}; }}"
+        self._footer = QFrame(self)
+        self._footer.setObjectName("RegQualityFooter")
+        self._footer.setStyleSheet(
+            f"QFrame#RegQualityFooter {{ background-color: {p.bg_card}; "
+            f"border-top: 1px solid {p.border_color}; }}"
         )
+        footer = self._footer
         foot_layout = QVBoxLayout(footer)
         foot_layout.setContentsMargins(18, 12, 18, 14)
         foot_layout.setSpacing(10)
@@ -975,6 +1021,16 @@ class RegistrationQualityDialog(QDialog):
         outer.addWidget(footer)
         if icons is not None:
             apply_uniform_icon_spacing(self)
+
+    def apply_theme_palette(self) -> None:
+        """Re-theme the embedded registration canvas and footer when switching Dark/Light."""
+        p = get_palette()
+        self._footer.setStyleSheet(
+            f"QFrame#RegQualityFooter {{ background-color: {p.bg_card}; "
+            f"border-top: 1px solid {p.border_color}; }}"
+        )
+        if self._figure is not None:
+            apply_figure_theme(self._figure)
 
     def _choose(self, label: str) -> None:
         self.selected_label = label
@@ -1260,6 +1316,7 @@ class CalibrationMatrixDialog(QDialog):
             self._update_diagnostics(None)
             return
         self._k_matrix = mat
+        self._loaded_file_path = None
         self._update_diagnostics(mat)
 
     def _on_show_pinv_toggled(self, show_pinv: bool) -> None:

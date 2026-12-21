@@ -42,7 +42,7 @@ def bin_field(field: np.ndarray, bin_shape: Sequence[int]) -> np.ndarray:
     """Apply a spatial uniform filter to a 3D ``(nangle, H, W)`` stack when needed."""
     bw, bh = int(bin_shape[0]), int(bin_shape[1])
     if bw > 1 or bh > 1:
-        return uniform_filter(field, size=(0, bw, bh), mode="reflect")
+        return uniform_filter(field, size=(1, bh, bw), mode="reflect")
     return field
 
 
@@ -328,7 +328,7 @@ def compute_fields(
         s4_.values[mask] = (
             6.0
             * np.abs(a4_m)
-            * np.cos(4.0 * (0.25 * np.angle(a4_m) - np.deg2rad(rho_.values[mask])))
+            * np.cos(np.angle(a4_m) - 2.0 * np.angle(a2_m))
         )
         datastack.vars = [rho_, s2_, s4_]
         if method == "SHG":
@@ -359,7 +359,13 @@ def compute_fields(
             eta_ = Variable("Eta", datastack=datastack)
             eta_.values[mask] = np.rad2deg(
                 np.arccos(
-                    np.sqrt((pzz[mask] - lam[mask]) / (1.0 - 3.0 * lam[mask]))
+                    np.sqrt(
+                        np.clip(
+                            (pzz[mask] - lam[mask]) / (1.0 - 3.0 * lam[mask]),
+                            0.0,
+                            1.0,
+                        )
+                    )
                 )
             )
             datastack.vars.append(eta_)
@@ -470,7 +476,7 @@ def compute_statistics_row(
 
     for var in datastack.vars[1:]:
         if var.name not in ("Rho_contour", "Rho_angle"):
-            vals = var.values[valid_rho]
+            vals = var.values[valid_rho & np.isfinite(var.values)]
             mean_v = float(np.mean(vals)) if vals.size else float("nan")
             std_v = float(np.std(vals)) if vals.size else float("nan")
             title += [f"Mean{var.name}", f"Std{var.name}"]

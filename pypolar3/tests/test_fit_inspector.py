@@ -1,0 +1,251 @@
+"""Unit tests for Live Hover Modulation Curve extraction and LiveFitInspectorDialog."""
+
+from __future__ import annotations
+
+import os
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+from pypolar.core.analysis import compute_fields
+from pypolar.core.models import DataStack, Stack
+from pypolar.plotting.figures import (
+    PlotOptions,
+    canvas_xy_to_pixel,
+    extract_pixel_modulation,
+    plot_composite,
+)
+
+
+def _make_analyzed_shg_datastack(
+    rho_deg: float = 35.0, nangle: int = 18, size: int = 16
+) -> DataStack:
+    alphas = -np.linspace(0.0, 180.0, nangle, endpoint=False)
+    stack = Stack(Path("/tmp/live_fit_sample.tif"))
+    stack.nangle, stack.height, stack.width = nangle, size, size
+    stack.values = np.full((nangle, size, size), 10.0, dtype=float)
+    signal = (
+        800.0
+        + 320.0 * np.cos(2.0 * np.deg2rad(alphas - rho_deg))
+        + 80.0 * np.cos(4.0 * np.deg2rad(alphas - rho_deg))
+    )
+    rng = np.random.default_rng(7)
+    for k in range(nangle):
+        stack.values[k, 2 : size - 2, 2 : size - 2] = signal[k]
+    stack.values += rng.normal(0.0, 2.0, size=stack.values.shape)
+    stack.values = np.clip(stack.values, 1.0, None)
+    stack.intensity = stack.get_intensity(dark=0.0)
+
+    ds = DataStack(stack)
+    ds.method = "SHG"
+    mask = np.zeros((size, size), dtype=bool)
+    mask[2 : size - 2, 2 : size - 2] = True
+    compute_fields(stack.values, ds, mask, method="SHG")
+    return ds
+
+
+class TestLiveFitInspector(unittest.TestCase):
+    def test_canvas_xy_to_pixel_and_extract_pixel_modulation(self) -> None:
+        self.assertEqual(canvas_xy_to_pixel(10.4, 12.6, 32, 32), (10, 13))
+        # 90-degree figure rotation maps center onto itself
+        self.assertEqual(
+            canvas_xy_to_pixel(16.0, 16.0, 32, 32, figure_rotation=90.0), (16, 16)
+        )
+
+        ds = _make_analyzed_shg_datastack(rho_deg=42.0)
+        # Masked corner pixel returns None
+        self.assertIsNone(extract_pixel_modulation(ds, 0, 0))
+        # Out-of-bounds pixel returns None
+        self.assertIsNone(extract_pixel_modulation(ds, 999, 5))
+
+        data = extract_pixel_modulation(
+            ds, 8, 8, polar_dir="clockwise", offset_angle=15.0, figure_rotation=0.0
+        )
+        self.assertIsNotNone(data)
+        assert data is not None
+        self.assertEqual((data.x, data.y), (8, 8))
+        self.assertEqual(data.signal.shape, (18,))
+        self.assertEqual(data.signal_fit.shape, (18,))
+        self.assertAlmostEqual(data.angles_deg[0], 15.0, places=6)
+        self.assertAlmostEqual(data.var_values[0][2], 42.0, delta=0.5)
+        self.assertGreater(data.r_squared, 0.99)
+
+    def test_live_fit_inspector_dialog_hover_lock_residuals_and_app_hooks(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        from pypolar.ui.app import Polarimetry
+        from pypolar.ui.fit_inspector import LiveFitInspectorDialog
+        from pypolar.ui.widgets import IconRegistry
+
+        app = QApplication.instance() or QApplication([])
+        ds = _make_analyzed_shg_datastack(rho_deg=30.0)
+        data_a = extract_pixel_modulation(ds, 6, 6)
+        data_b = extract_pixel_modulation(ds, 9, 9)
+        assert data_a is not None and data_b is not None
+
+        popped: list[tuple[int, int]] = []
+        dlg = LiveFitInspectorDialog(
+            IconRegistry(), on_pop_out=lambda x, y: popped.append((x, y))
+        )
+        try:
+            self.assertFalse(dlg.pop_out_btn.isEnabled())
+            self.assertTrue(dlg.update_pixel(data_a))
+            self.assertTrue(dlg.pop_out_btn.isEnabled())
+            self.assertIn("(6, 6)", dlg.coord_label.text())
+            self.assertIn("R\u00B2", dlg.metrics_label.text())
+
+            # Duplicate hover on same pixel is a fast no-op
+            self.assertFalse(dlg.update_pixel(data_a))
+
+            # Locking prevents hover updates until unlocked
+            dlg.lock_switch.setChecked(True)
+            self.assertFalse(dlg.update_pixel(data_b))
+            self.assertEqual((dlg.current_data.x, dlg.current_data.y), (6, 6))  # type: ignore[union-attr]
+
+            # Pop-out triggers callback with current locked pixel
+            dlg.pop_out_btn.click()
+            self.assertEqual(popped, [(6, 6)])
+
+            # Toggling residuals hides/shows bottom axes cleanly and keeps mathtext alpha x-label
+            self.assertIn(r"$\alpha$", dlg._ax_resid.get_xlabel())
+            dlg.residuals_switch.setChecked(False)
+            self.assertFalse(dlg._ax_resid.get_visible())
+            self.assertIn(r"$\alpha$", dlg._ax_signal.get_xlabel())
+            dlg.residuals_switch.setChecked(True)
+            self.assertTrue(dlg._ax_resid.get_visible())
+            self.assertIn(r"$\alpha$", dlg._ax_resid.get_xlabel())
+
+            # Individual Fit also uses mathtext alpha on the primary x-axis
+            import matplotlib.pyplot as plt
+            from pypolar.plotting.figures import plot_individual_fit
+
+            before = set(plt.get_fignums())
+            plot_individual_fit(
+                ds,
+                6,
+                6,
+                polar_dir="clockwise",
+                offset_angle=0.0,
+                figure_rotation=0.0,
+            )
+            created = [plt.figure(n) for n in plt.get_fignums() if n not in before]
+            self.assertEqual(len(created), 1)
+            try:
+                for ax in created[0].axes:
+                    self.assertIn(r"$\alpha$", ax.get_xlabel())
+            finally:
+                for f in created:
+                    plt.close(f)
+
+            # Unlocking allows subsequent hover updates
+            dlg.lock_switch.setChecked(False)
+            self.assertTrue(dlg.update_pixel(data_b))
+            self.assertEqual((dlg.current_data.x, dlg.current_data.y), (9, 9))  # type: ignore[union-attr]
+        finally:
+            dlg.close()
+
+        # Integration with Polarimetry window & docked Composite figure
+        win = Polarimetry()
+        try:
+            win.datastack = ds
+            win.dock_figures_checkbox.setChecked(True)
+            win._sync_figures_tab(True)
+            assert win.docked_figures_widget is not None
+
+            res = plot_composite(
+                ds.vars[0],
+                ds,
+                0.0,
+                180.0,
+                PlotOptions(figsize=(4.0, 4.0)),
+                show_ui=True,
+                save_to_disk=False,
+                docked=True,
+            )
+            assert res is not None
+            fig, title = res
+            win.docked_figures_widget.add_figure(fig, title)
+
+            win.toggle_live_fit_inspector(True)
+            app.processEvents()
+            self.assertTrue(win.live_inspector_btn.isChecked())
+            self.assertTrue(win._act_live_fit.isChecked())
+            self.assertGreaterEqual(len(win._live_fit_cids), 2)
+            assert win._live_fit_inspector is not None
+
+            # Simulate hover motion event on Composite axes
+            fake_move = SimpleNamespace(inaxes=fig.axes[0], xdata=7.0, ydata=8.0)
+            win._on_live_inspector_motion(fake_move, fig.axes[0])  # type: ignore[arg-type]
+            self.assertIsNotNone(win._live_fit_inspector.current_data)
+            self.assertEqual(
+                (
+                    win._live_fit_inspector.current_data.x,  # type: ignore[union-attr]
+                    win._live_fit_inspector.current_data.y,  # type: ignore[union-attr]
+                ),
+                (7, 8),
+            )
+            # Crosshair appears at hovered (x, y)
+            xhair = win._live_fit_crosshairs.get(id(fig.axes[0]))
+            self.assertIsNotNone(xhair)
+            assert xhair is not None
+            _canvas, vline, hline = xhair
+            self.assertTrue(vline.get_visible())
+            self.assertTrue(hline.get_visible())
+            self.assertEqual(list(vline.get_xdata()), [7.0, 7.0])
+            self.assertEqual(list(hline.get_ydata()), [8.0, 8.0])
+
+            # Single-click while unlocked does not lock; clicking twice (even with dblclick=False) locks pixel
+            single_click = SimpleNamespace(
+                inaxes=fig.axes[0], xdata=7.0, ydata=8.0, button=1, dblclick=False
+            )
+            win._on_live_inspector_click(single_click, fig.axes[0], fig.canvas)  # type: ignore[arg-type]
+            self.assertFalse(win._live_fit_inspector.is_locked)
+
+            # Second click at same spot locks even if Qt/macOS reported dblclick=False
+            win._on_live_inspector_click(single_click, fig.axes[0], fig.canvas)  # type: ignore[arg-type]
+            self.assertTrue(win._live_fit_inspector.is_locked)
+            self.assertTrue(vline.get_visible())
+            # Leaving axes while locked keeps crosshair visible
+            win._on_live_inspector_leave(SimpleNamespace(inaxes=fig.axes[0]), fig.axes[0])
+            self.assertTrue(vline.get_visible())
+
+            # Single-click while locked unlocks and resumes live hover
+            win._live_fit_last_click = None
+            win._on_live_inspector_click(single_click, fig.axes[0], fig.canvas)  # type: ignore[arg-type]
+            self.assertFalse(win._live_fit_inspector.is_locked)
+
+            # Native dblclick=True also locks immediately
+            win._live_fit_last_click = None
+            double_click = SimpleNamespace(
+                inaxes=fig.axes[0], xdata=7.0, ydata=8.0, button=1, dblclick=True
+            )
+            win._on_live_inspector_click(double_click, fig.axes[0], fig.canvas)  # type: ignore[arg-type]
+            self.assertTrue(win._live_fit_inspector.is_locked)
+
+            # Closing inspector cleans up hooks, crosshairs, and unchecks toggle
+            win.toggle_live_fit_inspector(False)
+            app.processEvents()
+            self.assertFalse(win.live_inspector_btn.isChecked())
+            self.assertEqual(len(win._live_fit_cids), 0)
+            self.assertEqual(len(win._live_fit_crosshairs), 0)
+
+            # Live Fit Inspector is enabled only for 1PF
+            self.assertTrue(win.live_inspector_btn.isEnabled())
+            self.assertTrue(win._act_live_fit.isEnabled())
+            win._apply_method_silently("SHG")
+            self.assertFalse(win.live_inspector_btn.isEnabled())
+            self.assertFalse(win._act_live_fit.isEnabled())
+            win.toggle_live_fit_inspector(True)
+            self.assertFalse(win.live_inspector_btn.isChecked())
+            win._apply_method_silently("1PF")
+            self.assertTrue(win.live_inspector_btn.isEnabled())
+            self.assertTrue(win._act_live_fit.isEnabled())
+        finally:
+            win.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

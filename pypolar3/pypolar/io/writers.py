@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import pickle
+import re
 from collections import defaultdict
 from datetime import date
 from pathlib import Path
@@ -125,8 +126,8 @@ def save_imagej_composite_tif(
     cmap1 = plt.get_cmap("gray")
     cmap2 = var.get_colormap(colorblind)
     values = np.linspace(0, 1, 256)
-    rgb1 = (cmap1(values)[:, :3] * 255).astype(np.uint8)
-    rgb2 = (cmap2(values)[:, :3] * 255).astype(np.uint8)
+    rgb1 = (cmap1(values)[:, :3].T * 255).astype(np.uint8)
+    rgb2 = (cmap2(values)[:, :3].T * 255).astype(np.uint8)
     data = np.asarray([datastack.intensity, var.values], dtype=np.float32)
     tifffile.imwrite(
         file,
@@ -218,26 +219,50 @@ def save_stack_mat(
 ) -> Path:
     """Export pixel-wise variable arrays and coordinates to a MATLAB ``.mat`` file."""
     mask = get_slice_roi(roi_map, roi["indx"] if roi else None)
+    std_filter = (
+        mask & np.isfinite(datastack.vars[0].values)
+        if datastack.vars
+        else mask
+    )
     payload: Dict[str, Any] = {
         "polarimetry": method,
         "file": str(datastack.file),
         "date": date.today().strftime("%B %d, %Y"),
-        "X": datastack.xmap.astype(np.uint16),
-        "Y": datastack.ymap.astype(np.uint16),
+        "X": datastack.xmap[std_filter].astype(np.uint16),
+        "Y": datastack.ymap[std_filter].astype(np.uint16),
     }
+
+    ct_filter: Optional[np.ndarray] = None
     if has_edge_contours:
-        payload["X_contour"] = datastack.xct.astype(np.uint16)
-        payload["Y_contour"] = datastack.yct.astype(np.uint16)
+        rho_ct = datastack.get_var("Rho_contour")
+        if rho_ct is not None:
+            ct_filter = mask & np.isfinite(rho_ct.values)
+            payload["X_contour"] = datastack.xct[ct_filter].astype(np.uint16)
+            payload["Y_contour"] = datastack.yct[ct_filter].astype(np.uint16)
 
     for var in datastack.vars:
-        payload[var.name] = var.values[mask & np.isfinite(var.values)].astype(
-            np.float16
-        )
+        if "_contour" in var.name:
+            if ct_filter is not None:
+                payload[var.name] = var.values[ct_filter].astype(np.float32)
+        else:
+            payload[var.name] = var.values[
+                std_filter & np.isfinite(var.values)
+            ].astype(np.float32)
 
     suffix = f"_ROI{roi['indx']}" if roi else ""
     out_file = datastack.file.with_name(f"{datastack.stem}{suffix}.mat")
     savemat(str(out_file), payload)
     return out_file
+
+
+_INVALID_EXCEL_SHEET_CHARS = re.compile(r"[\\/*?:\[\]]")
+
+
+def _sanitize_excel_sheet_title(title: str, fallback: str = "Stats") -> str:
+    """Sanitize and truncate an openpyxl worksheet title to <= 31 legal characters."""
+    cleaned = _INVALID_EXCEL_SHEET_CHARS.sub("_", str(title or "")).strip()
+    cleaned = cleaned.strip("'")[:31].strip()
+    return cleaned or fallback
 
 
 def append_stats_excel(
@@ -253,14 +278,15 @@ def append_stats_excel(
     import openpyxl
 
     file = Path(file)
+    safe_title = _sanitize_excel_sheet_title(title)
     if file.exists():
         workbook = openpyxl.load_workbook(file)
         worksheet = workbook.active
-        worksheet.title = title
+        worksheet.title = safe_title
     else:
         workbook = openpyxl.Workbook()
         worksheet = workbook.active
-        worksheet.title = title
+        worksheet.title = safe_title
         header = [
             "File",
             "ROI",
@@ -316,7 +342,7 @@ def save_stack_gif(
             )
             im = im[y0:y1, x0:x1]
         im_u8 = np.clip(255.0 * im / denom, 0, 255).astype(np.uint8)
-        images.append(Image.fromarray(im_u8, mode="P"))
+        images.append(Image.fromarray(im_u8, mode="L"))
 
     out_file = stack.file.with_suffix(".gif")
     if images:
@@ -355,7 +381,7 @@ def save_calibration_excel(
     file = Path(file)
     workbook = openpyxl.Workbook()
     worksheet = workbook.active
-    worksheet.title = title or file.stem
+    worksheet.title = _sanitize_excel_sheet_title(title or file.stem, fallback="Calibration")
     center = openpyxl.styles.Alignment(horizontal="center", vertical="center")
 
     worksheet.append(list(header))
@@ -379,7 +405,7 @@ def merge_mat_files(
     vars_collected: List[str] = []
 
     for mat_file in sorted(folder.glob("*.mat")):
-        if mat_file.name.endswith("_ConcatHisto.mat"):
+        if mat_file.name.startswith(".") or mat_file.name.endswith("_ConcatHisto.mat"):
             continue
         tempdata = loadmat(str(mat_file))
         for var, vals in tempdata.items():
@@ -404,12 +430,14 @@ def merge_csv_files(folder: Path) -> Tuple[Dict[str, np.ndarray], List[str]]:
     csv_files = [
         f
         for f in sorted(folder.glob("*.csv"))
-        if not f.name.endswith("_ConcatData.csv")
+        if not f.name.startswith(".")
+        and not f.name.endswith("_ConcatData.csv")
+        and not f.name.endswith("_contour.csv")
     ]
     if not csv_files:
         return {}, []
 
-    file_rows_list: List[Tuple[List[str], List[List[str]]]] = []
+    file_rows_list: List[Tuple[List[str], np.ndarray]] = []
     common_vars: Optional[set] = None
     for csv_file in csv_files:
         with csv_file.open("r", encoding="utf-8", newline="") as fh:
@@ -417,22 +445,30 @@ def merge_csv_files(folder: Path) -> Tuple[Dict[str, np.ndarray], List[str]]:
             next(reader, None)  # skip metadata header line
             var_names = next(reader, None)
             rows = list(reader)
-            if var_names and rows:
-                valid_vars = set(var_names) & goodvars
-                file_rows_list.append((var_names, rows))
-                common_vars = (
-                    valid_vars
-                    if common_vars is None
-                    else common_vars.intersection(valid_vars)
-                )
+            if not (var_names and rows):
+                continue
+            valid_vars = set(var_names) & goodvars
+            if not valid_vars:
+                continue
+            try:
+                arr = np.array(rows, dtype=float)
+            except ValueError:
+                continue
+            if arr.ndim != 2 or arr.shape[1] != len(var_names):
+                continue
+            file_rows_list.append((var_names, arr))
+            common_vars = (
+                valid_vars
+                if common_vars is None
+                else common_vars.intersection(valid_vars)
+            )
 
     if not common_vars:
         return {}, []
 
     csv_vars = [v for v in MERGEABLE_VARIABLES if v in common_vars]
     data: Dict[str, List[float]] = defaultdict(list)
-    for var_names, rows in file_rows_list:
-        arr = np.array(rows, dtype=float)
+    for var_names, arr in file_rows_list:
         for var_name in csv_vars:
             idx = var_names.index(var_name)
             data[var_name].extend(arr[:, idx].tolist())

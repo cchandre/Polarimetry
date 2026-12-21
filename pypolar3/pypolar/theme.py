@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Tuple
 
 from pypolar.config import ICONS_DIR
@@ -107,12 +112,121 @@ DEFAULT_FONTSIZE: int = 13
 TOOLTIP_FONTSIZE: int = 12
 
 _ACTIVE_THEME_MODE: str = "dark"
+_PALETTE_OVERRIDDEN: bool = False
 
 
 def normalize_theme_mode(theme_mode: str) -> str:
     """Normalize a theme mode string to ``'dark'`` or ``'light'``."""
     mode = str(theme_mode or "dark").strip().lower()
     return mode if mode in VALID_THEME_MODES else "dark"
+
+
+def detect_desktop_theme_mode(default: str = "dark") -> str:
+    """Detect the operating system's active Light/Dark desktop theme.
+
+    Checks Qt 6.5+'s native ``QGuiApplication.styleHints().colorScheme()``
+    first, then falls back to platform-native desktop appearance queries
+    (macOS ``AppleInterfaceStyle``, Windows ``AppsUseLightTheme``, Linux
+    desktop/GTK theme) and finally the uncustomized Qt application palette.
+    """
+    fallback = normalize_theme_mode(default)
+
+    # 1. Qt 6.5+ native platform color scheme (macOS, Windows, KDE/GNOME portal)
+    try:
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QGuiApplication
+
+        if QGuiApplication.instance() is not None:
+            hints = QGuiApplication.styleHints()
+            color_scheme_fn = getattr(hints, "colorScheme", None)
+            color_scheme_enum = getattr(Qt, "ColorScheme", None)
+            if callable(color_scheme_fn) and color_scheme_enum is not None:
+                scheme = color_scheme_fn()
+                if scheme == color_scheme_enum.Dark:
+                    return "dark"
+                if scheme == color_scheme_enum.Light:
+                    return "light"
+    except Exception:
+        pass
+
+    # 2. Platform-native desktop appearance fallbacks
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["defaults", "read", "-g", "AppleInterfaceStyle"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if proc.returncode == 0 and "dark" in proc.stdout.strip().lower():
+                return "dark"
+            return "light"
+        except Exception:
+            pass
+    elif sys.platform == "win32":
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            ) as key:
+                val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+                return "light" if int(val) != 0 else "dark"
+        except Exception:
+            pass
+    else:
+        gtk_theme = os.environ.get("GTK_THEME", "").strip().lower()
+        if gtk_theme:
+            if "dark" in gtk_theme:
+                return "dark"
+            if "light" in gtk_theme:
+                return "light"
+        desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+        if any(tag in desktop for tag in ("gnome", "unity", "cinnamon", "pantheon", "budgie")):
+            try:
+                proc = subprocess.run(
+                    ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    out = proc.stdout.strip().lower()
+                    if "dark" in out:
+                        return "dark"
+                    if "light" in out:
+                        return "light"
+                    # 'default' on older GNOME may still use a dark gtk-theme
+                    if "default" in out:
+                        proc_gtk = subprocess.run(
+                            ["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
+                            capture_output=True,
+                            text=True,
+                            timeout=1.5,
+                            check=False,
+                        )
+                        if proc_gtk.returncode == 0 and "dark" in proc_gtk.stdout.strip().lower():
+                            return "dark"
+                        return "light"
+            except Exception:
+                pass
+
+    # 3. Uncustomized Qt application palette fallback (before apply_theme() runs)
+    if not _PALETTE_OVERRIDDEN:
+        try:
+            from PySide6.QtGui import QGuiApplication, QPalette
+
+            app = QGuiApplication.instance()
+            if app is not None:
+                win_color = app.palette().color(QPalette.ColorRole.Window)
+                return "dark" if win_color.lightness() < 128 else "light"
+        except Exception:
+            pass
+
+    return fallback
 
 
 def get_palette(theme_mode: str | None = None) -> ThemePalette:
@@ -124,6 +238,54 @@ def get_palette(theme_mode: str | None = None) -> ThemePalette:
 def active_theme_mode() -> str:
     """Return the currently active theme mode (``'dark'`` or ``'light'``)."""
     return _ACTIVE_THEME_MODE
+
+
+def _tinted_spin_icon_path(source_name: str, color_hex: str) -> str:
+    """Return a cached PNG path of ``source_name`` tinted to ``color_hex``.
+
+    Falls back to the untinted icon in :data:`ICONS_DIR` if Pillow or disk
+    caching is unavailable.
+    """
+    src = ICONS_DIR / source_name
+    if not src.exists():
+        return src.as_posix()
+    slug = color_hex.lstrip("#").lower()
+    user_tag = str(getattr(os, "getuid", lambda: os.environ.get("USERNAME", "user"))())
+    cache_dir = Path(tempfile.gettempdir()) / f"pypolar_theme_icons_{user_tag}"
+    dest = cache_dir / f"{src.stem}_{slug}.png"
+    try:
+        if (
+            dest.exists()
+            and dest.stat().st_size > 0
+            and dest.stat().st_mtime >= src.stat().st_mtime
+        ):
+            return dest.as_posix()
+    except OSError:
+        pass
+    tmp: Path | None = None
+    try:
+        from PIL import Image
+
+        r = int(slug[0:2], 16)
+        g = int(slug[2:4], 16)
+        b = int(slug[4:6], 16)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp = cache_dir / f".{dest.name}.{os.getpid()}.tmp"
+        with Image.open(src) as im:
+            rgba = im.convert("RGBA")
+            alpha = rgba.getchannel("A")
+            tinted = Image.new("RGBA", rgba.size, (r, g, b, 255))
+            tinted.putalpha(alpha)
+            tinted.save(tmp, format="PNG")
+        tmp.replace(dest)
+        return dest.as_posix()
+    except Exception:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return src.as_posix()
 
 
 def build_stylesheet(
@@ -139,6 +301,12 @@ def build_stylesheet(
     icon_spin_down = (ICONS_DIR / "spin_down_orange.png").as_posix()
     icon_spin_up_hover = (ICONS_DIR / "spin_up_orange_hover.png").as_posix()
     icon_spin_down_hover = (ICONS_DIR / "spin_down_orange_hover.png").as_posix()
+    icon_spin_up_blue = _tinted_spin_icon_path("spin_up.png", p.blue[0])
+    icon_spin_down_blue = _tinted_spin_icon_path("spin_down.png", p.blue[0])
+    icon_spin_up_blue_hover = _tinted_spin_icon_path("spin_up.png", p.blue[1])
+    icon_spin_down_blue_hover = _tinted_spin_icon_path("spin_down.png", p.blue[1])
+    icon_spin_up_white = (ICONS_DIR / "spin_up.png").as_posix()
+    icon_spin_down_white = (ICONS_DIR / "spin_down.png").as_posix()
     icon_spin_up_pressed = (
         (ICONS_DIR / "spin_up.png") if is_light else (ICONS_DIR / "spin_up_pressed.png")
     ).as_posix()
@@ -248,6 +416,10 @@ QFrame#Card {{
     border: 1px solid {p.border_color};
     border-radius: 10px;
 }}
+QFrame#ColorbarPreviewFrame {{
+    background-color: {p.bg_card};
+    border: none;
+}}
 QFrame#Card QLabel {{
     background: transparent;
 }}
@@ -255,6 +427,9 @@ QFrame#CardAccentBar {{
     background-color: {p.orange[0]};
     border: none;
     border-radius: 2px;
+}}
+QFrame#CardAccentBar[variant="blue"] {{
+    background-color: {p.blue[0]};
 }}
 QFrame#CardDivider {{
     background-color: {p.border_color};
@@ -401,6 +576,26 @@ QPushButton[variant="primary"] {{
 QPushButton[variant="primary"]:hover {{
     background-color: {p.green[1]};
 }}
+QPushButton[variant="primary"]:disabled {{
+    background-color: {p.bg_card};
+    color: {p.text_disabled};
+}}
+QPushButton[variant="primary-inline"] {{
+    background-color: {p.green[0]};
+    color: #FFFFFF;
+    border: 1px solid {p.green[0]};
+    padding: 7px 14px;
+    font-weight: 700;
+}}
+QPushButton[variant="primary-inline"]:hover {{
+    background-color: {p.green[1]};
+    border-color: {p.green[1]};
+}}
+QPushButton[variant="primary-inline"]:disabled {{
+    background-color: {p.bg_card};
+    color: {p.text_disabled};
+    border-color: {p.bg_input};
+}}
 
 QPushButton[variant="danger"] {{
     background-color: transparent;
@@ -411,6 +606,11 @@ QPushButton[variant="danger"] {{
 QPushButton[variant="danger"]:hover {{
     background-color: {p.red[0]};
     color: #FFFFFF;
+}}
+QPushButton[variant="danger"]:disabled {{
+    background-color: transparent;
+    color: {p.text_disabled};
+    border-color: {p.bg_input};
 }}
 
 QPushButton[variant="sidebar"] {{
@@ -428,6 +628,11 @@ QPushButton[variant="sidebar"]:checked {{
     background-color: {p.orange[0]};
     color: {p.text_on_accent};
     border-color: {p.orange[0]};
+}}
+QPushButton[variant="sidebar"]:disabled {{
+    background-color: {p.bg_card};
+    color: {p.text_disabled};
+    border-color: {p.bg_input};
 }}
 
 QFrame#SplitButtonGroup {{
@@ -488,8 +693,18 @@ QPushButton[variant="card-action"]:hover {{
     background-color: {p.bg_hover};
     border-color: {p.orange[0]};
 }}
+QPushButton[variant="card-action"]:checked {{
+    background-color: {p.bg_hover};
+    border-color: {p.orange[0]};
+    color: {p.orange[0]};
+}}
+QPushButton[variant="card-action"]:disabled {{
+    background-color: {p.bg_card};
+    color: {p.text_disabled};
+    border-color: {p.bg_input};
+}}
 
-QPushButton[variant="tool"] {{
+QPushButton[variant="tool"], QPushButton[variant="tool-blue"] {{
     background-color: {p.bg_input};
     border: 1px solid {p.border_color};
     border-radius: 7px;
@@ -503,9 +718,13 @@ QPushButton[variant="tool"]:checked {{
     background-color: {p.orange[0]};
     border-color: {p.orange[0]};
 }}
-QPushButton[variant="tool"]:disabled {{
+QPushButton[variant="tool"]:disabled, QPushButton[variant="tool-blue"]:disabled {{
     background-color: {p.bg_card};
     border-color: {p.bg_input};
+}}
+QPushButton[variant="tool-blue"]:hover {{
+    background-color: {p.bg_hover};
+    border-color: {p.blue[0]};
 }}
 QPushButton[variant="tool-blue"]:checked {{
     background-color: {p.blue[0]};
@@ -632,6 +851,67 @@ QSpinBox::up-arrow:off, QDoubleSpinBox::up-arrow:off {{
 QSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:disabled,
 QSpinBox::down-arrow:off, QDoubleSpinBox::down-arrow:off {{
     image: url("{icon_spin_down_disabled}");
+}}
+
+/* Blue accent overrides for Edge Detection tab */
+QScrollArea#EdgeDetectionTab QLabel {{
+    background: transparent;
+}}
+QScrollArea#EdgeDetectionTab QSpinBox:focus,
+QScrollArea#EdgeDetectionTab QDoubleSpinBox:focus {{
+    border-color: {p.blue[0]};
+}}
+QScrollArea#EdgeDetectionTab QSpinBox::down-button:hover,
+QScrollArea#EdgeDetectionTab QDoubleSpinBox::down-button:hover,
+QScrollArea#EdgeDetectionTab QSpinBox::up-button:hover,
+QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-button:hover {{
+    border-color: {p.blue[0]};
+}}
+QScrollArea#EdgeDetectionTab QSpinBox::down-button:pressed,
+QScrollArea#EdgeDetectionTab QDoubleSpinBox::down-button:pressed,
+QScrollArea#EdgeDetectionTab QSpinBox::up-button:pressed,
+QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-button:pressed {{
+    background-color: {p.blue[0]};
+    border-color: {p.blue[0]};
+}}
+QScrollArea#EdgeDetectionTab QSpinBox::up-arrow,
+QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-arrow {{
+    image: url("{icon_spin_up_blue}");
+}}
+QScrollArea#EdgeDetectionTab QSpinBox::down-arrow,
+QScrollArea#EdgeDetectionTab QDoubleSpinBox::down-arrow {{
+    image: url("{icon_spin_down_blue}");
+}}
+QScrollArea#EdgeDetectionTab QSpinBox::up-arrow:hover,
+QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-arrow:hover {{
+    image: url("{icon_spin_up_blue_hover}");
+}}
+QScrollArea#EdgeDetectionTab QSpinBox::down-arrow:hover,
+QScrollArea#EdgeDetectionTab QDoubleSpinBox::down-arrow:hover {{
+    image: url("{icon_spin_down_blue_hover}");
+}}
+QScrollArea#EdgeDetectionTab QSpinBox::up-arrow:pressed,
+QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-arrow:pressed {{
+    image: url("{icon_spin_up_white}");
+}}
+QScrollArea#EdgeDetectionTab QSpinBox::down-arrow:pressed,
+QScrollArea#EdgeDetectionTab QDoubleSpinBox::down-arrow:pressed {{
+    image: url("{icon_spin_down_white}");
+}}
+QScrollArea#EdgeDetectionTab QSpinBox::up-arrow:disabled,
+QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-arrow:disabled,
+QScrollArea#EdgeDetectionTab QSpinBox::up-arrow:off,
+QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-arrow:off {{
+    image: url("{icon_spin_up_disabled}");
+}}
+QScrollArea#EdgeDetectionTab QSpinBox::down-arrow:disabled,
+QScrollArea#EdgeDetectionTab QDoubleSpinBox::down-arrow:disabled,
+QScrollArea#EdgeDetectionTab QSpinBox::down-arrow:off,
+QScrollArea#EdgeDetectionTab QDoubleSpinBox::down-arrow:off {{
+    image: url("{icon_spin_down_disabled}");
+}}
+QScrollArea#EdgeDetectionTab QPushButton[variant="ghost-icon"]:hover {{
+    border-color: {p.blue[0]};
 }}
 QComboBox {{
     padding: 5px 8px 5px 12px;
@@ -885,11 +1165,12 @@ def apply_theme(
     theme_mode: str = "dark",
 ) -> None:
     """Apply the Fusion palette and PyPOLAR QSS stylesheet (dark or light) to ``app``."""
-    global _ACTIVE_THEME_MODE
+    global _ACTIVE_THEME_MODE, _PALETTE_OVERRIDDEN
     from PySide6.QtGui import QColor, QFont, QPalette
 
     mode = normalize_theme_mode(theme_mode)
     _ACTIVE_THEME_MODE = mode
+    _PALETTE_OVERRIDDEN = True
     p = get_palette(mode)
 
     app.setStyle("Fusion")

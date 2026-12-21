@@ -521,6 +521,7 @@ def _build_html() -> str:
   <tr><th>Shortcut</th><th>Action</th></tr>
   <tr><td><code>Ctrl+O</code> / <code>Ctrl+Shift+O</code></td><td>Open TIFF file / Open folder (on macOS, <code>Ctrl</code> = <code>Cmd</code>)</td></tr>
   <tr><td><code>Ctrl+R</code> / <code>Ctrl+M</code></td><td>Run Analysis / Open ROI Manager</td></tr>
+  <tr><td><code>Ctrl+I</code></td><td>Toggle Live Fit Inspector (hover modulation curve)</td></tr>
   <tr><td><code>Ctrl+Z</code> / <code>Ctrl+Shift+Z</code></td><td>Undo / Redo ROI modification</td></tr>
   <tr><td><code>Ctrl+Shift+T</code></td><td>Toggle Dark / Light theme</td></tr>
   <tr><td><code>Ctrl+Shift+W</code> / <code>Ctrl+Q</code></td><td>Close All Figures / Quit PyPOLAR</td></tr>
@@ -561,7 +562,7 @@ def _build_html() -> str:
 
 <a id="tab-results"></a>
 <h2>4. Results Tab (Summary Statistics) <span class="pill-new">NEW in v3.0</span></h2>
-<p>Enable <strong>Dock results in Results tab</strong> in <strong>Options → Preferences</strong> to display per-stack and per-ROI summary statistics directly inside PyPOLAR after each analysis—including file name, ROI index, labels, pixel count, <code>ILow</code>, <code>MeanRho</code>, <code>StdRho</code>, <code>MeanPsi</code>, <code>StdPsi</code>, <code>S2</code>, <code>S4</code>, <code>SSHG</code>, and <code>MeanEta</code> (according to the active method).</p>
+<p>Enable <strong>Dock results in Results tab</strong> in <strong>Options → Export</strong> to display per-stack and per-ROI summary statistics directly inside PyPOLAR after each analysis—including file name, ROI index, labels, pixel count, <code>ILow</code>, <code>MeanRho</code>, <code>StdRho</code>, <code>MeanPsi</code>, <code>StdPsi</code>, <code>S2</code>, <code>S4</code>, <code>SSHG</code>, and <code>MeanEta</code> (according to the active method).</p>
 <ul>
   <li><strong>Click-to-Highlight ROI:</strong> Clicking any ROI row in the table highlights the corresponding ROI outline in orange on both the <strong>Intensity</strong> and <strong>Thresholding / Mask</strong> canvases.</li>
   <li><strong>Copy Table / Copy Selected / Export CSV / Clear:</strong> Copy full or selected rows as TSV to clipboard, export to <code>.csv</code>, or clear accumulated rows.</li>
@@ -570,8 +571,8 @@ def _build_html() -> str:
 <a id="tab-figures"></a>
 <h2>5. Figures Tab &amp; Linked Zoom / Pan <span class="pill-new">NEW in v3.0</span></h2>
 <ul>
-  <li><strong>Docked Figures View:</strong> Enable <strong>Dock output figures in Figures tab</strong> in <strong>Options → Preferences</strong> to view generated Intensity, Composite, Sticks, and Histogram plots inside one organized multi-column tab instead of multiple floating windows.</li>
-  <li><strong>Linked Zoom / Pan:</strong> Enable <strong>Link zoom / pan across figures</strong> in <strong>Options → Preferences</strong> so zooming or panning any Intensity, Composite, or Sticks view automatically synchronizes <code>xlim</code> / <code>ylim</code> across all linked views for that stack.</li>
+  <li><strong>Docked Figures View:</strong> Enable <strong>Dock output figures in Figures tab</strong> in <strong>Options → Export</strong> to view generated Intensity, Composite, Sticks, and Histogram plots inside one organized multi-column tab instead of multiple floating windows.</li>
+  <li><strong>Linked Zoom / Pan:</strong> Enable <strong>Link zoom / pan across figures</strong> in <strong>Options → Preferences for Figures</strong> so zooming or panning any Intensity, Composite, or Sticks view automatically synchronizes <code>xlim</code> / <code>ylim</code> across all linked views for that stack.</li>
 </ul>
 
 <a id="tab-options"></a>
@@ -581,16 +582,16 @@ def _build_html() -> str:
   <li><strong>Figures (Show / Save):</strong> Independently toggle display and saving for <strong>Composite</strong> (color-coded pixel map), <strong>Sticks</strong> (orientation sticks colored by variable <em>C</em>), <strong>Histogram</strong> (polar histograms for ρ and η), and <strong>Intensity</strong> (with numbered ROIs).</li>
   <li><strong>Variables:</strong> Choose which variables to plot/save. Activate the top-right toggle to edit colorbar <strong>Min</strong> and <strong>Max</strong> bounds (except ρ, fixed to [0°, 180°)).</li>
 </ul>
-<h3>Preferences</h3>
+<h3>Preferences for Figures</h3>
 <ul>
   <li><strong>Axes on figures / Colorbar on figures / Scale bar on figures / Colorblind-friendly palettes:</strong> Update displayed and saved figures interactively. When <strong>Scale bar on figures</strong> is enabled (with <code>px (nm) &gt; 0</code> on the <strong>Intensity</strong> tab), a calibrated scale bar (Auto ~20% width or custom length in µm, configurable corner and color) is rendered on Intensity, Composite, and Sticks figures.</li>
-  <li><strong>Link zoom / pan across figures</strong> (Intensity and Thresholding / Mask canvases are always coupled), <strong>Dock results in Results tab</strong>, and <strong>Dock output figures in Figures tab</strong>.</li>
+  <li><strong>Link zoom / pan across figures</strong> (Intensity and Thresholding / Mask canvases are always coupled).</li>
   <li><strong>Pixels per stick (horizontal / vertical)</strong> and <strong>Histogram bins</strong> (default <code>60</code>, step <code>5</code>).</li>
 </ul>
 <h3>Export &amp; Tools</h3>
 <ul>
-  <li><strong>Export Card:</strong> Choose <strong>Figure format</strong> (<code>.pdf</code> default, <code>.png</code>, <code>.jpeg</code>, <code>.tif</code>, <code>.tif(ImageJ)</code>, or <code>.pyfig</code>), data exports (<code>Data (.csv)</code>, <code>Data (.mat)</code>, <code>Mean values (.xlsx)</code>, <code>Movie (.gif)</code>), and the <strong>Per ROI</strong> toggle in the card header.</li>
-  <li><strong>Tools Card:</strong> <strong>Individual Fit</strong>, <strong>Merge Data</strong>, <strong>Colorbars...</strong> (built-in PyPOLAR Colorbar Generator with live preview), and—below the divider—<strong>Save Parameters... / Load Parameters...</strong> <span class="pill-new">NEW</span> for shareable <code>.json</code> configurations. Use the reset icon on the <strong>Figures</strong> header to clear all table selections.</li>
+  <li><strong>Export Card:</strong> Choose <strong>Figure format</strong> (<code>.pdf</code> default, <code>.png</code>, <code>.jpeg</code>, <code>.tif</code>, <code>.tif(ImageJ)</code>, or <code>.pyfig</code>), data exports (<code>Data (.csv)</code>, <code>Data (.mat)</code>, <code>Mean values (.xlsx)</code>, <code>Movie (.gif)</code>), the <strong>Per ROI</strong> toggle in the card header, and—below the divider—<strong>Dock results in Results tab</strong> and <strong>Dock output figures in Figures tab</strong>.</li>
+  <li><strong>Tools Card:</strong> <strong>Individual Fit</strong>, <strong>Live Inspector</strong> (<code>Ctrl+I</code>, floating window updating I(α) vs. fit, residuals, χ², and R² live as the cursor moves over any Composite figure, with click-to-lock), <strong>Merge Data</strong>, <strong>Colorbars...</strong> (built-in PyPOLAR Colorbar Generator with live preview), and—below the divider—<strong>Save Parameters... / Load Parameters...</strong> <span class="pill-new">NEW</span> for shareable <code>.json</code> configurations. Use the reset icon on the <strong>Figures</strong> header to clear all table selections.</li>
 </ul>
 
 <a id="tab-advanced"></a>

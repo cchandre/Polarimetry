@@ -126,6 +126,119 @@ class TestSettings(unittest.TestCase):
         loaded = store.load()
         self.assertEqual(loaded.recent_paths, ["/tmp/one.tif", "/tmp/two.tif"])
 
+    def test_reopening_app_uses_default_analysis_parameters(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        from pypolar.ui.app import Polarimetry
+
+        app = QApplication.instance() or QApplication([])
+        backend = _FakeQSettings()
+        store = SettingsStore(backend=backend)
+        # Seed store with non-default analysis parameters from a previous session
+        store.save(
+            AppSettings(
+                method="SHG",
+                pixel_size=120,
+                show_figures=(True, True, False, True),
+                save_figures=(True, False, True, False),
+                figure_extension=".png",
+                export_extensions=(True, True, False, False),
+                per_roi=True,
+                show_axes=False,
+                show_colorbar=False,
+                show_scale_bar=True,
+                scale_bar_length_um=5.0,
+                scale_bar_location="upper left",
+                scale_bar_color="yellow",
+                colorblind=True,
+                link_figures=False,
+                dock_results=True,
+                dock_figures=True,
+                stick_x=5,
+                stick_y=6,
+                histo_nbins=30,
+                hist_log_scale=False,
+                theme_mode="dark",
+            )
+        )
+
+        win = Polarimetry()
+        try:
+            win.settings_store = store
+            with patch(
+                "pypolar.ui.app.detect_desktop_theme_mode", return_value="light"
+            ):
+                win._restore_settings()
+            app.processEvents()
+
+            defaults = AppSettings()
+            self.assertEqual(win.method_combo.currentText(), defaults.method)
+            self.assertEqual(win.pixel_size_spin.value(), defaults.pixel_size)
+            self.assertEqual(
+                tuple(cb.isChecked() for cb in win.show_checks), defaults.show_figures
+            )
+            self.assertEqual(
+                tuple(cb.isChecked() for cb in win.save_checks), defaults.save_figures
+            )
+            self.assertEqual(
+                win.figure_ext_combo.currentText(), defaults.figure_extension
+            )
+            self.assertEqual(
+                tuple(cb.isChecked() for cb in win.extension_checks),
+                defaults.export_extensions,
+            )
+            self.assertEqual(win.per_roi_check.isChecked(), defaults.per_roi)
+            self.assertEqual(win.add_axes_checkbox.isChecked(), defaults.show_axes)
+            self.assertEqual(win.colorbar_checkbox.isChecked(), defaults.show_colorbar)
+            self.assertEqual(
+                win.scale_bar_checkbox.isChecked(), defaults.show_scale_bar
+            )
+            self.assertEqual(
+                win.scale_bar_length_spin.value(), defaults.scale_bar_length_um
+            )
+            self.assertEqual(win.colorblind_checkbox.isChecked(), defaults.colorblind)
+            self.assertEqual(
+                win.link_figures_checkbox.isChecked(), defaults.link_figures
+            )
+            self.assertEqual(
+                win.dock_results_checkbox.isChecked(), defaults.dock_results
+            )
+            self.assertEqual(
+                win.dock_figures_checkbox.isChecked(), defaults.dock_figures
+            )
+            self.assertEqual(win.stick_x_spin.value(), defaults.stick_x)
+            self.assertEqual(win.stick_y_spin.value(), defaults.stick_y)
+            self.assertEqual(win.histo_nbins_spin.value(), defaults.histo_nbins)
+            self.assertEqual(win.hist_log_check.isChecked(), defaults.hist_log_scale)
+            # Startup theme matches the Desktop theme rather than previous session
+            self.assertEqual(win.theme_mode, "light")
+
+            with patch(
+                "pypolar.ui.app.detect_desktop_theme_mode", return_value="dark"
+            ):
+                win._restore_settings()
+            self.assertEqual(win.theme_mode, "dark")
+
+            # Mutate analysis parameters and verify _save_settings does not persist them
+            win._apply_method_silently("2PF")
+            win.pixel_size_spin.setValue(250)
+            win.per_roi_check.setChecked(True)
+            win.stick_x_spin.setValue(4)
+            win._save_settings()
+
+            saved = store.load()
+            self.assertEqual(saved.method, defaults.method)
+            self.assertEqual(saved.pixel_size, defaults.pixel_size)
+            self.assertEqual(saved.per_roi, defaults.per_roi)
+            self.assertEqual(saved.stick_x, defaults.stick_x)
+        finally:
+            win.set_theme_mode("dark")
+            win.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -42,9 +42,19 @@ def load_tiff_stack(file: Path, default_dark: Optional[float] = None) -> Stack:
 
     nangle, height, width = arr.shape
     if not np.issubdtype(arr.dtype, np.integer):
-        span = float(np.ptp(arr))
-        if span > 0:
-            stack_vals = (65535.0 * (arr - np.amin(arr)) / span).astype(np.uint16)
+        arr_f = np.asarray(arr, dtype=np.float64)
+        finite = arr_f[np.isfinite(arr_f)]
+        if finite.size:
+            vmin = float(np.min(finite))
+            vmax = float(np.max(finite))
+            span = vmax - vmin
+            if span > 0:
+                clean = np.nan_to_num(arr_f, nan=vmin, posinf=vmax, neginf=vmin)
+                stack_vals = np.clip(
+                    65535.0 * (clean - vmin) / span, 0.0, 65535.0
+                ).astype(np.uint16)
+            else:
+                stack_vals = np.zeros_like(arr, dtype=np.uint16)
         else:
             stack_vals = np.zeros_like(arr, dtype=np.uint16)
     else:
@@ -66,7 +76,8 @@ def load_mask_file(mask_folder: Path, datastack: DataStack) -> Optional[np.ndarr
     mask_file = (Path(mask_folder) / datastack.name).with_suffix(".png")
     if not mask_file.exists():
         return None
-    im_binarized = np.asarray(Image.open(mask_file), dtype=np.float64)
+    with Image.open(mask_file) as im:
+        im_binarized = np.asarray(im, dtype=np.float64)
     if im_binarized.ndim == 3:
         im_binarized = im_binarized[..., 0]
     peak = float(np.amax(im_binarized))
@@ -150,9 +161,14 @@ class DropPayload:
 def list_tiff_files(folder: Path) -> List[Path]:
     """Return all ``.tif`` / ``.tiff`` files in ``folder`` sorted case-insensitively."""
     return sorted(
-        p
-        for p in Path(folder).iterdir()
-        if p.is_file() and p.suffix.lower() in TIFF_SUFFIXES
+        (
+            p
+            for p in Path(folder).iterdir()
+            if p.is_file()
+            and not p.name.startswith(".")
+            and p.suffix.lower() in TIFF_SUFFIXES
+        ),
+        key=lambda p: p.name.lower(),
     )
 
 

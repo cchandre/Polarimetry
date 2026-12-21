@@ -98,8 +98,13 @@ def _compute_contours_for_stack(
             raw_contours, config.canny_min_length, config.canny_window
         )
     if config.edge_method == "download" and config.edge_mask is not None:
+        mask_u8 = (
+            config.edge_mask
+            if config.edge_mask.dtype == np.uint8
+            else ((config.edge_mask > 0).astype(np.uint8) * 255)
+        )
         raw_contours, _ = cv2.findContours(
-            config.edge_mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE
+            mask_u8, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE
         )
         return smooth_contours(
             raw_contours, config.canny_min_length, config.canny_window
@@ -159,6 +164,14 @@ def process_single_stack(
         base_mask = preloaded_mask
     elif config.analysis_option == "Mask" and config.mask_folder is not None:
         loaded_mask = load_mask_file(config.mask_folder, datastack)
+        if loaded_mask is not None and loaded_mask.shape != (
+            datastack.height,
+            datastack.width,
+        ):
+            raise ValueError(
+                f"Mask for '{datastack.name}' has shape {loaded_mask.shape}, "
+                f"expected {(datastack.height, datastack.width)}."
+            )
         base_mask = (
             loaded_mask
             if loaded_mask is not None
@@ -183,7 +196,9 @@ def process_single_stack(
             mask=mask_for_thrsh,
         )
 
-    effective_per_roi = config.per_roi and bool(datastack.rois)
+    effective_per_roi = config.per_roi and any(
+        r.get("select") for r in datastack.rois
+    )
     roi_map, mask = compute_roi_map(
         datastack, base_mask, effective_ilow, effective_per_roi
     )

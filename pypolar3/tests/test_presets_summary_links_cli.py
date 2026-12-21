@@ -356,6 +356,137 @@ class TestPresetsSummaryLinksCLI(unittest.TestCase):
         finally:
             win.close()
 
+    def test_docked_figure_undock_and_close_icon_buttons(self) -> None:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from matplotlib.figure import Figure
+        from PySide6.QtWidgets import QApplication, QPushButton
+
+        from pypolar.ui.app import Polarimetry
+
+        app = QApplication.instance() or QApplication([])
+        win = Polarimetry()
+        try:
+            win._sync_figures_tab(True)
+            assert win.docked_figures_widget is not None
+            fig1 = Figure()
+            fig1.add_subplot(111)
+            fig2 = Figure()
+            fig2.add_subplot(111)
+
+            win.docked_figures_widget.add_figure(fig1, "Rho Composite sample")
+            win.docked_figures_widget.add_figure(fig2, "Psi Composite sample")
+            self.assertEqual(len(win.docked_figures_widget.figures), 2)
+
+            # Every card has both an icon-based Undock button and Close button
+            undock_btns = win.docked_figures_widget.findChildren(
+                QPushButton, "DockedUndockButton"
+            )
+            close_btns = win.docked_figures_widget.findChildren(
+                QPushButton, "DockedCloseButton"
+            )
+            self.assertEqual(len(undock_btns), 2)
+            self.assertEqual(len(close_btns), 2)
+            for btn in undock_btns + close_btns:
+                self.assertFalse(btn.icon().isNull())
+                self.assertEqual(btn.text(), "")
+
+            # Clicking Undock moves fig1 into a live standalone window still in _all_output_figures
+            undock_btns[0].click()
+            app.processEvents()
+            self.assertEqual(len(win.docked_figures_widget.figures), 1)
+            self.assertEqual(len(win._undocked_figure_windows), 1)
+            self.assertIn(fig1, win._all_output_figures())
+            self.assertEqual(
+                win._undocked_figure_windows[0].windowTitle(), "Rho Composite sample"
+            )
+
+            # Closing the remaining docked card via its Close icon removes fig2
+            remaining_close = win.docked_figures_widget.findChildren(
+                QPushButton, "DockedCloseButton"
+            )
+            self.assertEqual(len(remaining_close), 1)
+            remaining_close[0].click()
+            app.processEvents()
+            self.assertEqual(len(win.docked_figures_widget.figures), 0)
+
+            # Close Figures also closes undocked windows
+            win.close_all_figures()
+            app.processEvents()
+            self.assertEqual(len(win._undocked_figure_windows), 0)
+        finally:
+            win.close()
+
+    def test_p1_p2_ui_regressions_edge_preset_contrast_and_dock_stretch(self) -> None:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from matplotlib.figure import Figure
+        from PySide6.QtWidgets import QApplication
+
+        from pypolar.core.models import Stack
+        from pypolar.ui.app import Polarimetry
+
+        app = QApplication.instance() or QApplication([])
+        win = Polarimetry()
+        try:
+            stack = Stack(Path("/tmp/p1_p2_ui_test.tif"))
+            stack.nangle, stack.height, stack.width = 4, 16, 16
+            stack.values = np.linspace(10.0, 200.0, 4 * 16 * 16).reshape(4, 16, 16)
+            stack.intensity = stack.get_intensity(dark=0.0)
+            win.stack = stack
+            win.datastack = win.define_datastack(stack)
+
+            # 1. Closing Edge Detection tab must not leave deleted spinboxes breaking collect_analysis_preset
+            win.edge_method = "compute"
+            win._insert_edge_detection_tab()
+            win._remove_edge_detection()
+            app.processEvents()
+            preset_after_remove = win.collect_analysis_preset()
+            self.assertFalse(preset_after_remove.edge_detection)
+            self.assertEqual(preset_after_remove.canny_low, 60.0)
+
+            # 2. Contrast toggle buttons alternate between 100 -> 50 -> 100
+            win.contrast_intensity_slider.setValue(100)
+            win.contrast_intensity_button_callback()
+            self.assertEqual(win.contrast_intensity_slider.value(), 50)
+            win.contrast_intensity_button_callback()
+            self.assertEqual(win.contrast_intensity_slider.value(), 100)
+
+            win.contrast_thrsh_slider.setValue(100)
+            win.contrast_thrsh_button_callback()
+            self.assertEqual(win.contrast_thrsh_slider.value(), 50)
+            win.contrast_thrsh_button_callback()
+            self.assertEqual(win.contrast_thrsh_slider.value(), 100)
+
+            # 3. apply_analysis_preset preserves ilow and updates Live Fit Inspector availability
+            custom_preset = AnalysisPreset(
+                method="SHG",
+                ilow=400.0,
+                polar_dir="counterclockwise",
+            )
+            win.apply_analysis_preset(custom_preset)
+            self.assertFalse(win.live_inspector_btn.isEnabled())
+            self.assertAlmostEqual(win._current_ilow_float(), 400.0, places=1)
+            self.assertEqual(
+                win.polarization_button.text(), "Direction: Counter-clockwise"
+            )
+
+            # 4. DockedFiguresWidget._relayout resets unused column stretch when shrinking columns
+            win._sync_figures_tab(True)
+            assert win.docked_figures_widget is not None
+            fig1, fig2 = Figure(), Figure()
+            fig1.add_subplot(111)
+            fig2.add_subplot(111)
+            win.docked_figures_widget.add_figure(fig1, "Fig 1")
+            win.docked_figures_widget.add_figure(fig2, "Fig 2")
+            self.assertEqual(win.docked_figures_widget._grid.columnStretch(1), 1)
+            win.docked_figures_widget._cols_combo.setCurrentText("1")
+            self.assertEqual(win.docked_figures_widget._grid.columnStretch(1), 0)
+        finally:
+            win.close()
+
 
 if __name__ == "__main__":
     unittest.main()

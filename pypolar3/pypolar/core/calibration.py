@@ -295,12 +295,17 @@ class Calibration:
 
         axs[0].format_coord = _make_formatter(0, "\u03C1")
         axs[1].format_coord = _make_formatter(1, "\u03C8")
+        from pypolar.plotting.figures import apply_figure_theme
+
+        apply_figure_theme(fig)
 
     @classmethod
     def list_labels(cls, method: str) -> List[str]:
         """Return available calibration preset labels for ``method``."""
         if method == "1PF":
             return list(cls.DICT_1PF.keys())
+        if method == "4POLAR 3D":
+            return [k for k in cls.DICT_4POLAR.keys() if not k.endswith("_2D")]
         if method.startswith("4POLAR"):
             return list(cls.DICT_4POLAR.keys())
         return [" "]
@@ -350,7 +355,9 @@ def organize_per_disk(
         entry["rho_values"].append(float(row[idx["MeanRho"]]))
 
     for details in disk_data.values():
-        details["std_psi"] = float(np.std(details["psi_values"]))
+        arr = np.asarray(details["psi_values"], dtype=float)
+        finite = arr[np.isfinite(arr)]
+        details["std_psi"] = float(np.std(finite)) if finite.size else float("inf")
     return dict(disk_data)
 
 
@@ -359,10 +366,12 @@ def get_lowest_std_psi(
 ) -> Tuple[Dict[str, Dict[str, Any]], Optional[Dict[str, Any]]]:
     """Return the ``count`` disks with lowest ``std_psi`` plus the no-distortion disk."""
     no_distortion = disk_data.get(NO_DISTORTION_DISK)
-    sorted_items = sorted(
-        disk_data.items(),
-        key=lambda item: item[1].get("std_psi", float("inf")),
-    )
+
+    def _rank_key(item: Tuple[str, Dict[str, Any]]) -> float:
+        val = float(item[1].get("std_psi", float("inf")))
+        return val if np.isfinite(val) else float("inf")
+
+    sorted_items = sorted(disk_data.items(), key=_rank_key)
     return dict(sorted_items[:count]), no_distortion
 
 

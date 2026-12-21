@@ -126,19 +126,23 @@ class AnalysisPreset:
     def from_dict(cls, data: Mapping[str, Any]) -> AnalysisPreset:
         """Parse and validate an :class:`AnalysisPreset` from a JSON dictionary."""
         d = cls()
-        method = str(data.get("method", d.method))
+        def _str(key: str, default: str) -> str:
+            val = data.get(key, default)
+            return default if val is None else str(val)
+
+        method = _str("method", d.method)
         if method not in POLARIMETRY_METHODS:
             method = d.method
 
-        polar_dir = str(data.get("polar_dir", d.polar_dir)).lower()
+        polar_dir = _str("polar_dir", d.polar_dir).lower()
         if polar_dir not in ("clockwise", "counterclockwise"):
             polar_dir = d.polar_dir
 
-        option = str(data.get("analysis_option", d.analysis_option))
+        option = _str("analysis_option", d.analysis_option)
         if option not in ("Thresholding", "Mask", "ROI"):
             option = d.analysis_option
 
-        auto_thrsh = str(data.get("auto_threshold_method", d.auto_threshold_method)).strip()
+        auto_thrsh = _str("auto_threshold_method", d.auto_threshold_method).strip()
         if auto_thrsh:
             match = next(
                 (m for m in AUTO_THRESHOLD_METHODS if m.lower() == auto_thrsh.lower()),
@@ -146,14 +150,14 @@ class AnalysisPreset:
             )
             auto_thrsh = match
 
-        sb_loc = str(data.get("scale_bar_location", d.scale_bar_location)).strip().lower()
+        sb_loc = _str("scale_bar_location", d.scale_bar_location).strip().lower()
         if sb_loc not in ("lower right", "lower left", "upper right", "upper left"):
             sb_loc = d.scale_bar_location
-        sb_color = str(data.get("scale_bar_color", d.scale_bar_color) or "").strip() or d.scale_bar_color
+        sb_color = _str("scale_bar_color", d.scale_bar_color).strip() or d.scale_bar_color
 
         return cls(
-            name=str(data.get("name", d.name)),
-            notes=str(data.get("notes", d.notes)),
+            name=_str("name", d.name),
+            notes=_str("notes", d.notes),
             method=method,
             dark=_to_float(data.get("dark"), d.dark),
             manual_dark=_to_bool(data.get("manual_dark"), d.manual_dark),
@@ -172,10 +176,10 @@ class AnalysisPreset:
             stick_rotation=_to_float(data.get("stick_rotation"), d.stick_rotation),
             figure_rotation=_to_float(data.get("figure_rotation"), d.figure_rotation),
             reference_angle=_to_float(data.get("reference_angle"), d.reference_angle),
-            calibration_label=str(data.get("calibration_label", d.calibration_label)),
-            calibration_path=str(data.get("calibration_path", d.calibration_path)),
-            polar_order=str(data.get("polar_order", d.polar_order)),
-            registration_path=str(data.get("registration_path", d.registration_path)),
+            calibration_label=_str("calibration_label", d.calibration_label),
+            calibration_path=_str("calibration_path", d.calibration_path),
+            polar_order=_str("polar_order", d.polar_order),
+            registration_path=_str("registration_path", d.registration_path),
             analysis_option=option,
             ilow=_to_float(data.get("ilow"), d.ilow),
             auto_threshold_method=auto_thrsh,
@@ -192,7 +196,7 @@ class AnalysisPreset:
             layer_width=_to_int(data.get("layer_width"), d.layer_width, min_val=1),
             show_figures=_to_bool4(data.get("show_figures"), d.show_figures),
             save_figures=_to_bool4(data.get("save_figures"), d.save_figures),
-            figure_extension=str(data.get("figure_extension", d.figure_extension)),
+            figure_extension=_str("figure_extension", d.figure_extension),
             export_csv=_to_bool(data.get("export_csv"), d.export_csv),
             export_mat=_to_bool(data.get("export_mat"), d.export_mat),
             export_excel=_to_bool(data.get("export_excel"), d.export_excel),

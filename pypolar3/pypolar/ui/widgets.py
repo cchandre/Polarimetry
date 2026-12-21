@@ -22,6 +22,7 @@ from PySide6.QtGui import (
     QImage,
     QLinearGradient,
     QPainter,
+    QPainterPath,
     QPen,
     QPixmap,
     QPolygonF,
@@ -251,7 +252,9 @@ def load_tinted_icon(
     return icon
 
 
-_VECTOR_ICONS = frozenset({"csv_file", "plot_lowest", "plot_all"})
+_VECTOR_ICONS = frozenset(
+    {"csv_file", "plot_lowest", "plot_all", "subplots", "edit_parameters", "live_fit"}
+)
 
 
 def _render_vector_pixmap(
@@ -338,6 +341,57 @@ def _render_vector_pixmap(
         )
         for dx, dy in dots:
             painter.drawEllipse(QPointF(dx, dy), 0.95, 0.95)
+
+    elif stem == "subplots":
+        # Bold Material-style 3-slider tune icon matching PyPOLAR toolbar icon weight
+        painter.setPen(_pen(2.2))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        # Row 1 (knob left)
+        painter.drawLine(QPointF(2.8, 5.5), QPointF(6.5, 5.5))
+        painter.drawLine(QPointF(11.5, 5.5), QPointF(21.2, 5.5))
+        painter.drawLine(QPointF(9.0, 2.8), QPointF(9.0, 8.2))
+        # Row 2 (knob right)
+        painter.drawLine(QPointF(2.8, 12.0), QPointF(13.5, 12.0))
+        painter.drawLine(QPointF(18.5, 12.0), QPointF(21.2, 12.0))
+        painter.drawLine(QPointF(16.0, 9.3), QPointF(16.0, 14.7))
+        # Row 3 (knob center-left)
+        painter.drawLine(QPointF(2.8, 18.5), QPointF(8.5, 18.5))
+        painter.drawLine(QPointF(13.5, 18.5), QPointF(21.2, 18.5))
+        painter.drawLine(QPointF(11.0, 15.8), QPointF(11.0, 21.2))
+
+    elif stem == "edit_parameters":
+        # Bold axes + rising curve with nodes matching PyPOLAR toolbar icon weight
+        painter.setPen(_pen(2.2))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPolyline(
+            QPolygonF([QPointF(3.0, 3.0), QPointF(3.0, 20.8), QPointF(21.0, 20.8)])
+        )
+        curve = (
+            QPointF(6.5, 16.0),
+            QPointF(10.8, 9.8),
+            QPointF(14.8, 12.8),
+            QPointF(20.2, 5.0),
+        )
+        painter.setPen(_pen(2.0))
+        painter.drawPolyline(QPolygonF(list(curve)))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(qc)
+        for pt in curve:
+            painter.drawEllipse(pt, 1.75, 1.75)
+
+    elif stem == "live_fit":
+        # Smooth sinusoidal modulation curve with measured data points
+        path = QPainterPath()
+        path.moveTo(2.6, 12.0)
+        path.cubicTo(4.6, 3.6, 10.0, 3.6, 12.0, 12.0)
+        path.cubicTo(14.0, 20.4, 19.4, 20.4, 21.4, 12.0)
+        painter.setPen(_pen(2.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(qc)
+        for pt in (QPointF(7.3, 5.7), QPointF(12.0, 12.0), QPointF(16.7, 18.3)):
+            painter.drawEllipse(pt, 1.95, 1.95)
 
     painter.end()
     pm.setDevicePixelRatio(dpr)
@@ -467,6 +521,8 @@ class ToggleSwitch(QCheckBox):
         return self.contentsRect().contains(pos)
 
     def paintEvent(self, _event: Any) -> None:
+        if self._anim.state() != QVariantAnimation.State.Running:
+            self._thumb_pos = 1.0 if self.isChecked() else 0.0
         p = get_palette()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -526,13 +582,14 @@ class SectionLabel(QLabel):
 
 
 class CardFrame(QFrame):
-    """Rounded card with an orange accent bar, title bar, optional header control, and body."""
+    """Rounded card with an accent bar, title bar, optional header control, and body."""
 
     def __init__(
         self,
         title: str,
         parent: Optional[QWidget] = None,
         header_widget: Optional[QWidget] = None,
+        accent_variant: Optional[str] = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("Card")
@@ -546,6 +603,8 @@ class CardFrame(QFrame):
 
         accent_bar = QFrame(self)
         accent_bar.setObjectName("CardAccentBar")
+        if accent_variant:
+            accent_bar.setProperty("variant", accent_variant)
         accent_bar.setFixedSize(3, 16)
         header_row.addWidget(accent_bar)
 

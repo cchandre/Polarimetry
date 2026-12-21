@@ -114,7 +114,7 @@ class ColorbarSpec:
     color: str = "k"
     label_side: str = "bottom"
     colorblind: bool = True
-    nbr_ticks: int = 8
+    nbr_ticks: int = 10
     figsize: float = 5.0
     aspect_ratio: int = 20
     font_size: int = 12
@@ -201,7 +201,11 @@ def build_colorbar_figure(
         var_range = (var_range[0], var_range[0] + 1.0)
 
     ticks_raw = np.linspace(var_range[0], var_range[1], nbr_ticks)
-    labels = [] if label_side == "none" else _format_tick_labels(spec.variable, ticks_raw)
+    labels = (
+        [""] * len(ticks_raw)
+        if label_side == "none"
+        else _format_tick_labels(spec.variable, ticks_raw)
+    )
 
     if preview_bg is None:
         preview_bg = "#1B1E24" if _is_light_color(spec.color) else "#FFFFFF"
@@ -316,20 +320,30 @@ def build_colorbar_figure(
                 np.linspace(theta_min_rad, theta_max_rad, 360),
                 np.linspace(0.0, outer_radius, 32),
             )
+            color_vmin = (
+                0.0
+                if spec.variable.startswith("Rho") and spec.colorbar_type == "polar90"
+                else theta_min_rad
+            )
+            color_vmax = (
+                np.deg2rad(180.0)
+                if spec.variable.startswith("Rho") and spec.colorbar_type == "polar90"
+                else theta_max_rad
+            )
             ax.pcolormesh(
                 theta_grid,
                 r_grid,
                 theta_grid,
                 cmap=colormap,
-                vmin=theta_min_rad,
-                vmax=theta_max_rad,
+                vmin=color_vmin,
+                vmax=color_vmax,
                 shading="auto",
             )
             ax.set_rticks([])
             ax.set_rorigin(rorigin)
 
             polar_labels = list(labels)
-            if polar_labels:
+            if label_side != "none" and polar_labels:
                 if spec.colorbar_type == "polar180":
                     polar_labels[-1] = polar_labels[-1] + "   "
                 if theta_dir == -1:

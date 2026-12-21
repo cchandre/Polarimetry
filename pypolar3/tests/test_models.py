@@ -56,6 +56,43 @@ class TestModels(unittest.TestCase):
         self.assertEqual(s2.display_style, "{:.2f}")
         self.assertEqual(rho.display_style, "{:.0f}")
 
+    def test_non_square_binning_and_rotated_imshow_preserves_zero(self) -> None:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from pypolar.core.analysis import bin_field
+
+        # Horizontal gradient (constant along y, linear along x)
+        stack = self._make_stack(shape=(2, 10, 10), fill=0.0)
+        x_ramp = np.arange(10, dtype=float)[None, :]
+        stack.values = np.broadcast_to(x_ramp, (2, 10, 10)).copy()
+
+        # Binning only along height (bw=1, bh=5) leaves a purely horizontal ramp unchanged
+        binned_h = stack.get_intensity(dark=0.0, bin_size=(1, 5))
+        np.testing.assert_allclose(binned_h, 2.0 * np.broadcast_to(x_ramp, (10, 10)))
+
+        # Binning only along width (bw=5, bh=1) smooths along x
+        binned_w = stack.get_intensity(dark=0.0, bin_size=(5, 1))
+        self.assertGreater(float(np.amax(np.abs(binned_w - binned_h))), 0.1)
+
+        # bin_field uses the same (bw, bh) axis convention
+        bf_h = bin_field(stack.values, (1, 5))
+        np.testing.assert_allclose(bf_h, stack.values)
+
+        # Variable.imshow with rotation must preserve valid 0.0 pixels at the center
+        vals = np.zeros((16, 16), dtype=float)
+        psi = Variable("Psi", values=vals)
+        fig, ax = plt.subplots()
+        try:
+            handle = psi.imshow(vmin=0.0, vmax=180.0, rotation=30.0, ax=ax)
+            arr = np.asarray(np.ma.filled(handle.get_array(), np.nan), dtype=float)
+            self.assertTrue(np.isfinite(arr[8, 8]))
+            self.assertAlmostEqual(float(arr[8, 8]), 0.0, places=3)
+            # Corner rotated outside original image should be NaN
+            self.assertTrue(np.isnan(arr[0, 0]))
+        finally:
+            plt.close(fig)
+
 
 if __name__ == "__main__":
     unittest.main()

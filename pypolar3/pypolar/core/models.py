@@ -87,9 +87,10 @@ class Stack:
     ) -> np.ndarray:
         """Compute total dark-subtracted intensity with optional spatial binning."""
         intensity = np.sum(np.maximum(self.values.astype(float) - dark, 0.0), axis=0)
-        if all(s == 1 for s in bin_size):
+        bw, bh = int(bin_size[0]), int(bin_size[1])
+        if bw <= 1 and bh <= 1:
             return intensity
-        return uniform_filter(intensity, size=tuple(bin_size), mode="reflect")
+        return uniform_filter(intensity, size=(bh, bw), mode="reflect")
 
     def compute_dark(self, size_cell: int = DEFAULT_DARK_CELL_SIZE) -> float:
         """Estimate the dark background level from the darkest image cell."""
@@ -269,8 +270,9 @@ class Variable:
         if self.name == "Rho":
             field = np.mod(2 * (field + rotation), 360) / 2
         if rotation:
-            field = rotate(field, rotation, reshape=False, order=0, mode="constant")
-            field[field == 0] = np.nan
+            field = rotate(
+                field, rotation, reshape=False, order=0, mode="constant", cval=np.nan
+            )
         handle = ax.imshow(
             field,
             vmin=vmin,
@@ -305,7 +307,7 @@ class Variable:
         else:
             data_vals = self.values[np.isfinite(self.values)].copy()
 
-        if self.name in ("Rho", "Rho_angle"):
+        if self.name == "Rho":
             data_vals = np.mod(2 * (data_vals + rotation), 360) / 2
 
         vmin_, vmax_ = (0.0, 180.0) if self.name.startswith("Rho") else (vmin, vmax)
@@ -392,15 +394,16 @@ class Variable:
         else:
             ax.set_xlim((vmin_, vmax_))
             ax.set_xlabel(self.latex, fontsize=20)
-            suffix = "\u00B0" if self.name == "Psi" else ""
-            precision = ".0f" if self.name == "Psi" else ".2f"
+            is_psi = self.name in ("Psi", "Psi_contour")
+            suffix = "\u00B0" if is_psi else ""
+            precision = ".0f" if is_psi else ".2f"
             ax.format_coord = (
                 lambda x, y: f"{self.unicode} = {x:{precision}}{suffix}, count = {y:.0f}"
             )
-            if self.name == "Psi":
-                ticks = ax.get_xticks()
-                labels = [f"{lbl.get_text()}\u00B0" for lbl in ax.get_xticklabels()]
-                ax.set_xticks(ticks, labels=labels)
+            if is_psi:
+                ax.xaxis.set_major_formatter(
+                    mpl.ticker.FuncFormatter(lambda x, _pos: f"{x:.0f}\u00B0")
+                )
 
 
 @dataclass

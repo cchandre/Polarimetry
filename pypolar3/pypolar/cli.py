@@ -126,7 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--polar-order",
-        help="4POLAR quadrant polarization order string (e.g. '0, 90, 45, 135').",
+        help="4POLAR quadrant polarization order string (e.g. 'UL90-UR0-LR135-LL45').",
     )
     parser.add_argument(
         "--roi-folder",
@@ -182,6 +182,7 @@ def _build_preset_from_args(args: argparse.Namespace) -> AnalysisPreset:
         if cand.exists():
             preset.calibration_path = str(cand)
         else:
+            preset.calibration_path = ""
             preset.calibration_label = args.calibration
     if args.registration:
         preset.registration_path = str(Path(args.registration).expanduser())
@@ -239,10 +240,14 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
     # Resolve calibration & registration
     calibration = None
     if preset.method in ("1PF", "4POLAR 2D", "4POLAR 3D"):
-        if preset.calibration_path and Path(preset.calibration_path).exists():
+        if preset.calibration_path:
+            cal_path = Path(preset.calibration_path)
+            if not cal_path.exists():
+                print(f"Error: Calibration file not found: {cal_path}", file=sys.stderr)
+                return 2
             calibration = Calibration(
                 preset.method,
-                file_path=Path(preset.calibration_path),
+                file_path=cal_path,
                 interactive=False,
             )
         else:
@@ -251,9 +256,22 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
                 label=preset.calibration_label,
                 interactive=False,
             )
+        if preset.method == "1PF" and calibration.RhoPsi is None:
+            print(
+                f"Error: Could not load 1PF calibration {preset.calibration_path or preset.calibration_label!r}.",
+                file=sys.stderr,
+            )
+            return 2
+        if preset.method.startswith("4POLAR") and calibration.invKmat is None:
+            print(
+                f"Error: Could not load {preset.method} calibration {preset.calibration_path or preset.calibration_label!r}.",
+                file=sys.stderr,
+            )
+            return 2
 
     registration = None
     polar_indices = None
+    resolved_polar_order = preset.polar_order
     if preset.method.startswith("4POLAR"):
         if not preset.registration_path or not Path(preset.registration_path).exists():
             print(
@@ -267,6 +285,7 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         if order_key not in order_map:
             print(f"Error: Invalid 4POLAR polar order: {order_key!r}", file=sys.stderr)
             return 2
+        resolved_polar_order = order_key
         polar_indices = order_map[order_key]
 
     roi_folder = Path(args.roi_folder).expanduser() if args.roi_folder else None
@@ -277,8 +296,11 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         mask_folder = files[0].parent
 
     params = preset.to_analysis_params(
-        calibration_name=calibration.name if calibration is not None else ""
+        calibration_name=calibration.name if calibration is not None else "",
+        beads_name=str(registration.get("name_beads", "")) if registration else "",
     )
+    if resolved_polar_order:
+        params.polar_order = resolved_polar_order
     config = BatchJobConfig(
         params=params,
         analysis_option=preset.analysis_option,

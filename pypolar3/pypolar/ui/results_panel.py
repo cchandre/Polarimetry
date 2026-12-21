@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import csv
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -17,6 +17,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMainWindow,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QStackedWidget,
@@ -29,7 +31,7 @@ from PySide6.QtWidgets import (
 from pypolar.core.analysis import format_summary_tsv
 from pypolar.plotting.toolbar import PyPOLARCanvasWidget
 from pypolar.ui.platform_integration import format_shortcut
-from pypolar.ui.widgets import IconRegistry
+from pypolar.ui.widgets import IconRegistry, IconToolButton
 
 
 def _is_numeric_cell(val: Any) -> bool:
@@ -276,11 +278,51 @@ class SummaryTableWidget(QWidget):
         out = Path(selected)
         if out.suffix.lower() != ".csv":
             out = out.with_suffix(".csv")
-        with out.open("w", encoding="utf-8", newline="") as fh:
-            writer = csv.writer(fh)
-            writer.writerow(self._headers)
-            writer.writerows(self._rows)
-        self.status_message.emit(f"Exported summary table to {out.name}")
+        try:
+            with out.open("w", encoding="utf-8", newline="") as fh:
+                writer = csv.writer(fh)
+                writer.writerow(self._headers)
+                writer.writerows(self._rows)
+            self.status_message.emit(f"Exported summary table to {out.name}")
+        except OSError as exc:
+            QMessageBox.critical(
+                self,
+                "Export CSV Failed",
+                f"Could not save summary statistics to {out}:\n{exc}",
+            )
+
+
+class UndockedFigureWindow(QMainWindow):
+    """Standalone window hosting a Matplotlib figure undocked from :class:`DockedFiguresWidget`."""
+
+    closed = Signal(object)
+
+    def __init__(
+        self,
+        fig: Any,
+        canvas_widget: PyPOLARCanvasWidget,
+        title: str,
+        *,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.figure = fig
+        self.canvas_widget = canvas_widget
+        self.setWindowTitle(title)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        canvas_widget.setParent(self)
+        self.setCentralWidget(canvas_widget)
+        self.resize(720, 620)
+        fig._undocked_window = self  # type: ignore[attr-defined]
+        canvas_widget.canvas.draw_idle()
+
+    def closeEvent(self, event: Any) -> None:
+        try:
+            self.figure._undocked_window = None  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        self.closed.emit(self)
+        super().closeEvent(event)
 
 
 class DockedFiguresWidget(QWidget):
@@ -291,13 +333,20 @@ class DockedFiguresWidget(QWidget):
         icons: IconRegistry,
         *,
         on_figure_removed: Optional[Callable[[Any], None]] = None,
+        on_figure_undocked: Optional[
+            Callable[[Any, PyPOLARCanvasWidget, str], Any]
+        ] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self._icons = icons
         self._on_figure_removed = on_figure_removed
+        self._on_figure_undocked = on_figure_undocked
         self._cards: List[QFrame] = []
         self._figures: List[Any] = []
+        self._card_canvases: Dict[int, PyPOLARCanvasWidget] = {}
+        self._card_titles: Dict[int, str] = {}
+        self._standalone_windows: List[UndockedFigureWindow] = []
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(12, 10, 12, 10)
@@ -306,7 +355,7 @@ class DockedFiguresWidget(QWidget):
         bar = QHBoxLayout()
         bar.setSpacing(8)
         self._count_label = QLabel(
-            "Enable 'Dock output figures in tab' (Options) and run analysis to view figures here.",
+            "Enable 'Dock output figures in Figures tab' (Options) and run analysis to view figures here.",
             self,
         )
         self._count_label.setObjectName("MutedLabel")
@@ -350,14 +399,37 @@ class DockedFiguresWidget(QWidget):
 
         hdr = QHBoxLayout()
         hdr.setContentsMargins(6, 2, 2, 2)
+        hdr.setSpacing(4)
         lbl = QLabel(title, card)
         lbl.setStyleSheet("font-weight: 700; border: none; background: transparent;")
         hdr.addWidget(lbl, stretch=1)
 
-        close_btn = QPushButton("\u00D7", card)
-        close_btn.setFixedSize(24, 24)
-        close_btn.setToolTip("Close this docked figure")
-        close_btn.clicked.connect(lambda _c=False, c=card, f=fig: self._remove_card(c, f))
+        undock_btn = IconToolButton(
+            self._icons.get("open_in_new", size=16),
+            tooltip="Undock figure into a separate window",
+            parent=card,
+            variant="ghost-icon",
+            size=26,
+        )
+        undock_btn.setObjectName("DockedUndockButton")
+        undock_btn.setIconSize(QSize(15, 15))
+        undock_btn.clicked.connect(
+            lambda _c=False, c=card, f=fig: self._undock_card(c, f)
+        )
+        hdr.addWidget(undock_btn)
+
+        close_btn = IconToolButton(
+            self._icons.get("close", size=16),
+            tooltip="Close this docked figure",
+            parent=card,
+            variant="ghost-icon",
+            size=26,
+        )
+        close_btn.setObjectName("DockedCloseButton")
+        close_btn.setIconSize(QSize(14, 14))
+        close_btn.clicked.connect(
+            lambda _c=False, c=card, f=fig: self._remove_card(c, f)
+        )
         hdr.addWidget(close_btn)
         card_layout.addLayout(hdr)
 
@@ -367,8 +439,53 @@ class DockedFiguresWidget(QWidget):
         fig.docked_title = title  # type: ignore[attr-defined]
         self._cards.append(card)
         self._figures.append(fig)
+        self._card_canvases[id(card)] = canvas_widget
+        self._card_titles[id(card)] = title
         self._relayout()
         return canvas_widget
+
+    def undock_figure(self, fig: Any) -> Optional[Any]:
+        """Pop the docked figure ``fig`` out into a standalone window."""
+        if fig in self._figures:
+            idx = self._figures.index(fig)
+            if 0 <= idx < len(self._cards):
+                return self._undock_card(self._cards[idx], fig)
+        return None
+
+    def _undock_card(self, card: QFrame, fig: Any) -> Optional[Any]:
+        canvas_widget = self._card_canvases.pop(id(card), None)
+        title = self._card_titles.pop(id(card), getattr(fig, "docked_title", "Figure"))
+        if card in self._cards:
+            self._cards.remove(card)
+        if fig in self._figures:
+            self._figures.remove(fig)
+
+        if canvas_widget is not None:
+            layout = card.layout()
+            if layout is not None:
+                layout.removeWidget(canvas_widget)
+            canvas_widget.setParent(None)
+
+        card.setParent(None)
+        card.deleteLater()
+        self._relayout()
+
+        if canvas_widget is None:
+            return None
+        if self._on_figure_undocked is not None:
+            return self._on_figure_undocked(fig, canvas_widget, title)
+
+        win = UndockedFigureWindow(fig, canvas_widget, title)
+        win.closed.connect(
+            lambda w: self._standalone_windows.remove(w)
+            if w in self._standalone_windows
+            else None
+        )
+        self._standalone_windows.append(win)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        return win
 
     def remove_figure(self, fig: Any) -> None:
         """Remove a docked figure card matching ``fig`` if present."""
@@ -378,6 +495,8 @@ class DockedFiguresWidget(QWidget):
                 self._remove_card(self._cards[idx], fig)
 
     def _remove_card(self, card: QFrame, fig: Any) -> None:
+        self._card_canvases.pop(id(card), None)
+        self._card_titles.pop(id(card), None)
         if card in self._cards:
             self._cards.remove(card)
         if fig in self._figures:
@@ -392,11 +511,21 @@ class DockedFiguresWidget(QWidget):
         for fig in list(self._figures):
             if self._on_figure_removed is not None:
                 self._on_figure_removed(fig)
+        for win in list(self._standalone_windows):
+            try:
+                if self._on_figure_removed is not None:
+                    self._on_figure_removed(win.figure)
+                win.close()
+            except RuntimeError:
+                pass
+        self._standalone_windows.clear()
         for card in list(self._cards):
             card.setParent(None)
             card.deleteLater()
         self._cards.clear()
         self._figures.clear()
+        self._card_canvases.clear()
+        self._card_titles.clear()
         self._relayout()
 
     def _relayout(self) -> None:
@@ -408,9 +537,11 @@ class DockedFiguresWidget(QWidget):
             self._grid.addWidget(card, r, c)
         for c in range(ncols):
             self._grid.setColumnStretch(c, 1)
+        for c in range(ncols, max(self._grid.columnCount(), 3)):
+            self._grid.setColumnStretch(c, 0)
         if self._cards:
             self._count_label.setText(f"{len(self._cards)} docked figure(s)")
         else:
             self._count_label.setText(
-                "No docked figures — enable 'Dock output figures in tab' (Options) and run analysis."
+                "No docked figures — enable 'Dock output figures in Figures tab' (Options) and run analysis."
             )

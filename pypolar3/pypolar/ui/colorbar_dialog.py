@@ -40,6 +40,7 @@ from pypolar.plotting.colorbar import (
     save_colorbar_figure,
 )
 from pypolar.plotting.toolbar import PyPOLARCanvasWidget
+from pypolar.theme import get_palette
 from pypolar.ui.widgets import (
     CardFrame,
     ColormapSwatch,
@@ -272,7 +273,7 @@ class ColorbarDialog(QDialog):
 
         self.ticks_spin = QSpinBox(layout_card)
         self.ticks_spin.setRange(2, 30)
-        self.ticks_spin.setValue(8)
+        self.ticks_spin.setValue(10)
         self.ticks_spin.setToolTip("Number of evenly spaced ticks along the colorbar")
         layout_form.addRow("Number of ticks:", self.ticks_spin)
 
@@ -501,7 +502,9 @@ class ColorbarDialog(QDialog):
                 figsize=3.4,
                 font_size=max(7, min(spec.font_size, 12)),
             )
-            fig = build_colorbar_figure(preview_spec)
+            fig = build_colorbar_figure(
+                preview_spec, preview_bg=get_palette().bg_card
+            )
         except Exception as exc:
             if self._preview_canvas is not None:
                 self._preview_canvas.setVisible(False)
@@ -538,7 +541,7 @@ class ColorbarDialog(QDialog):
         self.color_combo.setCurrentText("k")
         self.label_side_combo.setCurrentText("bottom")
         self.colorblind_switch.setChecked(self._initial_colorblind)
-        self.ticks_spin.setValue(8)
+        self.ticks_spin.setValue(10)
         self.figsize_spin.setValue(5.0)
         self.aspect_spin.setValue(20)
         self.font_combo.setCurrentText("STIXGeneral")
@@ -577,11 +580,25 @@ class ColorbarDialog(QDialog):
             value_range=(vmin, vmax),
         )
 
+    def apply_theme_palette(self) -> None:
+        """Refresh Live Preview and any open colorbar windows to match the active theme."""
+        self.refresh_preview()
+        bg = get_palette().plot_bg
+        for win in list(self._open_windows):
+            try:
+                win.figure.set_facecolor(bg)
+                win.figure.patch.set_facecolor(bg)
+                for ax in win.figure.axes:
+                    ax.set_facecolor(bg)
+                win.canvas_widget.canvas.draw_idle()
+            except RuntimeError:
+                pass
+
     def show_colorbar(self) -> Optional[ColorbarFigureWindow]:
         """Build the colorbar figure and display it in a new figure window."""
         try:
             spec = self.current_spec()
-            fig = build_colorbar_figure(spec)
+            fig = build_colorbar_figure(spec, preview_bg=get_palette().plot_bg)
         except Exception as exc:
             QMessageBox.warning(
                 self,

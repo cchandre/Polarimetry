@@ -370,6 +370,103 @@ class TestIOAndCalibration(unittest.TestCase):
         dlg.close()
         win.close()
 
+    def test_save_stack_mat_uses_float32_and_masked_coords_and_imagej_luts(self) -> None:
+        import tifffile
+        from scipy.io import loadmat
+
+        from pypolar.io.writers import save_imagej_composite_tif
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            stack = Stack(folder / "mat_check.tif")
+            stack.nangle, stack.height, stack.width = 4, 4, 4
+            stack.intensity = np.full((4, 4), 100.0)
+            ds = DataStack(stack)
+            yy, xx = np.indices((4, 4), dtype=float)
+            ds.xmap, ds.ymap = xx.copy(), yy.copy()
+            # Introduce NaNs in unmasked pixels
+            rho_vals = np.full((4, 4), np.nan)
+            rho_vals[1, 2] = 42.5
+            rho_vals[2, 3] = 84.25
+            ds.xmap[np.isnan(rho_vals)] = np.nan
+            ds.ymap[np.isnan(rho_vals)] = np.nan
+            psi_vals = np.full((4, 4), np.nan)
+            psi_vals[1, 2] = 95.0
+            psi_vals[2, 3] = 105.0
+            ds.vars = [
+                Variable("Rho", values=rho_vals),
+                Variable("Psi", values=psi_vals),
+            ]
+            roi_map = np.ones((1, 4, 4), dtype=np.int32)
+
+            mat_path = save_stack_mat(ds, roi_map, method="1PF")
+            loaded = loadmat(str(mat_path))
+            self.assertEqual(loaded["Rho"].dtype, np.float32)
+            self.assertEqual(loaded["X"].ravel().tolist(), [2, 3])
+            self.assertEqual(loaded["Y"].ravel().tolist(), [1, 2])
+            np.testing.assert_allclose(loaded["Rho"].ravel(), [42.5, 84.25], rtol=1e-5)
+
+            # ImageJ composite TIFF must write planar (3, 256) LUTs
+            ij_path = save_imagej_composite_tif(ds, ds.vars[0], colorblind=False)
+            self.assertTrue(ij_path.is_file())
+            with tifffile.TiffFile(ij_path) as tf:
+                luts = tf.imagej_metadata["LUTs"]
+                self.assertEqual(len(luts), 2)
+                self.assertEqual(luts[0].shape, (3, 256))
+                self.assertEqual(luts[1].shape, (3, 256))
+
+    def test_p1_p2_io_and_calibration_regressions(self) -> None:
+        from pypolar.core.calibration import get_lowest_std_psi, organize_per_disk
+        from pypolar.io.readers import list_tiff_files
+        from pypolar.io.writers import _sanitize_excel_sheet_title
+
+        # 4POLAR 3D label list must not include 2D calibration files
+        labels_3d = Calibration.list_labels("4POLAR 3D")
+        self.assertTrue(all("_2D" not in lbl for lbl in labels_3d))
+
+        # NaN values in calibration ranking must not outrank valid disks
+        header = ["Calibration", "DiskNumber", "MeanPsi", "MeanRho"]
+        rows = [
+            ["disk_nan", 1, float("nan"), float("nan")],
+            ["disk_good", 2, 100.0, 45.0],
+            ["disk_good", 2, 102.0, 46.0],
+        ]
+        summary = organize_per_disk(rows, header)
+        top_disks, _ = get_lowest_std_psi(summary, 1)
+        self.assertEqual(list(top_disks.keys()), ["disk_good"])
+
+        # Excel sheet title sanitizer removes forbidden characters and enforces 31-char max
+        cleaned = _sanitize_excel_sheet_title("a:b[c]*d?/\\e_" + "x" * 40)
+        self.assertLessEqual(len(cleaned), 31)
+        for bad in ("[", "]", ":", "*", "?", "/", "\\"):
+            self.assertNotIn(bad, cleaned)
+
+        # list_tiff_files skips macOS AppleDouble ._*.tif dotfiles; merge_csv_files skips *_contour.csv & non-numeric
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "._hidden.tif").write_bytes(b"")
+            (root / "sample_b.tif").write_bytes(b"")
+            (root / "Sample_A.TIFF").write_bytes(b"")
+            listed = [p.name for p in list_tiff_files(root)]
+            self.assertEqual(listed, ["Sample_A.TIFF", "sample_b.tif"])
+
+            (root / "cell1.csv").write_text(
+                "PyPOLAR export\nX,Y,Rho,Psi\n1,2,45.0,90.0\n", encoding="utf-8"
+            )
+            (root / "cell1_contour.csv").write_text(
+                "PyPOLAR export\nX,Y,Rho\n1,2,120.0\n", encoding="utf-8"
+            )
+            (root / "summary_notes.csv").write_text(
+                "Summary\nName,Rho\ncell1,not_a_number\n", encoding="utf-8"
+            )
+            (root / "._cell1.csv").write_text(
+                "PyPOLAR export\nX,Y,Rho\n1,2,999.0\n", encoding="utf-8"
+            )
+            merged, vars_found = merge_csv_files(root)
+            self.assertEqual(vars_found, ["Rho", "Psi"])
+            np.testing.assert_allclose(merged["Rho"], [45.0])
+            np.testing.assert_allclose(merged["Psi"], [90.0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1082,7 +1082,7 @@ def stage_linux_deb_dir(
         f"Installed-Size: {installed_kb}\n"
         "Maintainer: Cristel Chandre <cristel.chandre@cnrs.fr>\n"
         "Homepage: https://www.fresnel.fr/polarimetry\n"
-        "Depends: libgl1, libegl1, libxkbcommon0, libdbus-1-3\n"
+        "Depends: libgl1, libegl1, libxkbcommon0, libxkbcommon-x11-0, libxcb-cursor0, libfontconfig1, libdbus-1-3\n"
         "Description: PyPOLAR polarization-resolved microscopy analysis\n"
         " Desktop and CLI application for analyzing 1PF, CARS, SRS, SHG, 2PF,\n"
         " 4POLAR 2D, and 4POLAR 3D polarization-resolved microscopy datasets.\n",

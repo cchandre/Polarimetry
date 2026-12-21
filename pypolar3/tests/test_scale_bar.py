@@ -196,6 +196,8 @@ class TestCalibratedScaleBar(unittest.TestCase):
             win.datastack = ds
             win.pixel_size_spin.setValue(100)
             win.scale_bar_checkbox.setChecked(False)
+            win.ontab_intensity(update=False)
+            self.assertIsNone(getattr(win.intensity_axis, "_pypolar_scalebar", None))
             win.dock_figures_checkbox.setChecked(True)
             win._sync_figures_tab(True)
             assert win.docked_figures_widget is not None
@@ -216,11 +218,13 @@ class TestCalibratedScaleBar(unittest.TestCase):
             app.processEvents()
             self.assertTrue(win.scale_bar_length_spin.isEnabled())
             self.assertIsNotNone(getattr(fig.axes[0], "_pypolar_scalebar", None))
+            self.assertIsNotNone(getattr(win.intensity_axis, "_pypolar_scalebar", None))
 
             win.scale_bar_checkbox.setChecked(False)
             app.processEvents()
             self.assertFalse(win.scale_bar_length_spin.isEnabled())
             self.assertIsNone(getattr(fig.axes[0], "_pypolar_scalebar", None))
+            self.assertIsNone(getattr(win.intensity_axis, "_pypolar_scalebar", None))
         finally:
             win.close()
 

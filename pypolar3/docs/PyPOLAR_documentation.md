@@ -23,7 +23,7 @@ PyPOLAR is based on a code originally developed by **Sophie Brasselet** (Institu
 - **Collapsible Intensity Histogram & Instant Auto-Thresholding:** Collapsible intensity histogram drawer above `ILow` on **Thresholding / Mask** with instant reproducible auto-thresholding (`Otsu`, `Triangle`, `Li`, `P75`, `P85`, `P90`, `P95`, defaulting to `None`) applied immediately upon selection.
 - **ImageJ-Style ROI System, Hover Handles & Undo/Redo:** Draw **Polygon / Freeform**, **Rectangle**, or **Ellipse** ROIs via the **Add ROI | ⚙** split button (with `Backspace` vertex undo and full **Undo / Redo ROI** via `Ctrl+Z` / `Ctrl+Shift+Z`); hover to move, rotate (`Shift` snaps to 15°), resize corners/edges, or drag polygon vertices directly on either **Intensity** or **Thresholding / Mask** canvases (which also share coupled zoom/pan); access **ROI Options** and the **Selection** menu (`Specify...`, `Rotate...`, `Translate...`, `Scale...`, `Enlarge / Shrink...`, `Fit Rectangle`, `Fit Ellipse`, `Convex Hull`, `Duplicate`); and export ROIs to **ImageJ/Fiji `.zip` / `.roi`** for full round-tripping.
 - **Upgraded 4POLAR Registration & Calibration Matrix Editor:** Case-insensitive substring `whitelight` filename discovery, unified interactive **Registration Quality** window (shared-axes 2×2 zoom/pan toolbar), two-stage automatic optimization maximizing **Pearson** and **Manders** coefficients on a background thread, and an interactive **4POLAR Calibration Matrix** editor with read-only lock, live condition number $\kappa(K)$ diagnostics, pseudo-inverse **$K^+$** inspection, and `.txt` import/export (`Calib_YYMMDD_nD.txt`).
-- **Conditional Results & Figures Tabs, Canvas Highlighting & Colorbar Generator:** Optional **Results** summary statistics table (clicking any ROI row highlights that ROI directly on both canvases) and optional docked **Figures** tab toggled in **Options → Preferences**, synchronized zoom/pan across views, and a built-in **PyPOLAR Colorbar Generator** with live preview and transparent export.
+- **Conditional Results & Figures Tabs, Canvas Highlighting & Colorbar Generator:** Optional **Results** summary statistics table (clicking any ROI row highlights that ROI directly on both canvases) and optional docked **Figures** tab toggled in **Options → Export**, synchronized zoom/pan across views, and a built-in **PyPOLAR Colorbar Generator** with live preview and transparent export.
 - **Background Batch Analysis, Saved Parameters & Headless CLI:** Non-blocking threaded batch analysis with live progress and **Cancel**, shareable **Analysis Parameters (`.json`)**, and a Qt-free headless CLI (`pypolar --batch ... --parameters ... --ilow auto:otsu --summary-csv ...`).
 
 ## Developers & Contact
@@ -118,6 +118,7 @@ Use the **Open File...** split button, the **File** menu, or **drag and drop** d
 | `Ctrl+O` / `Ctrl+Shift+O` | Open TIFF file / Open folder |
 | `Ctrl+R` | Run Analysis |
 | `Ctrl+M` | Open ROI Manager |
+| `Ctrl+I` | Toggle Live Fit Inspector (hover modulation curve) |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo ROI modification |
 | `Ctrl+Shift+T` | Toggle Dark / Light theme |
 | `Ctrl+Shift+W` | Close All Figures |
@@ -166,7 +167,7 @@ The **Thresholding / Mask** tab displays the dark-subtracted total intensity ima
 
 ## Results Tab (Summary Statistics)
 
-New in v3.0.0, enable **Dock results in Results tab** in **Options → Preferences** to display an in-app summary statistics table immediately after analysis—so you can inspect per-stack and per-ROI metrics without opening Excel:
+New in v3.0.0, enable **Dock results in Results tab** in **Options → Export** to display an in-app summary statistics table immediately after analysis—so you can inspect per-stack and per-ROI metrics without opening Excel:
 
 - Shows file name, ROI index, labels (`Label 1–3`), pixel count, `ILow`, `MeanRho`, `StdRho`, `MeanPsi`, `StdPsi`, `S2`, `S4`, `SSHG`, and `MeanEta` (depending on the active polarimetry method).
 - **Interactive Canvas Highlighting:** Click any ROI row in the **Results** table to highlight that ROI in orange on both the **Intensity** and **Thresholding / Mask** canvases.
@@ -178,8 +179,8 @@ New in v3.0.0, enable **Dock results in Results tab** in **Options → Preferenc
 
 New in v3.0.0:
 
-- **Docked Figures Tab:** Enable **Dock output figures in Figures tab** in **Options → Preferences** to display generated Intensity, Composite, Sticks, and Histogram plots inside a single multi-column scrollable **Figures** tab instead of spawning separate floating windows.
-- **Linked Zoom / Pan:** Enable **Link zoom / pan across figures** in **Options → Preferences** so zooming or panning into a region on an Intensity, Composite, or Sticks figure automatically synchronizes the `xlim` / `ylim` of all other linked views for the same stack.
+- **Docked Figures Tab:** Enable **Dock output figures in Figures tab** in **Options → Export** to display generated Intensity, Composite, Sticks, and Histogram plots inside a single multi-column scrollable **Figures** tab instead of spawning separate floating windows.
+- **Linked Zoom / Pan:** Enable **Link zoom / pan across figures** in **Options → Preferences for Figures** so zooming or panning into a region on an Intensity, Composite, or Sticks figure automatically synchronizes the `xlim` / `ylim` of all other linked views for the same stack.
 
 ---
 
@@ -198,15 +199,13 @@ Check **Show** and/or **Save** for each output type:
 
 Select which variables $C$ to display and save. Toggle the switch at top-right to edit the colorbar **Min** and **Max** bounds (except $\rho$, which spans `[0°, 180°)`).
 
-### Preferences
+### Preferences for Figures
 
 - **Axes on figures:** Display pixel coordinate axes on shown/saved figures.
 - **Colorbar on figures:** Display colorbars on Composite and Sticks figures.
 - **Scale bar on figures:** Overlay a calibrated physical scale bar (e.g., `5 µm`, automatically sized to ~20% of the field of view or set to a custom length in µm, with customizable corner and color) on Intensity, Composite, and Sticks figures using the `px (nm)` pixel size from the **Intensity** tab.
 - **Colorblind-friendly palettes:** Use `colorwheel` (for $\rho$) and `viridis` (for $\psi, S_2, S_4, S_{\text{SHG}}$).
 - **Link zoom / pan across figures:** Synchronize zoom/pan across views of the same stack (note: **Intensity** and **Thresholding / Mask** canvases are always coupled).
-- **Dock results in Results tab:** Show or hide the in-app **Results** summary statistics tab.
-- **Dock output figures in Figures tab:** Show or hide the docked **Figures** tab.
 - **Pixels per stick (horizontal / vertical):** Controls stick spacing on stick maps (`1` = every pixel, `2` = every other pixel, etc.) and updates open stick maps live.
 - **Histogram bins:** Number of bins in histograms (default `60`, step `5`).
 
@@ -214,8 +213,8 @@ Select which variables $C$ to display and save. Toggle the switch at top-right t
 
 Export options and post-analysis utilities are organized into two dedicated cards:
 
-- **Export:** Choose **Figure format** (`.pdf` default, `.png`, `.jpeg`, `.tif`, `.tif(ImageJ)` requiring **Save** checked for Composite, or `.pyfig`), data exports (**Data (`.csv`)**, **Data (`.mat`)**, **Mean values (`.xlsx`)**, **Movie (`.gif`)**), and the **Per ROI** toggle in the card header (computes histograms and exports separately per ROI).
-- **Tools:** **Individual Fit** (click a pixel on Composite $\rho$ to inspect its intensity fit curve and $\chi^2$), **Merge Data** (concatenate `.mat`/`.csv` across a folder), **Colorbars...** (opens the in-app PyPOLAR Colorbar Generator with live preview), and—separated by a divider—**Save Parameters...** / **Load Parameters...** (shareable `.json` files also usable in headless CLI mode). Use the reset icon on the **Figures** card header to clear all table selections.
+- **Export:** Choose **Figure format** (`.pdf` default, `.png`, `.jpeg`, `.tif`, `.tif(ImageJ)` requiring **Save** checked for Composite, or `.pyfig`), data exports (**Data (`.csv`)**, **Data (`.mat`)**, **Mean values (`.xlsx`)**, **Movie (`.gif`)**), the **Per ROI** toggle in the card header (computes histograms and exports separately per ROI), and—below the divider—**Dock results in Results tab** and **Dock output figures in Figures tab**.
+- **Tools:** **Individual Fit** (click a pixel on Composite $\rho$ to inspect its intensity fit curve and $\chi^2$), **Live Inspector** (`Ctrl+I`, floating window that updates $I(\alpha)$ vs. fit, residuals, $\chi^2$, and $R^2$ live as you hover over any Composite figure, with click-to-lock and **Open Full Fit**), **Merge Data** (concatenate `.mat`/`.csv` across a folder), **Colorbars...** (opens the in-app PyPOLAR Colorbar Generator with live preview), and—separated by a divider—**Save Parameters...** / **Load Parameters...** (shareable `.json` files also usable in headless CLI mode). Use the reset icon on the **Figures** card header to clear all table selections.
 
 ---
 

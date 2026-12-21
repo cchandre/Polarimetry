@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
 import matplotlib as mpl
 import numpy as np
@@ -23,8 +24,149 @@ from PySide6.QtWidgets import (
 )
 
 from pypolar.config import ICONS_DIR
-from pypolar.theme import ORANGE
-from pypolar.ui.widgets import load_tinted_icon
+from pypolar.theme import ORANGE, TEXT_DISABLED
+from pypolar.ui.widgets import (
+    ICON_DPR_SCALES,
+    _tint_pixmap,
+    load_tinted_icon,
+    load_vector_icon,
+)
+
+
+TOOLBAR_ICON_MAP: Dict[str, str] = {
+    "home": "home",
+    "back": "backward",
+    "forward": "forward",
+    "pan": "pan",
+    "zoom": "zoom",
+    "save_figure": "save",
+}
+
+TOOLBAR_VECTOR_ICON_MAP: Dict[str, str] = {
+    "configure_subplots": "subplots",
+    "edit_parameters": "edit_parameters",
+}
+
+
+def _tint_existing_icon(
+    icon: QIcon,
+    color: str,
+    *,
+    active_color: str,
+    size: int = 22,
+) -> QIcon:
+    """Re-tint an existing ``QIcon`` into PyPOLAR's orange normal/active/disabled states."""
+    base_pm = icon.pixmap(QSize(size * 2, size * 2))
+    if base_pm.isNull():
+        return icon
+    tinted = QIcon()
+    for dpr in ICON_DPR_SCALES:
+        tinted.addPixmap(
+            _tint_pixmap(base_pm, color, size, dpr=dpr),
+            QIcon.Mode.Normal,
+            QIcon.State.Off,
+        )
+        tinted.addPixmap(
+            _tint_pixmap(base_pm, TEXT_DISABLED, size, dpr=dpr),
+            QIcon.Mode.Disabled,
+            QIcon.State.Off,
+        )
+        active_pm = _tint_pixmap(base_pm, active_color, size, dpr=dpr)
+        tinted.addPixmap(active_pm, QIcon.Mode.Normal, QIcon.State.On)
+        tinted.addPixmap(active_pm, QIcon.Mode.Active, QIcon.State.On)
+    return tinted
+
+
+def style_matplotlib_toolbar(
+    toolbar: NavigationToolbar2QT,
+    *,
+    color: Optional[str] = None,
+    active_color: Optional[str] = None,
+) -> None:
+    """Apply PyPOLAR's orange toolbar icons and styling to any QtAgg navigation toolbar.
+
+    Replaces the standard navigation actions (Home, Back, Forward, Pan, Zoom,
+    Save) with the same PyPOLAR orange icons used in the Intensity and
+    Thresholding/Mask tabs, and tints any remaining Matplotlib toolbar icons
+    (such as Subplots / Customize) to match in orange.
+    """
+    orange_normal = color or ORANGE[0]
+    orange_active = active_color or ORANGE[1]
+
+    toolbar.setObjectName("PyPOLARToolbar")
+    toolbar.setIconSize(QSize(20, 20))
+    toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+
+    actions_map: Dict[str, Any] = getattr(toolbar, "_actions", {}) or {}
+    handled_actions = set()
+
+    # Replace standard navigation icons with PyPOLAR's HiDPI orange icons
+    for callback, icon_stem in TOOLBAR_ICON_MAP.items():
+        action = actions_map.get(callback)
+        if action is None and callback == "save_figure":
+            action = actions_map.get("save") or actions_map.get("Save")
+        icon_path = ICONS_DIR / f"{icon_stem}.png"
+        if action is not None and icon_path.exists():
+            action.setIcon(
+                load_tinted_icon(
+                    icon_path,
+                    color=orange_normal,
+                    size=22,
+                    active_color=orange_active,
+                )
+            )
+            handled_actions.add(id(action))
+
+    # Replace standard Matplotlib extra actions with full-size PyPOLAR vector icons
+    for callback, vector_stem in TOOLBAR_VECTOR_ICON_MAP.items():
+        action = actions_map.get(callback)
+        if action is not None:
+            action.setIcon(
+                load_vector_icon(
+                    vector_stem,
+                    color=orange_normal,
+                    size=22,
+                    active_color=orange_active,
+                )
+            )
+            handled_actions.add(id(action))
+
+    # Tint any other remaining Matplotlib actions in orange
+    for action in actions_map.values():
+        if action is None or id(action) in handled_actions:
+            continue
+        existing = action.icon()
+        if not existing.isNull():
+            action.setIcon(
+                _tint_existing_icon(
+                    existing,
+                    orange_normal,
+                    active_color=orange_active,
+                    size=22,
+                )
+            )
+
+    loc_label = getattr(toolbar, "locLabel", None)
+    if loc_label is not None:
+        loc_label.setObjectName("MutedLabel")
+
+
+def install_pypolar_matplotlib_toolbar() -> None:
+    """Ensure every standalone QtAgg Matplotlib figure window uses PyPOLAR's orange toolbar icons."""
+    if getattr(NavigationToolbar2QT, "_pypolar_icons_installed", False):
+        return
+    orig_init = NavigationToolbar2QT.__init__
+
+    def _patched_init(self: NavigationToolbar2QT, *args: Any, **kwargs: Any) -> None:
+        orig_init(self, *args, **kwargs)
+        if not isinstance(self, PyPOLARToolbar):
+            try:
+                style_matplotlib_toolbar(self)
+            except Exception:
+                pass
+
+    NavigationToolbar2QT.__init__ = _patched_init  # type: ignore[method-assign]
+    NavigationToolbar2QT._pypolar_icons_installed = True  # type: ignore[attr-defined]
 
 
 class PyPOLARToolbar(NavigationToolbar2QT):
@@ -54,23 +196,9 @@ class PyPOLARToolbar(NavigationToolbar2QT):
     ) -> None:
         self._tab_title = tab_title
         super().__init__(canvas, parent, coordinates=False)
-        self.setObjectName("PyPOLARToolbar")
-        self.setIconSize(QSize(20, 20))
         self.setMovable(False)
         self.setFloatable(False)
-
-        # Replace default icons with PyPOLAR orange HiDPI icons where available
-        for text, _tip, icon_stem, _cb in self.toolitems:
-            action = self._actions.get(text.lower()) or self._actions.get(text)
-            icon_path = ICONS_DIR / f"{icon_stem}.png"
-            if action is not None and icon_path.exists():
-                icon: QIcon = load_tinted_icon(
-                    icon_path,
-                    color=ORANGE[0],
-                    size=22,
-                    active_color=ORANGE[1],
-                )
-                action.setIcon(icon)
+        style_matplotlib_toolbar(self)
 
         # Push coordinate readout to the right end of the toolbar
         spacer = QWidget(self)
@@ -89,15 +217,18 @@ class PyPOLARToolbar(NavigationToolbar2QT):
         self.addWidget(self._coord_label)
 
     def reset_mode(self) -> None:
-        """Deactivate active Zoom/Pan mode and sync toolbar button states."""
-        if self.mode != _Mode.NONE:
+        """Deactivate active Zoom/Pan mode, releasing Matplotlib's mouse callbacks & widgetlock."""
+        if self.mode == _Mode.ZOOM:
+            self.zoom()
+        elif self.mode == _Mode.PAN:
+            self.pan()
+        elif self.mode != _Mode.NONE:
             self.mode = _Mode.NONE
             self._update_buttons_checked()
 
     def home(self, *args: Any) -> None:
         super().home(*args)
-        self.mode = _Mode.NONE
-        self._update_buttons_checked()
+        self.reset_mode()
 
     def set_message(self, s: str) -> None:
         clean = s.replace("\n", "   ")
@@ -106,8 +237,18 @@ class PyPOLARToolbar(NavigationToolbar2QT):
 
     def _mouse_event_to_message(self, event: MouseEvent) -> str:
         if event.inaxes and event.inaxes.get_navigate():
+            if event.xdata is None or event.ydata is None:
+                return ""
+            # Respect custom format_coord callbacks attached by Composite / Sticks / Histogram plots
+            if "format_coord" in event.inaxes.__dict__:
+                try:
+                    return str(event.inaxes.format_coord(event.xdata, event.ydata))
+                except Exception:
+                    pass
             try:
-                msg = f"(x={int(event.xdata)}, y={int(event.ydata)})"
+                ix = int(math.floor(float(event.xdata) + 0.5))
+                iy = int(math.floor(float(event.ydata) + 0.5))
+                msg = f"(x={ix}, y={iy})"
             except (ValueError, OverflowError, TypeError):
                 return ""
             artists = [

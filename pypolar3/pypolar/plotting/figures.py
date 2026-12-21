@@ -23,7 +23,7 @@ from pypolar.core.math_utils import angle_edge, image_axis_limits, rotate_points
 from pypolar.core.models import COLORWHEEL_TOKEN, DataStack, Variable, resolve_colormap
 from pypolar.io.writers import save_figure, save_imagej_composite_tif
 from pypolar.plotting.links import FigureLinkManager
-from pypolar.theme import DEFAULT_FONTSIZE, HEADER_FONTSIZE, ORANGE
+from pypolar.theme import DEFAULT_FONTSIZE, HEADER_FONTSIZE, ORANGE, get_palette
 
 
 SCALE_BAR_LOCATIONS: Tuple[str, ...] = (
@@ -181,7 +181,7 @@ def apply_scale_bar(
     luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
     stroke_color = "#000000" if luminance > 0.45 else "#FFFFFF"
 
-    bar_height = max(1.0, 0.015 * height_px)
+    bar_height = max(0.6, 0.008 * height_px)
     scalebar = AnchoredSizeBar(
         ax.transData,
         bar_px,
@@ -294,16 +294,22 @@ def add_roi_patches(
 
 
 def _make_pixel_coord_formatter(
-    datastack: DataStack, var: Optional[Variable] = None
+    datastack: DataStack,
+    var: Optional[Variable] = None,
+    *,
+    figure_rotation: float = 0.0,
 ):
     """Build an ``ax.format_coord`` callback displaying pixel coordinates, intensity, and value."""
     intensity_data = datastack.intensity
     fmt_int = datastack.display.format
     w_limit, h_limit = datastack.width, datastack.height
+    rot = float(figure_rotation)
 
     if var is None:
         def _fmt_intensity(x: float, y: float) -> str:
-            ix, iy = int(x + 0.5), int(y + 0.5)
+            ix, iy = canvas_xy_to_pixel(
+                x, y, w_limit, h_limit, figure_rotation=rot
+            )
             if 0 <= ix < w_limit and 0 <= iy < h_limit:
                 return f"(x={ix}, y={iy})\n I={fmt_int(intensity_data[iy, ix])}"
             return f"(x={ix}, y={iy})"
@@ -314,13 +320,18 @@ def _make_pixel_coord_formatter(
     fmt_var = var.display_style.format
     var_name = var.unicode
     vals = var.values
+    rotate_val = var.name == "Rho" and rot != 0.0
 
     def _fmt_var(x: float, y: float) -> str:
-        ix, iy = int(x + 0.5), int(y + 0.5)
+        ix, iy = canvas_xy_to_pixel(
+            x, y, w_limit, h_limit, figure_rotation=rot
+        )
         if 0 <= ix < w_limit and 0 <= iy < h_limit:
             intensity = intensity_data[iy, ix]
             val = vals[iy, ix]
             if np.isfinite(val):
+                if rotate_val:
+                    val = float(np.mod(2.0 * (val + rot), 360.0) / 2.0)
                 return (
                     f"(x={ix}, y={iy})\n  "
                     f"{var_name}={fmt_var(val)}{symbol}  |  I={fmt_int(intensity)}"
@@ -388,14 +399,101 @@ def build_sticks_collection(
     )
 
 
+def apply_matplotlib_theme(theme_mode: Optional[str] = None) -> None:
+    """Update Matplotlib ``rcParams`` defaults to match PyPOLAR's active Dark/Light theme."""
+    p = get_palette(theme_mode)
+    bg = p.plot_bg
+    fg = p.text_primary
+    plt.rcParams["figure.facecolor"] = bg
+    plt.rcParams["axes.facecolor"] = bg
+    plt.rcParams["axes.edgecolor"] = p.text_secondary
+    plt.rcParams["axes.labelcolor"] = fg
+    plt.rcParams["xtick.color"] = fg
+    plt.rcParams["ytick.color"] = fg
+    plt.rcParams["text.color"] = fg
+    plt.rcParams["grid.color"] = p.border_color
+    plt.rcParams["savefig.facecolor"] = bg
+    plt.rcParams["savefig.edgecolor"] = bg
+
+
+def apply_figure_theme(
+    fig: Figure,
+    theme_mode: Optional[str] = None,
+) -> None:
+    """Apply PyPOLAR's Dark or Light palette to ``fig`` and all of its axes."""
+    p = get_palette(theme_mode)
+    bg = p.plot_bg
+    fg = p.text_primary
+    fg_muted = p.text_secondary
+    border = p.border_color
+
+    fig.set_facecolor(bg)
+    fig.patch.set_facecolor(bg)
+
+    suptitle = getattr(fig, "_suptitle", None)
+    if suptitle is not None:
+        suptitle.set_color(fg)
+
+    is_histogram = getattr(fig, "type", None) == "Histogram"
+    for ax in fig.axes:
+        ax.set_facecolor(bg)
+        ax.title.set_color(fg)
+        ax.xaxis.label.set_color(fg)
+        ax.yaxis.label.set_color(fg)
+        if is_histogram:
+            show_axes = getattr(ax, "_pypolar_show_axes", True)
+            ax.tick_params(
+                colors=fg,
+                labelcolor=fg if show_axes else bg,
+            )
+            for txt in ax.texts:
+                txt.set_color(fg)
+        else:
+            ax.tick_params(colors=fg)
+        for spine in ax.spines.values():
+            spine.set_edgecolor(fg_muted)
+        if ax.name == "polar":
+            ax.grid(color=border, alpha=0.55)
+        for secax in getattr(ax, "child_axes", ()):
+            secax.tick_params(colors=fg)
+            secax.xaxis.label.set_color(fg)
+            secax.yaxis.label.set_color(fg)
+            for spine in secax.spines.values():
+                spine.set_edgecolor(fg_muted)
+        leg = ax.get_legend()
+        if leg is not None:
+            frame = leg.get_frame()
+            if frame is not None:
+                frame.set_facecolor(p.bg_card)
+                frame.set_edgecolor(border)
+            for txt in leg.get_texts():
+                txt.set_color(fg)
+
+    canvas = getattr(fig, "canvas", None)
+    if canvas is not None:
+        toolbar = getattr(getattr(canvas, "manager", None), "toolbar", None)
+        if toolbar is not None and hasattr(toolbar, "_actions"):
+            try:
+                from pypolar.plotting.toolbar import style_matplotlib_toolbar
+
+                style_matplotlib_toolbar(toolbar)
+            except Exception:
+                pass
+        canvas.draw_idle()
+
+
 def _new_figure_and_axes(
     figsize: Tuple[float, float], *, docked: bool
 ) -> Tuple[Any, Any]:
+    bg = get_palette().plot_bg
     if docked:
-        fig = Figure(figsize=figsize)
+        fig = Figure(figsize=figsize, facecolor=bg)
         ax = fig.add_subplot(111)
+        ax.set_facecolor(bg)
         return fig, ax
-    return plt.subplots(figsize=figsize)
+    fig, ax = plt.subplots(figsize=figsize, facecolor=bg)
+    ax.set_facecolor(bg)
+    return fig, ax
 
 
 def _set_window_title(fig: Any, title: str, *, docked: bool) -> None:
@@ -442,11 +540,14 @@ def plot_composite(
         _apply_scale_bar_from_options(ax, options)
         handle.format_cursor_data = lambda _val: ""
         handle.set_picker(False)
-        ax.format_coord = _make_pixel_coord_formatter(datastack, var)
+        ax.format_coord = _make_pixel_coord_formatter(
+            datastack, var, figure_rotation=options.figure_rotation
+        )
 
         if options.show_colorbar:
             cax = make_axes_locatable(ax).append_axes("right", size="7%", pad="2%")
             fig.colorbar(handle, cax=cax)
+        apply_figure_theme(fig)
 
         if save_to_disk:
             if options.figure_extension == ".tif (ImageJ)":
@@ -511,11 +612,14 @@ def plot_sticks(
         _apply_scale_bar_from_options(ax, options)
         handle.format_cursor_data = lambda _val: ""
         handle.set_picker(False)
-        ax.format_coord = _make_pixel_coord_formatter(datastack, var)
+        ax.format_coord = _make_pixel_coord_formatter(
+            datastack, var, figure_rotation=options.figure_rotation
+        )
 
         if options.show_colorbar:
             cax = make_axes_locatable(ax).append_axes("right", size="7%", pad="2%")
             fig.colorbar(sticks, cax=cax)
+        apply_figure_theme(fig)
 
         if save_to_disk:
             out_file = datastack.file.with_name(
@@ -573,12 +677,14 @@ def plot_histogram(
                 fig=fig if use_docked else None,
             )
             ax = fig.axes[0]
-            ax.tick_params(labelcolor="k" if options.show_axes else "w")
-            bins = [p for p in ax.patches if isinstance(p, plt.Rectangle)]
+            ax._pypolar_show_axes = options.show_axes  # type: ignore[attr-defined]
+            apply_figure_theme(fig)
 
-            def _make_hist_formatter(rects: List[Any], hist_type: str):
+            def _make_hist_formatter(target_ax: Any, hist_type: str):
                 def _format(x: float, _y: float) -> str:
-                    for rect in rects:
+                    for rect in target_ax.patches:
+                        if not isinstance(rect, plt.Rectangle):
+                            continue
                         x0 = rect.get_x()
                         x1 = x0 + rect.get_width()
                         if x0 <= x <= x1:
@@ -593,7 +699,7 @@ def plot_histogram(
 
                 return _format
 
-            ax.format_coord = _make_hist_formatter(bins, htype)
+            ax.format_coord = _make_hist_formatter(ax, htype)
 
             if save_to_disk:
                 roi_suffix = f"_perROI_{roi['indx']}" if roi is not None else ""
@@ -665,7 +771,9 @@ def plot_intensity(
                     fontweight="bold",
                 )
         handle.format_cursor_data = lambda _val: ""
-        ax.format_coord = _make_pixel_coord_formatter(datastack)
+        ax.format_coord = _make_pixel_coord_formatter(
+            datastack, figure_rotation=options.figure_rotation
+        )
 
         scatter_handle = None
         if edge_contours:
@@ -688,6 +796,7 @@ def plot_intensity(
         if options.show_colorbar and scatter_handle is not None:
             cax = make_axes_locatable(ax).append_axes("right", size="7%", pad="2%")
             fig.colorbar(scatter_handle, cax=cax)
+        apply_figure_theme(fig)
 
         if save_to_disk:
             out_file = datastack.file.with_name(
@@ -705,6 +814,147 @@ def plot_intensity(
             plt.close(fig)
 
 
+@dataclass(frozen=True)
+class PixelModulationData:
+    """Measured vs. fitted polarization modulation curve and metrics for one pixel."""
+
+    x: int
+    y: int
+    slices: np.ndarray
+    angles_deg: np.ndarray
+    signal: np.ndarray
+    signal_fit: np.ndarray
+    residuals: np.ndarray
+    sigma_band: np.ndarray
+    chi2: float
+    r_squared: float
+    intensity: float
+    intensity_str: str
+    var_values: Tuple[Tuple[str, str, float, str], ...]
+    stem: str = ""
+    method: str = ""
+
+
+def canvas_xy_to_pixel(
+    x_disp: float,
+    y_disp: float,
+    width: int,
+    height: int,
+    *,
+    figure_rotation: float = 0.0,
+) -> Tuple[int, int]:
+    """Map displayed canvas coordinates ``(x_disp, y_disp)`` back to integer stack pixel ``(ix, iy)``."""
+    x, y = float(x_disp), float(y_disp)
+    if figure_rotation != 0.0:
+        theta = np.deg2rad(figure_rotation)
+        x0, y0 = width / 2.0, height / 2.0
+        x, y = (
+            x0 + (x - x0) * np.cos(theta) - (y - y0) * np.sin(theta),
+            y0 + (x - x0) * np.sin(theta) + (y - y0) * np.cos(theta),
+        )
+    return int(round(x)), int(round(y))
+
+
+def extract_pixel_modulation(
+    datastack: DataStack,
+    x: int,
+    y: int,
+    *,
+    polar_dir: str = "clockwise",
+    offset_angle: float = 0.0,
+    figure_rotation: float = 0.0,
+) -> Optional[PixelModulationData]:
+    """Extract measured vs. fitted modulation curve and fit metrics for pixel ``(x, y)``.
+
+    Returns ``None`` if the pixel is out of bounds, masked (``NaN``), or if fit
+    arrays have not been computed on ``datastack``.
+    """
+    if (
+        not datastack.vars
+        or datastack.field.ndim != 3
+        or datastack.field_fit.ndim != 3
+        or not (0 <= y < datastack.height and 0 <= x < datastack.width)
+    ):
+        return None
+    if (
+        y >= datastack.field.shape[1]
+        or x >= datastack.field.shape[2]
+        or y >= datastack.field_fit.shape[1]
+        or x >= datastack.field_fit.shape[2]
+    ):
+        return None
+    rho_raw = float(datastack.vars[0].values[y, x])
+    if not np.isfinite(rho_raw):
+        return None
+
+    signal = np.asarray(datastack.field[:, y, x], dtype=float)
+    signal_fit = np.asarray(datastack.field_fit[:, y, x], dtype=float)
+    nangle = int(signal.shape[0])
+    if nangle <= 0 or signal_fit.shape[0] != nangle:
+        return None
+
+    slices = np.arange(1, nangle + 1, dtype=float)
+    polardir = -1 if polar_dir == "clockwise" else 1
+    angles_deg = polardir * 180.0 / nangle * (slices - 1.0) + float(offset_angle)
+    residuals = signal - signal_fit
+    sigma_band = 2.0 * np.sqrt(np.maximum(signal_fit, 0.0))
+
+    ss_res = float(np.sum(residuals**2))
+    ss_tot = float(np.sum((signal - np.mean(signal)) ** 2))
+    r_squared = float(1.0 - ss_res / ss_tot) if ss_tot > 1e-12 else float("nan")
+
+    chi2 = (
+        float(datastack.chi2[y, x])
+        if datastack.chi2.ndim == 2
+        and y < datastack.chi2.shape[0]
+        and x < datastack.chi2.shape[1]
+        else float("nan")
+    )
+    intensity = (
+        float(datastack.intensity[y, x])
+        if datastack.intensity.ndim == 2
+        and y < datastack.intensity.shape[0]
+        and x < datastack.intensity.shape[1]
+        else float(np.sum(signal))
+    )
+    intensity_str = datastack.display.format(intensity)
+
+    rho = float(np.mod(2.0 * (rho_raw + figure_rotation), 360.0) / 2.0)
+    var_entries: List[Tuple[str, str, float, str]] = [
+        (
+            datastack.vars[0].name,
+            datastack.vars[0].unicode or datastack.vars[0].name,
+            rho,
+            datastack.vars[0].unit_symbol,
+        )
+    ]
+    for var in datastack.vars[1:]:
+        if var.name == "Rho":
+            continue
+        val = float(var.values[y, x])
+        var_entries.append(
+            (var.name, var.unicode or var.name, val, var.unit_symbol)
+        )
+
+    return PixelModulationData(
+        x=int(x),
+        y=int(y),
+        slices=slices,
+        angles_deg=angles_deg,
+        signal=signal,
+        signal_fit=signal_fit,
+        residuals=residuals,
+        sigma_band=sigma_band,
+        chi2=chi2,
+        r_squared=r_squared,
+        intensity=intensity,
+        intensity_str=intensity_str,
+        var_values=tuple(var_entries),
+        stem=datastack.stem,
+        method=datastack.method,
+    )
+
+
 def plot_individual_fit(
     datastack: DataStack,
     x: int,
@@ -715,17 +965,30 @@ def plot_individual_fit(
     figure_rotation: float,
 ) -> None:
     """Plot measured vs fitted polarization modulation and residuals for pixel ``(x, y)``."""
+    data = extract_pixel_modulation(
+        datastack,
+        x,
+        y,
+        polar_dir=polar_dir,
+        offset_angle=offset_angle,
+        figure_rotation=figure_rotation,
+    )
+    if data is None:
+        return
+
     fig, axs = plt.subplots(2, 1, figsize=(12, 8))
     fig.type = "Individual Fit"  # type: ignore[attr-defined]
     fig.var = None  # type: ignore[attr-defined]
     _set_fig_title(fig, f"Individual Fit : {datastack.stem}")
 
-    signal = datastack.field[:, y, x]
-    signal_fit = datastack.field_fit[:, y, x]
-    indx = np.arange(1, datastack.nangle + 1)
+    order = np.argsort(data.angles_deg)
+    angles_sorted = data.angles_deg[order]
+    signal_sorted = data.signal[order]
+    fit_sorted = data.signal_fit[order]
+    residuals_sorted = data.residuals[order]
+    sigma_sorted = data.sigma_band[order]
 
-    rho = np.mod(2 * (datastack.vars[0].values[y, x] + figure_rotation), 360) / 2
-    parts = [f"{datastack.vars[0].latex} = {rho:.2f}"]
+    parts = [f"{datastack.vars[0].latex} = {data.var_values[0][2]:.2f}"]
     for var in datastack.vars:
         if var.name != "Rho":
             parts.append(f"{var.latex} = {var.values[y, x]:.2f}")
@@ -733,30 +996,31 @@ def plot_individual_fit(
         ", ".join(parts),
         (
             r"$\chi_2$ = "
-            f"{datastack.chi2[y, x]:.2f}"
+            f"{data.chi2:.2f}"
             r",   $I$ =  "
-            f"{datastack.display.format(datastack.intensity[y, x])}"
+            f"{data.intensity_str}"
         ),
     ]
     ylabels = ("counts", "residuals")
 
-    axs[0].plot(indx, signal, "*", indx, signal_fit, "r-", lw=2)
-    fit_pos = np.maximum(signal_fit, 0.0)
+    axs[0].plot(
+        angles_sorted, signal_sorted, "*", angles_sorted, fit_sorted, "r-", lw=2
+    )
     axs[1].plot(
-        indx,
-        signal - signal_fit,
+        angles_sorted,
+        residuals_sorted,
         "+",
-        indx,
-        2 * np.sqrt(fit_pos),
+        angles_sorted,
+        sigma_sorted,
         "r-",
-        indx,
-        -2 * np.sqrt(fit_pos),
+        angles_sorted,
+        -sigma_sorted,
         "r-",
         lw=2,
     )
 
     polardir = -1 if polar_dir == "clockwise" else 1
-    nangle = datastack.nangle
+    nangle = int(data.slices.shape[0])
 
     def indx2alpha(k: np.ndarray) -> np.ndarray:
         return polardir * 180.0 / nangle * (k - 1) + offset_angle
@@ -764,25 +1028,31 @@ def plot_individual_fit(
     def alpha2indx(a: np.ndarray) -> np.ndarray:
         return polardir * nangle / 180.0 * (a - offset_angle) + 1
 
-    for title, ylabel, ax_ in zip(titles, ylabels, axs):
-        ax_.set_xlabel("slice", fontsize=DEFAULT_FONTSIZE)
-        ax_.set_ylabel(ylabel, fontsize=DEFAULT_FONTSIZE)
-        ax_.set_xlim((1, nangle))
-        ax_.set_xticks(indx[::2], minor=True)
-        ax_.set_title(title, fontsize=HEADER_FONTSIZE)
-        secax = ax_.secondary_xaxis("top", functions=(indx2alpha, alpha2indx))
-        secax.set_xlabel(r"$\alpha$")
-        secax.xaxis.set_major_formatter(lambda val, _pos: f"{val:.0f}\u00B0")
+    x_min = float(angles_sorted[0])
+    x_max = float(angles_sorted[-1])
+    if x_max == x_min:
+        x_min, x_max = x_min - 10.0, x_max + 10.0
 
-    plt.subplots_adjust(hspace=0.9)
+    for title, ylabel, ax_ in zip(titles, ylabels, axs):
+        ax_.set_xlabel(r"Polarization angle $\alpha$ ($^\circ$)", fontsize=DEFAULT_FONTSIZE)
+        ax_.set_ylabel(ylabel, fontsize=DEFAULT_FONTSIZE)
+        ax_.set_xlim((x_min, x_max))
+        ax_.xaxis.set_major_formatter(lambda val, _pos: f"{val:.0f}\u00B0")
+        ax_.set_title(title, fontsize=HEADER_FONTSIZE, pad=36)
+        secax = ax_.secondary_xaxis("top", functions=(alpha2indx, indx2alpha))
+        secax.set_xlabel("slice", fontsize=DEFAULT_FONTSIZE)
+        secax.xaxis.set_major_locator(MaxNLocator(integer=True))
+
+    plt.subplots_adjust(hspace=0.95, top=0.88)
     axs[0].format_coord = (
-        lambda xv, yv: f"(slice={round(xv)}, \u03B1={indx2alpha(round(xv)):.0f}\u00B0)\n"
+        lambda xv, yv: f"(\u03B1={xv:.0f}\u00B0, slice={round(float(alpha2indx(xv)))})\n"
         f" count={datastack.display.format(yv)}"
     )
     axs[1].format_coord = (
-        lambda xv, yv: f"(slice={round(xv)}, \u03B1={indx2alpha(round(xv)):.0f}\u00B0)\n"
+        lambda xv, yv: f"(\u03B1={xv:.0f}\u00B0, slice={round(float(alpha2indx(xv)))})\n"
         f" residual={datastack.display.format(yv)}"
     )
+    apply_figure_theme(fig)
 
 
 def plot_registration_quality(
@@ -812,7 +1082,7 @@ def plot_registration_quality(
         ax.set_title(title)
         ax.set_axis_off()
         ax.format_coord = lambda x, y: f"(x={x:.0f}, y={y:.0f})"
-    fig.canvas.draw_idle()
+    apply_figure_theme(fig)
     fig.show()
 
 
@@ -839,6 +1109,7 @@ def plot_calibration_results(
     x_std = list(range(len(disks)))
     y_std = [float(details["std_psi"]) for details in disks.values()]
     ax.scatter(x_std, y_std, color=colors[: len(disks)], s=25, marker="o")
+    apply_figure_theme(fig)
 
     if show_detailed:
         # 2. Psi vs Disk #
@@ -857,6 +1128,7 @@ def plot_calibration_results(
             ys.extend(vals)
             cs.extend([colors[idx]] * len(vals))
         ax.scatter(xs, ys, color=cs, s=25, marker="o")
+        apply_figure_theme(fig)
 
         # 3. Rho vs Disk #
         fig, ax = plt.subplots(figsize=(12, 6))
@@ -874,6 +1146,7 @@ def plot_calibration_results(
             ys.extend(vals)
             cs.extend([colors[idx]] * len(vals))
         ax.scatter(xs, ys, color=cs, s=25, marker="o")
+        apply_figure_theme(fig)
 
         # 4. Psi vs Rho
         fig, ax = plt.subplots(figsize=(8, 6))
@@ -885,10 +1158,12 @@ def plot_calibration_results(
         ax.yaxis.set_major_locator(MaxNLocator(integer=True))
         xs, ys, cs = [], [], []
         for idx, details in enumerate(disks.values()):
+            vals_p = details["psi_values"]
             xs.extend(details["rho_values"])
-            ys.extend(details["psi_values"])
-            cs.extend([colors[idx]] * len(details["psi_values"]))
+            ys.extend(vals_p)
+            cs.extend([colors[idx]] * len(vals_p))
         ax.scatter(xs, ys, color=cs, s=25, marker="o")
+        apply_figure_theme(fig)
 
     plt.show()
 

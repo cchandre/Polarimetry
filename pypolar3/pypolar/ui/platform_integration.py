@@ -631,6 +631,12 @@ def setup_menubar(window: Any) -> None:
     _add(tools_menu, "Crop Manager", "crop").triggered.connect(
         window.crop_figures_callback
     )
+    act_live_fit = _add(tools_menu, "Live Fit Inspector", "live_fit")
+    act_live_fit.setCheckable(True)
+    act_live_fit.setShortcut("Ctrl+I")
+    act_live_fit.triggered.connect(window.toggle_live_fit_inspector)
+    window._act_live_fit = act_live_fit
+
     _add(tools_menu, "Colorbars...", "palette").triggered.connect(
         window.open_colorbar_generator
     )

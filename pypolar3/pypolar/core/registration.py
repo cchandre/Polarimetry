@@ -140,7 +140,10 @@ def _warp_perspective_image(
             mode="constant",
             cval=0.0,
         )
-        return np.clip(warped, 0, 255).astype(im.dtype)
+        if np.issubdtype(im.dtype, np.integer):
+            info = np.iinfo(im.dtype)
+            return np.clip(warped, info.min, info.max).astype(im.dtype)
+        return warped.astype(im.dtype)
 
 
 def _build_overlay_images(
@@ -221,10 +224,13 @@ def refine_homography(
     )
 
     # Optional Stage 2a: OpenCV ECC sub-pixel homography warm start
+    # Note: findTransformECC(template=ref, input=im) solves the inverse warp (ref -> im).
     try:
         import cv2
 
-        warp_init = best_h.astype(np.float32)
+        warp_init = np.linalg.inv(best_h).astype(np.float32)
+        if abs(warp_init[2, 2]) > 1e-12:
+            warp_init /= warp_init[2, 2]
         criteria = (
             cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT,
             60,
@@ -239,7 +245,7 @@ def refine_homography(
             inputMask=None,
             gaussFiltSize=5,
         )
-        ecc_h64 = ecc_h.astype(np.float64)
+        ecc_h64 = np.linalg.inv(ecc_h.astype(np.float64))
         if abs(ecc_h64[2, 2]) > 1e-12:
             ecc_h64 /= ecc_h64[2, 2]
         m_ecc, p_ecc, w_ecc = evaluate_homography(
@@ -397,7 +403,42 @@ def extract_bead_quadrants(
         (beadstack.values - dark) * (beadstack.values >= dark), axis=0
     )
 
-    whitelight = cv2.imread(str(whitelight_path), cv2.IMREAD_GRAYSCALE)
+    whitelight: Optional[np.ndarray] = None
+    try:
+        import tifffile
+
+        raw_wl = np.asarray(tifffile.imread(str(whitelight_path)))
+        if raw_wl.ndim == 3:
+            # Prefer first frame if multi-page or convert RGB to luminance
+            raw_wl = (
+                raw_wl.mean(axis=-1)
+                if raw_wl.shape[-1] in (3, 4)
+                else raw_wl[0]
+            )
+        if raw_wl.ndim == 2:
+            if raw_wl.dtype == np.uint8:
+                whitelight = raw_wl
+            else:
+                wl_f = raw_wl.astype(np.float64)
+                wl_min = float(np.nanmin(wl_f))
+                wl_max = float(np.nanmax(wl_f))
+                if np.isfinite(wl_min) and np.isfinite(wl_max) and wl_max > wl_min:
+                    whitelight = np.clip(
+                        255.0 * (np.nan_to_num(wl_f, nan=wl_min) - wl_min) / (wl_max - wl_min),
+                        0.0,
+                        255.0,
+                    ).astype(np.uint8)
+                else:
+                    whitelight = np.zeros(raw_wl.shape, dtype=np.uint8)
+    except Exception:
+        whitelight = None
+
+    if whitelight is None:
+        try:
+            raw_bytes = np.fromfile(str(whitelight_path), dtype=np.uint8)
+            whitelight = cv2.imdecode(raw_bytes, cv2.IMREAD_GRAYSCALE)
+        except Exception:
+            whitelight = None
     if whitelight is None:
         raise RegistrationError(
             "Could not read the whitelight image.",
@@ -475,8 +516,8 @@ def extract_bead_quadrants(
             continue
         peak = float(np.amax(im))
         im_u8 = (im / peak * 255).astype(np.uint8)
-        _, thresh = cv2.threshold(im_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        quadrant_images.append(im_u8 * thresh)
+        _, thresh = cv2.threshold(im_u8, 0, 255, cv2.THRESH_TOZERO + cv2.THRESH_OTSU)
+        quadrant_images.append(thresh)
 
     if empty_quads:
         raise RegistrationError(
@@ -799,11 +840,14 @@ def slice_4polar_stack(
 
     raw_quads: List[np.ndarray] = []
     for i in range(sliced.nangle):
-        xi = max(0, int(centers[i, 0]) - radius)
-        yi = max(0, int(centers[i, 1]) - radius)
-        xf = min(stack.width, int(centers[i, 0]) + radius)
-        yf = min(stack.height, int(centers[i, 1]) + radius)
-        raw_quads.append(stack.values[0, yi:yf, xi:xf].reshape((yf - yi, xf - xi)))
+        cx, cy = int(centers[i, 0]), int(centers[i, 1])
+        x0, y0 = cx - radius, cy - radius
+        xi, yi = max(0, x0), max(0, y0)
+        xf, yf = min(stack.width, cx + radius), min(stack.height, cy + radius)
+        quad = np.zeros((sliced.height, sliced.width), dtype=stack.values.dtype)
+        if xf > xi and yf > yi:
+            quad[yi - y0 : yf - y0, xi - x0 : xf - x0] = stack.values[0, yi:yf, xi:xf]
+        raw_quads.append(quad)
 
     registered_quads = [raw_quads[0]] + [
         _warp_perspective_image(im, h, (sliced.height, sliced.width))

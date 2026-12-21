@@ -266,6 +266,83 @@ class TestRegistrationOptimization(unittest.TestCase):
                 extract_bead_quadrants(stack, wl_blank)
             self.assertIn("found 0", str(ctx5.exception))
 
+    def test_extract_bead_quadrants_preserves_bright_beads_without_uint8_overflow(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from PIL import Image
+        from pypolar.core.models import Stack
+        from pypolar.core.registration import extract_bead_quadrants
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            # 512x512 image with 4 circular whitelight apertures (radius=90 -> >200 CHAIN_APPROX_SIMPLE points)
+            wl = np.zeros((512, 512), dtype=np.uint8)
+            centers = [(128, 128), (384, 128), (384, 384), (128, 384)]
+            yy, xx = np.ogrid[:512, :512]
+            for cx, cy in centers:
+                wl[(xx - cx) ** 2 + (yy - cy) ** 2 <= 90**2] = 255
+            wl_path = folder / "whitelight.tif"
+            Image.fromarray(wl).save(wl_path)
+
+            # Bright beads (peak=1000) on dim background (10) in each quadrant
+            beads = np.full((4, 512, 512), 10, dtype=np.uint16)
+            for cx, cy in centers:
+                beads[:, cy - 3 : cy + 4, cx - 3 : cx + 4] = 1000
+            stack = Stack(folder / "beads.tif")
+            stack.values = beads
+            stack.nangle, stack.height, stack.width = beads.shape
+
+            quads, radius, _centers = extract_bead_quadrants(stack, wl_path)
+            self.assertEqual(len(quads), 4)
+            self.assertGreater(radius, 0)
+            for q in quads:
+                # Peak bead intensity must stay bright (255), NOT overflow to 1
+                self.assertEqual(int(np.amax(q)), 255)
+                self.assertEqual(int(q[0, 0]), 0)
+
+    def test_slice_4polar_stack_pads_border_clipped_quadrant_and_16bit_whitelight(self) -> None:
+        import tempfile
+        from pathlib import Path
+        import tifffile
+        from pypolar.core.models import Stack
+        from pypolar.core.registration import (
+            extract_bead_quadrants,
+            slice_4polar_stack,
+        )
+
+        # 1. Border-clipped quadrant 0 in slice_4polar_stack should pad cleanly
+        stack = Stack(Path("/tmp/border_4polar.tif"))
+        stack.values = np.ones((1, 64, 64), dtype=np.float32) * 100.0
+        stack.nangle, stack.height, stack.width = stack.values.shape
+        reg = {
+            "radius": 20,
+            "centers": np.array([[10, 10], [45, 10], [45, 45], [10, 45]], dtype=np.int32),
+            "homographies": [np.eye(3), np.eye(3), np.eye(3)],
+        }
+        sliced = slice_4polar_stack(stack, reg, (0, 1, 2, 3))
+        self.assertEqual(sliced.values.shape, (4, 40, 40))
+
+        # 2. 16-bit whitelight image should load cleanly via tifffile
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            wl16 = np.zeros((512, 512), dtype=np.uint16)
+            centers = [(128, 128), (384, 128), (384, 384), (128, 384)]
+            yy, xx = np.ogrid[:512, :512]
+            for cx, cy in centers:
+                wl16[(xx - cx) ** 2 + (yy - cy) ** 2 <= 90**2] = 40000
+            wl_path = folder / "whitelight_16bit.tif"
+            tifffile.imwrite(wl_path, wl16)
+
+            beads = np.full((2, 512, 512), 20, dtype=np.uint16)
+            for cx, cy in centers:
+                beads[:, cy - 3 : cy + 4, cx - 3 : cx + 4] = 2000
+            bstack = Stack(folder / "beads.tif")
+            bstack.values = beads
+            bstack.nangle, bstack.height, bstack.width = beads.shape
+            quads, radius, _ = extract_bead_quadrants(bstack, wl_path)
+            self.assertEqual(len(quads), 4)
+            self.assertGreater(radius, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

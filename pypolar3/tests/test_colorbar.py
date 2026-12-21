@@ -48,11 +48,25 @@ class TestColorbarGenerator(unittest.TestCase):
         self.assertEqual(mpl.rcParams["font.weight"], orig_weight)
 
     def test_label_side_none_and_validation_errors(self) -> None:
-        fig_none = build_colorbar_figure(
-            ColorbarSpec(variable="Rho", colorbar_type="polar180", label_side="none")
-        )
-        labels = [t.get_text() for t in fig_none.axes[0].get_xticklabels()]
-        self.assertTrue(all(lbl == "" for lbl in labels))
+        for var, cbar_type in (
+            ("Rho", "polar180"),
+            ("Eta", "polar90"),
+            ("Rho", "horizontal"),
+            ("Psi", "vertical"),
+        ):
+            fig_none = build_colorbar_figure(
+                ColorbarSpec(variable=var, colorbar_type=cbar_type, label_side="none")
+            )
+            ax = fig_none.axes[0]
+            tick_labels = (
+                [t.get_text() for t in ax.get_yticklabels()]
+                if cbar_type == "vertical"
+                else [t.get_text() for t in ax.get_xticklabels()]
+            )
+            self.assertTrue(
+                all(lbl == "" for lbl in tick_labels),
+                f"Expected empty tick labels for {var}/{cbar_type} with label_side='none'",
+            )
 
         with self.assertRaises(ValueError):
             build_colorbar_figure(ColorbarSpec(variable="UnknownVar"))
@@ -94,11 +108,31 @@ class TestColorbarGenerator(unittest.TestCase):
         dlg = ColorbarDialog(IconRegistry(), initial_colorblind=False)
         self.assertEqual(dlg.variable_combo.currentText(), "Rho")
         self.assertEqual(dlg.type_combo.currentText(), "horizontal")
+        self.assertEqual(dlg.ticks_spin.value(), 10)
 
-        # Live preview renders on open and updates cleanly across parameter changes
+        # Live preview renders on open and matches the active theme card background
+        from matplotlib.colors import to_hex
+
+        from pypolar.theme import DARK_PALETTE, LIGHT_PALETTE, apply_theme
+
         self.assertIsNotNone(dlg._preview_canvas)
         self.assertTrue(dlg.preview_error_label.isHidden())
+        apply_theme(app, theme_mode="dark")
         self.assertTrue(dlg.refresh_preview())
+        assert dlg._preview_canvas is not None
+        self.assertEqual(
+            to_hex(dlg._preview_canvas.figure.get_facecolor()),
+            DARK_PALETTE.bg_card.lower(),
+        )
+        apply_theme(app, theme_mode="light")
+        dlg.apply_theme_palette()
+        assert dlg._preview_canvas is not None
+        self.assertEqual(
+            to_hex(dlg._preview_canvas.figure.get_facecolor()),
+            LIGHT_PALETTE.bg_card.lower(),
+        )
+        apply_theme(app, theme_mode="dark")
+        dlg.apply_theme_palette()
 
         # Switching to Psi restricts types to linear only and updates bounds
         dlg.variable_combo.setCurrentText("Psi")
@@ -133,6 +167,25 @@ class TestColorbarGenerator(unittest.TestCase):
         app.processEvents()
         dlg.close_colorbar_windows()
         dlg.close()
+
+    def test_polar90_rho_contour_uses_180_degree_colormap_cycle(self) -> None:
+        import math
+        import matplotlib.pyplot as plt
+
+        spec = ColorbarSpec(
+            variable="Rho_contour",
+            colorbar_type="polar90",
+            value_range=(0.0, 90.0),
+            colorblind=False,
+        )
+        fig = build_colorbar_figure(spec)
+        try:
+            mesh = fig.axes[0].collections[0]
+            # Rho_contour spans 0..180° in the colormap (so 90° is half-cycle, not wrapped to 0°)
+            self.assertAlmostEqual(float(mesh.norm.vmin), 0.0, places=5)
+            self.assertAlmostEqual(float(mesh.norm.vmax), math.pi, places=5)
+        finally:
+            plt.close(fig)
 
 
 if __name__ == "__main__":
