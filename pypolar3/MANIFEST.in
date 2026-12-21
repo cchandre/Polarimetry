@@ -1,0 +1,18 @@
+include README.md
+include pyproject.toml
+include LICENSE*
+recursive-include pypolar/icons *.png *.ico *.icns
+recursive-include pypolar/fonts *.ttf *.otf
+recursive-include pypolar/diskcones *.mat
+recursive-include pypolar/calibration *.txt
+include pypolar/main_icon.*
+include pypolar/PyPOLAR_documentation.pdf
+recursive-include tests *.py
+
+global-exclude .DS_Store
+global-exclude *.py[cod]
+global-exclude __pycache__
+prune dist
+prune dist_pypi
+prune build
+prune .venv

@@ -1,0 +1,114 @@
+[build-system]
+requires = ["setuptools>=65.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "Polarimetry"
+version = "3.0.0"
+description = "PyPOLAR: Analysis of polarization-resolved microscopy data"
+readme = "README.md"
+license = {text = "BSD-2-Clause"}
+requires-python = ">=3.9"
+authors = [
+    {name = "Cristel Chandre", email = "cristel.chandre@cnrs.fr"},
+]
+maintainers = [
+    {name = "Cristel Chandre", email = "cristel.chandre@cnrs.fr"},
+]
+keywords = [
+    "polarimetry",
+    "microscopy",
+    "fluorescence",
+    "polarization",
+    "4POLAR",
+    "SHG",
+    "CARS",
+    "SRS",
+    "PyPOLAR",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: BSD License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Image Processing",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+    "colorcet",
+    "joblib",
+    "matplotlib",
+    "numpy",
+    "opencv-python",
+    "openpyxl",
+    "packaging",
+    "Pillow",
+    "PySide6>=6.5",
+    "requests",
+    "roifile",
+    "scikit-image",
+    "scipy",
+    "tifffile",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "ruff>=0.4",
+    "mypy>=1.8",
+]
+build = [
+    "pyinstaller>=6.0",
+]
+release = [
+    "build>=1.2",
+    "twine>=5.0",
+]
+
+[project.scripts]
+pypolar = "pypolar:main"
+
+[project.urls]
+Homepage = "https://www.fresnel.fr/polarimetry"
+Repository = "https://github.com/cchandre/Polarimetry"
+Documentation = "https://github.com/cchandre/Polarimetry/wiki"
+Issues = "https://github.com/cchandre/Polarimetry/issues"
+Changelog = "https://github.com/cchandre/Polarimetry/releases"
+
+[tool.setuptools.packages.find]
+include = ["pypolar*"]
+
+[tool.setuptools.package-data]
+pypolar = [
+    "icons/*.png",
+    "icons/*.ico",
+    "icons/*.icns",
+    "fonts/*.ttf",
+    "fonts/*.otf",
+    "diskcones/*.mat",
+    "calibration/*.txt",
+    "main_icon.*",
+    "PyPOLAR_documentation.pdf",
+]
+
+[tool.setuptools.exclude-package-data]
+"*" = [".DS_Store", "*.pyc", "__pycache__/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
+
+[tool.ruff]
+line-length = 88
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501"]

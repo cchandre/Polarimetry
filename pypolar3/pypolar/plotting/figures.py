@@ -1,0 +1,744 @@
+"""Matplotlib plotting helpers for composites, sticks, histograms, fits, and calibration."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib.collections import PolyCollection
+from matplotlib.figure import Figure
+from matplotlib.patches import Polygon
+from matplotlib.ticker import MaxNLocator
+from mpl_toolkits.axes_grid1 import make_axes_locatable
+
+from pypolar.core.analysis import get_slice_roi
+from pypolar.core.math_utils import angle_edge, image_axis_limits, rotate_points
+from pypolar.core.models import COLORWHEEL_TOKEN, DataStack, Variable, resolve_colormap
+from pypolar.io.writers import save_figure, save_imagej_composite_tif
+from pypolar.plotting.links import FigureLinkManager
+from pypolar.theme import DEFAULT_FONTSIZE, HEADER_FONTSIZE
+
+
+@dataclass(frozen=True)
+class PlotOptions:
+    """Bundle of display and export options for figure generation."""
+
+    figsize: Tuple[float, float]
+    contrast: float = 1.0
+    figure_rotation: float = 0.0
+    colorblind: bool = False
+    show_axes: bool = True
+    show_colorbar: bool = True
+    nbins: int = 60
+    step_x: int = 1
+    step_y: int = 1
+    figure_extension: str = ".pdf"
+
+
+def fit_axes_to_image(ax: plt.Axes, width: int, height: int) -> None:
+    """Adjust ``ax`` x/y limits to the exact ``(width, height)`` image bounds and disable autoscale."""
+    xlim, ylim = image_axis_limits(width, height)
+    ax.set_xlim(xlim)
+    ax.set_ylim(ylim)
+    ax.set_autoscale_on(False)
+
+
+def add_roi_patches(
+    datastack: DataStack,
+    ax: plt.Axes,
+    canvas: Any,
+    rotation_deg: float = 0.0,
+    apply_rotation: bool = True,
+) -> None:
+    """Draw selected ROI polygon outlines and index labels onto ``ax``."""
+    selected_rois = [r for r in datastack.rois if r.get("select")]
+    if not selected_rois:
+        return
+    do_rotate = apply_rotation and (rotation_deg != 0)
+    center = np.array([datastack.width / 2.0, datastack.height / 2.0])
+
+    ax.set_autoscale_on(False)
+    for roi in selected_rois:
+        vertices = np.asarray(roi["vertices"], dtype=float).T
+        label_pos = np.asarray(roi["label"], dtype=float)
+        if do_rotate:
+            vertices = rotate_points(vertices, rotation_deg, center)
+            label_pos = rotate_points(label_pos, rotation_deg, center)
+        ax.add_patch(Polygon(vertices, facecolor="none", edgecolor="white"))
+        ax.text(
+            label_pos[0],
+            label_pos[1],
+            str(roi["indx"]),
+            color="w",
+            ha="center",
+            va="center",
+            fontweight="bold",
+        )
+    canvas.draw_idle()
+
+
+def _make_pixel_coord_formatter(
+    datastack: DataStack, var: Optional[Variable] = None
+):
+    """Build an ``ax.format_coord`` callback displaying pixel coordinates, intensity, and value."""
+    intensity_data = datastack.intensity
+    fmt_int = datastack.display.format
+    w_limit, h_limit = datastack.width, datastack.height
+
+    if var is None:
+        def _fmt_intensity(x: float, y: float) -> str:
+            ix, iy = int(x + 0.5), int(y + 0.5)
+            if 0 <= ix < w_limit and 0 <= iy < h_limit:
+                return f"(x={ix}, y={iy})\n I={fmt_int(intensity_data[iy, ix])}"
+            return f"(x={ix}, y={iy})"
+
+        return _fmt_intensity
+
+    symbol = var.unit_symbol
+    fmt_var = var.display_style.format
+    var_name = var.unicode
+    vals = var.values
+
+    def _fmt_var(x: float, y: float) -> str:
+        ix, iy = int(x + 0.5), int(y + 0.5)
+        if 0 <= ix < w_limit and 0 <= iy < h_limit:
+            intensity = intensity_data[iy, ix]
+            val = vals[iy, ix]
+            if np.isfinite(val):
+                return (
+                    f"(x={ix}, y={iy})\n  "
+                    f"{var_name}={fmt_var(val)}{symbol}  |  I={fmt_int(intensity)}"
+                )
+            return f"(x={ix}, y={iy})\n I={fmt_int(intensity)}"
+        return f"(x={ix}, y={iy})"
+
+    return _fmt_var
+
+
+def build_sticks_collection(
+    var: Variable,
+    datastack: DataStack,
+    step_x: int,
+    step_y: int,
+    rotation: float = 0.0,
+    colorblind: bool = False,
+) -> PolyCollection:
+    """Build a Matplotlib ``PolyCollection`` representing orientation sticks."""
+    length, half_width = 3.0, 0.1
+    rho_grid = datastack.vars[0].values[::step_y, ::step_x]
+    data_grid = var.values[::step_y, ::step_x]
+    yy, xx = np.mgrid[: datastack.height : step_y, : datastack.width : step_x]
+    mask = np.isfinite(data_grid)
+    xx, yy = xx[mask], yy[mask]
+    data_vals, rho_vals = data_grid[mask], rho_grid[mask]
+
+    stick_colors = (
+        (data_vals + rotation) % 180.0
+        if var.name in ("Rho", "Rho_angle")
+        else data_vals
+    )
+    angle_rad = np.deg2rad(rho_vals)
+    cosd, sind = np.cos(angle_rad), np.sin(angle_rad)
+
+    dx = np.array(
+        [
+            length * cosd + half_width * sind,
+            -length * cosd + half_width * sind,
+            -length * cosd - half_width * sind,
+            length * cosd - half_width * sind,
+        ]
+    )
+    dy = np.array(
+        [
+            -length * sind + half_width * cosd,
+            length * sind + half_width * cosd,
+            length * sind - half_width * cosd,
+            -length * sind - half_width * cosd,
+        ]
+    )
+    v_x = xx[:, np.newaxis] + dx.T
+    v_y = yy[:, np.newaxis] + dy.T
+    vertices = np.stack([v_x, v_y], axis=-1)
+
+    if rotation != 0:
+        center = np.array([datastack.width / 2.0, datastack.height / 2.0])
+        vertices = rotate_points(vertices, rotation, center)
+
+    return PolyCollection(
+        vertices,
+        cmap=var.get_colormap(colorblind),
+        lw=2,
+        array=stick_colors,
+    )
+
+
+def _new_figure_and_axes(
+    figsize: Tuple[float, float], *, docked: bool
+) -> Tuple[Any, Any]:
+    if docked:
+        fig = Figure(figsize=figsize)
+        ax = fig.add_subplot(111)
+        return fig, ax
+    return plt.subplots(figsize=figsize)
+
+
+def _set_window_title(fig: Any, title: str, *, docked: bool) -> None:
+    if not docked and getattr(fig.canvas, "manager", None) is not None:
+        fig.canvas.manager.set_window_title(title)
+
+
+def plot_composite(
+    var: Variable,
+    datastack: DataStack,
+    vmin: float,
+    vmax: float,
+    options: PlotOptions,
+    *,
+    show_ui: bool,
+    save_to_disk: bool,
+    docked: bool = False,
+    link_manager: Optional[FigureLinkManager] = None,
+) -> Optional[Tuple[Any, str]]:
+    """Plot and optionally save a composite (intensity + variable overlay) figure."""
+    if not (show_ui or save_to_disk):
+        return None
+    use_docked = bool(docked and show_ui)
+    fig, ax = _new_figure_and_axes(options.figsize, docked=use_docked)
+    title = f"{var.name} Composite  {datastack.stem}"
+    try:
+        fig.type = "Composite"  # type: ignore[attr-defined]
+        fig.var = var.name  # type: ignore[attr-defined]
+        fig.width = datastack.width  # type: ignore[attr-defined]
+        fig.height = datastack.height  # type: ignore[attr-defined]
+        _set_window_title(fig, title, docked=use_docked)
+        ax.set_axis_on() if options.show_axes else ax.set_axis_off()
+        datastack.plot_intensity(
+            ax, contrast=options.contrast, rotation=options.figure_rotation
+        )
+        handle = var.imshow(
+            vmin,
+            vmax,
+            colorblind=options.colorblind,
+            rotation=options.figure_rotation,
+            ax=ax,
+        )
+        fit_axes_to_image(ax, datastack.width, datastack.height)
+        handle.format_cursor_data = lambda _val: ""
+        handle.set_picker(False)
+        ax.format_coord = _make_pixel_coord_formatter(datastack, var)
+
+        if options.show_colorbar:
+            cax = make_axes_locatable(ax).append_axes("right", size="7%", pad="2%")
+            fig.colorbar(handle, cax=cax)
+
+        if save_to_disk:
+            if options.figure_extension == ".tif (ImageJ)":
+                save_imagej_composite_tif(
+                    datastack, var, colorblind=options.colorblind
+                )
+            else:
+                out_file = datastack.file.with_name(
+                    f"{datastack.stem}_{var.name}Composite{options.figure_extension}"
+                )
+                save_figure(fig, out_file, options.figure_extension)
+
+        if show_ui and link_manager is not None:
+            link_manager.register(
+                (datastack.stem, datastack.width, datastack.height), ax
+            )
+        return (fig, title) if use_docked else None
+    finally:
+        if not show_ui and not use_docked:
+            plt.close(fig)
+
+
+def plot_sticks(
+    var: Variable,
+    datastack: DataStack,
+    vmin: float,
+    vmax: float,
+    options: PlotOptions,
+    *,
+    show_ui: bool,
+    save_to_disk: bool,
+    docked: bool = False,
+    link_manager: Optional[FigureLinkManager] = None,
+) -> Optional[Tuple[Any, str]]:
+    """Plot and optionally save an orientation sticks figure."""
+    if not (show_ui or save_to_disk):
+        return None
+    use_docked = bool(docked and show_ui)
+    fig, ax = _new_figure_and_axes(options.figsize, docked=use_docked)
+    title = f"{var.name} Sticks  {datastack.stem}"
+    try:
+        fig.type = "Sticks"  # type: ignore[attr-defined]
+        fig.var = var.name  # type: ignore[attr-defined]
+        fig.width = datastack.width  # type: ignore[attr-defined]
+        fig.height = datastack.height  # type: ignore[attr-defined]
+        _set_window_title(fig, title, docked=use_docked)
+        ax.set_axis_on() if options.show_axes else ax.set_axis_off()
+        handle = datastack.plot_intensity(
+            ax, contrast=options.contrast, rotation=options.figure_rotation
+        )
+        sticks = build_sticks_collection(
+            var,
+            datastack,
+            step_x=options.step_x,
+            step_y=options.step_y,
+            rotation=options.figure_rotation,
+            colorblind=options.colorblind,
+        )
+        sticks.set_clim([vmin, vmax])
+        ax.add_collection(sticks)
+        fit_axes_to_image(ax, datastack.width, datastack.height)
+        handle.format_cursor_data = lambda _val: ""
+        handle.set_picker(False)
+        ax.format_coord = _make_pixel_coord_formatter(datastack, var)
+
+        if options.show_colorbar:
+            cax = make_axes_locatable(ax).append_axes("right", size="7%", pad="2%")
+            fig.colorbar(sticks, cax=cax)
+
+        if save_to_disk:
+            out_file = datastack.file.with_name(
+                f"{datastack.stem}_{var.name}_Sticks{options.figure_extension}"
+            )
+            save_figure(fig, out_file, options.figure_extension)
+
+        if show_ui and link_manager is not None:
+            link_manager.register(
+                (datastack.stem, datastack.width, datastack.height), ax
+            )
+        return (fig, title) if use_docked else None
+    finally:
+        if not show_ui and not use_docked:
+            plt.close(fig)
+
+
+def plot_histogram(
+    var: Variable,
+    datastack: DataStack,
+    roi_map: np.ndarray,
+    vmin: float,
+    vmax: float,
+    options: PlotOptions,
+    *,
+    show_ui: bool,
+    save_to_disk: bool,
+    roi: Optional[Dict[str, Any]] = None,
+    docked: bool = False,
+) -> List[Tuple[Any, str]]:
+    """Plot and optionally save linear/polar histogram(s) for ``var``."""
+    if not (show_ui or save_to_disk):
+        return []
+    use_docked = bool(docked and show_ui)
+    mask = get_slice_roi(roi_map, roi["indx"] if roi is not None else None)
+    symbol = var.unit_symbol
+    docked_figs: List[Tuple[Any, str]] = []
+
+    for htype in var.type_histo:
+        fig = Figure(figsize=options.figsize) if use_docked else plt.figure(figsize=options.figsize)
+        try:
+            fig.type = "Histogram"  # type: ignore[attr-defined]
+            fig.var = var.name  # type: ignore[attr-defined]
+            title_suffix = f"for ROI {roi['indx']} " if roi is not None else ""
+            title = f"{var.name} Histogram  {title_suffix}{datastack.stem}"
+            _set_window_title(fig, title, docked=use_docked)
+            var.histo(
+                mask,
+                htype=htype,
+                vmin=vmin,
+                vmax=vmax,
+                colorblind=options.colorblind,
+                rotation=options.figure_rotation,
+                nbins=options.nbins,
+                fig=fig if use_docked else None,
+            )
+            ax = fig.axes[0]
+            ax.tick_params(labelcolor="k" if options.show_axes else "w")
+            bins = [p for p in ax.patches if isinstance(p, plt.Rectangle)]
+
+            def _make_hist_formatter(rects: List[Any], hist_type: str):
+                def _format(x: float, _y: float) -> str:
+                    for rect in rects:
+                        x0 = rect.get_x()
+                        x1 = x0 + rect.get_width()
+                        if x0 <= x <= x1:
+                            raw = np.rad2deg(x0) if hist_type.startswith("polar") else x0
+                            x_val = var.display_style.format(raw)
+                            return (
+                                f"{var.unicode}={x_val}{symbol}   |   "
+                                f"Count={int(rect.get_height())}"
+                            )
+                    raw_cursor = np.rad2deg(x) if hist_type.startswith("polar") else x
+                    return f"{var.unicode}={var.display_style.format(raw_cursor)}{symbol}"
+
+                return _format
+
+            ax.format_coord = _make_hist_formatter(bins, htype)
+
+            if save_to_disk:
+                roi_suffix = f"_perROI_{roi['indx']}" if roi is not None else ""
+                histo_tag = "(0-90)" if htype == "polar3" else ""
+                out_file = datastack.file.with_name(
+                    f"{datastack.stem}_Histo{histo_tag}{var.name}"
+                    f"{roi_suffix}{options.figure_extension}"
+                )
+                save_figure(fig, out_file, options.figure_extension)
+
+            if use_docked:
+                docked_figs.append((fig, title))
+        finally:
+            if not show_ui and not use_docked:
+                plt.close(fig)
+    return docked_figs
+
+
+def plot_intensity(
+    datastack: DataStack,
+    options: PlotOptions,
+    *,
+    show_ui: bool,
+    save_to_disk: bool,
+    edge_contours: Optional[Sequence[np.ndarray]] = None,
+    docked: bool = False,
+    link_manager: Optional[FigureLinkManager] = None,
+) -> Optional[Tuple[Any, str]]:
+    """Plot and optionally save the intensity figure (with ROIs and optional contours)."""
+    if not (show_ui or save_to_disk):
+        return None
+    use_docked = bool(docked and show_ui)
+    fig, ax = _new_figure_and_axes(options.figsize, docked=use_docked)
+    title = f"Intensity  {datastack.stem}"
+    try:
+        fig.type = "Intensity"  # type: ignore[attr-defined]
+        fig.var = None  # type: ignore[attr-defined]
+        fig.width = datastack.width  # type: ignore[attr-defined]
+        fig.height = datastack.height  # type: ignore[attr-defined]
+        _set_window_title(fig, title, docked=use_docked)
+        ax.axis("on" if options.show_axes else "off")
+
+        handle = datastack.plot_intensity(
+            ax, contrast=options.contrast, rotation=options.figure_rotation
+        )
+        if not use_docked:
+            add_roi_patches(
+                datastack, ax, fig.canvas, rotation_deg=options.figure_rotation
+            )
+        else:
+            # Docked Figure has no canvas yet until embedded in PyPOLARCanvasWidget
+            selected_rois = [r for r in datastack.rois if r.get("select")]
+            do_rotate = options.figure_rotation != 0
+            center = np.array([datastack.width / 2.0, datastack.height / 2.0])
+            for roi in selected_rois:
+                vertices = np.asarray(roi["vertices"], dtype=float).T
+                label_pos = np.asarray(roi["label"], dtype=float)
+                if do_rotate:
+                    vertices = rotate_points(vertices, options.figure_rotation, center)
+                    label_pos = rotate_points(label_pos, options.figure_rotation, center)
+                ax.add_patch(Polygon(vertices, facecolor="none", edgecolor="white"))
+                ax.text(
+                    label_pos[0],
+                    label_pos[1],
+                    str(roi["indx"]),
+                    color="w",
+                    ha="center",
+                    va="center",
+                    fontweight="bold",
+                )
+        handle.format_cursor_data = lambda _val: ""
+        ax.format_coord = _make_pixel_coord_formatter(datastack)
+
+        scatter_handle = None
+        if edge_contours:
+            cmap = (
+                resolve_colormap(COLORWHEEL_TOKEN) if options.colorblind else "hsv"
+            )
+            center = np.array([datastack.width / 2.0, datastack.height / 2.0])
+            for contour in edge_contours:
+                angles = angle_edge(contour)[0] % 180.0
+                pts = contour
+                if options.figure_rotation:
+                    angles = (angles + options.figure_rotation) % 180.0
+                    pts = rotate_points(contour, options.figure_rotation, center)
+                scatter_handle = ax.scatter(
+                    pts[:, 0], pts[:, 1], c=angles, cmap=cmap, s=4, vmin=0, vmax=180
+                )
+        fit_axes_to_image(ax, datastack.width, datastack.height)
+
+        if options.show_colorbar and scatter_handle is not None:
+            cax = make_axes_locatable(ax).append_axes("right", size="7%", pad="2%")
+            fig.colorbar(scatter_handle, cax=cax)
+
+        if save_to_disk:
+            out_file = datastack.file.with_name(
+                f"{datastack.stem}_Intensity{options.figure_extension}"
+            )
+            save_figure(fig, out_file, options.figure_extension)
+
+        if show_ui and link_manager is not None:
+            link_manager.register(
+                (datastack.stem, datastack.width, datastack.height), ax
+            )
+        return (fig, title) if use_docked else None
+    finally:
+        if not show_ui and not use_docked:
+            plt.close(fig)
+
+
+def plot_individual_fit(
+    datastack: DataStack,
+    x: int,
+    y: int,
+    *,
+    polar_dir: str,
+    offset_angle: float,
+    figure_rotation: float,
+) -> None:
+    """Plot measured vs fitted polarization modulation and residuals for pixel ``(x, y)``."""
+    fig, axs = plt.subplots(2, 1, figsize=(12, 8))
+    fig.type = "Individual Fit"  # type: ignore[attr-defined]
+    fig.var = None  # type: ignore[attr-defined]
+    _set_fig_title(fig, f"Individual Fit : {datastack.stem}")
+
+    signal = datastack.field[:, y, x]
+    signal_fit = datastack.field_fit[:, y, x]
+    indx = np.arange(1, datastack.nangle + 1)
+
+    rho = np.mod(2 * (datastack.vars[0].values[y, x] + figure_rotation), 360) / 2
+    parts = [f"{datastack.vars[0].latex} = {rho:.2f}"]
+    for var in datastack.vars:
+        if var.name != "Rho":
+            parts.append(f"{var.latex} = {var.values[y, x]:.2f}")
+    titles = [
+        ", ".join(parts),
+        (
+            r"$\chi_2$ = "
+            f"{datastack.chi2[y, x]:.2f}"
+            r",   $I$ =  "
+            f"{datastack.display.format(datastack.intensity[y, x])}"
+        ),
+    ]
+    ylabels = ("counts", "residuals")
+
+    axs[0].plot(indx, signal, "*", indx, signal_fit, "r-", lw=2)
+    fit_pos = np.maximum(signal_fit, 0.0)
+    axs[1].plot(
+        indx,
+        signal - signal_fit,
+        "+",
+        indx,
+        2 * np.sqrt(fit_pos),
+        "r-",
+        indx,
+        -2 * np.sqrt(fit_pos),
+        "r-",
+        lw=2,
+    )
+
+    polardir = -1 if polar_dir == "clockwise" else 1
+    nangle = datastack.nangle
+
+    def indx2alpha(k: np.ndarray) -> np.ndarray:
+        return polardir * 180.0 / nangle * (k - 1) + offset_angle
+
+    def alpha2indx(a: np.ndarray) -> np.ndarray:
+        return polardir * nangle / 180.0 * (a - offset_angle) + 1
+
+    for title, ylabel, ax_ in zip(titles, ylabels, axs):
+        ax_.set_xlabel("slice", fontsize=DEFAULT_FONTSIZE)
+        ax_.set_ylabel(ylabel, fontsize=DEFAULT_FONTSIZE)
+        ax_.set_xlim((1, nangle))
+        ax_.set_xticks(indx[::2], minor=True)
+        ax_.set_title(title, fontsize=HEADER_FONTSIZE)
+        secax = ax_.secondary_xaxis("top", functions=(indx2alpha, alpha2indx))
+        secax.set_xlabel(r"$\alpha$")
+        secax.xaxis.set_major_formatter(lambda val, _pos: f"{val:.0f}\u00B0")
+
+    plt.subplots_adjust(hspace=0.9)
+    axs[0].format_coord = (
+        lambda xv, yv: f"(slice={round(xv)}, \u03B1={indx2alpha(round(xv)):.0f}\u00B0)\n"
+        f" count={datastack.display.format(yv)}"
+    )
+    axs[1].format_coord = (
+        lambda xv, yv: f"(slice={round(xv)}, \u03B1={indx2alpha(round(xv)):.0f}\u00B0)\n"
+        f" residual={datastack.display.format(yv)}"
+    )
+
+
+def plot_registration_quality(
+    overlay_images: Sequence[np.ndarray],
+    beads_stem: str,
+    manders: Sequence[float],
+    pearson: Sequence[float],
+    contrast_threshold: float,
+    sigma: float,
+) -> None:
+    """Display the 2x2 quadrant registration overlay and quality metrics."""
+    fig, axs = plt.subplots(2, 2, sharex=True, sharey=True)
+    fig.type = "Calibration"  # type: ignore[attr-defined]
+    fig.var = None  # type: ignore[attr-defined]
+    _set_fig_title(fig, f"Quality of calibration: {beads_stem}")
+    fig.suptitle(
+        f"Manders = {np.amin(manders):.2f}   Pearson = {np.amin(pearson):.2f}   "
+        f"(for contrast = {contrast_threshold:.2f} and sigma = {sigma:.2f})",
+        fontsize=10,
+        x=0.45,
+    )
+    titles = ("UL", "UR", "LL", "LR")
+    for im, title, ax in zip(overlay_images, titles, axs.ravel()):
+        h = ax.imshow(im)
+        fit_axes_to_image(ax, im.shape[1], im.shape[0])
+        h.format_cursor_data = lambda _val: ""
+        ax.set_title(title)
+        ax.set_axis_off()
+        ax.format_coord = lambda x, y: f"(x={x:.0f}, y={y:.0f})"
+    fig.canvas.draw_idle()
+    fig.show()
+
+
+def plot_calibration_results(
+    disks: Dict[str, Dict[str, Any]],
+    *,
+    show_detailed: bool = False,
+) -> None:
+    """Plot 1PF calibration ``Std(Psi)`` (and detailed ``Psi``/``Rho`` scatter plots)."""
+    disks_indx = [int(details["index"]) for details in disks.values()]
+    ncolors = max(1, len(disks_indx))
+    cmap_psi = plt.get_cmap("hsv", ncolors)
+    colors = cmap_psi(np.arange(ncolors))
+
+    # 1. Std(Psi) vs Disk #
+    fig, ax = plt.subplots(figsize=(12, 6))
+    fig.type = "CalibrationPlot"  # type: ignore[attr-defined]
+    fig.var = None  # type: ignore[attr-defined]
+    _set_fig_title(fig, "StdPsi function of Disk Cone")
+    ax.set_xticks(np.arange(len(disks_indx)))
+    ax.set_xticklabels(disks_indx, rotation=90, ha="left")
+    ax.set_xlabel("Disk #", fontsize=25)
+    ax.set_ylabel(r"Std $\psi$", fontsize=30)
+    x_std = list(range(len(disks)))
+    y_std = [float(details["std_psi"]) for details in disks.values()]
+    ax.scatter(x_std, y_std, color=colors[: len(disks)], s=25, marker="o")
+
+    if show_detailed:
+        # 2. Psi vs Disk #
+        fig, ax = plt.subplots(figsize=(12, 6))
+        fig.type, fig.var = "CalibrationPlot", None  # type: ignore[attr-defined]
+        _set_fig_title(fig, "Psi function of Disk Cone")
+        ax.set_xticks(np.arange(len(disks_indx)))
+        ax.set_xticklabels(disks_indx, rotation=90, ha="left")
+        ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+        ax.set_xlabel("Disk #", fontsize=22)
+        ax.set_ylabel(r"$\psi$", fontsize=25)
+        xs, ys, cs = [], [], []
+        for idx, details in enumerate(disks.values()):
+            vals = details["psi_values"]
+            xs.extend([idx] * len(vals))
+            ys.extend(vals)
+            cs.extend([colors[idx]] * len(vals))
+        ax.scatter(xs, ys, color=cs, s=25, marker="o")
+
+        # 3. Rho vs Disk #
+        fig, ax = plt.subplots(figsize=(12, 6))
+        fig.type, fig.var = "CalibrationPlot", None  # type: ignore[attr-defined]
+        _set_fig_title(fig, "Rho function of Disk Cone")
+        ax.set_xticks(np.arange(len(disks_indx)))
+        ax.set_xticklabels(disks_indx, rotation=90, ha="left")
+        ax.set_xlabel("Disk #", fontsize=22)
+        ax.set_ylabel(r"$\rho$", fontsize=25)
+        ax.set_ylim(0, 180)
+        xs, ys, cs = [], [], []
+        for idx, details in enumerate(disks.values()):
+            vals = details["rho_values"]
+            xs.extend([idx] * len(vals))
+            ys.extend(vals)
+            cs.extend([colors[idx]] * len(vals))
+        ax.scatter(xs, ys, color=cs, s=25, marker="o")
+
+        # 4. Psi vs Rho
+        fig, ax = plt.subplots(figsize=(8, 6))
+        fig.type, fig.var = "CalibrationPlot", None  # type: ignore[attr-defined]
+        _set_fig_title(fig, "Psi function of Rho")
+        ax.set_xlabel(r"$\rho$", fontsize=25)
+        ax.set_ylabel(r"$\psi$", fontsize=25)
+        ax.set_xlim(0, 180)
+        ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+        xs, ys, cs = [], [], []
+        for idx, details in enumerate(disks.values()):
+            xs.extend(details["rho_values"])
+            ys.extend(details["psi_values"])
+            cs.extend([colors[idx]] * len(details["psi_values"]))
+        ax.scatter(xs, ys, color=cs, s=25, marker="o")
+
+    plt.show()
+
+
+def _set_fig_title(fig: Any, title: str) -> None:
+    mgr = getattr(getattr(fig, "canvas", None), "manager", None)
+    if mgr is not None:
+        mgr.set_window_title(title)
+
+
+def _get_fig_title(fig: Any) -> str:
+    docked_title = getattr(fig, "docked_title", None)
+    if docked_title:
+        return str(docked_title)
+    mgr = getattr(getattr(fig, "canvas", None), "manager", None)
+    return mgr.get_window_title() if mgr is not None else ""
+
+
+def update_histogram_bins_on_figures(
+    datastack: DataStack,
+    nbins: int,
+    colorblind: bool,
+    figures: Optional[Sequence[Any]] = None,
+) -> None:
+    """Re-bin all open histogram figures (floating or docked) belonging to ``datastack``."""
+    fig_list = (
+        list(figures)
+        if figures is not None
+        else [plt.figure(num) for num in plt.get_fignums()]
+    )
+    for fig in fig_list:
+        title = _get_fig_title(fig)
+        if getattr(fig, "type", None) != "Histogram" or datastack.stem not in title:
+            continue
+        var = datastack.get_var(getattr(fig, "var", ""))
+        if var is None:
+            continue
+        cmap = var.get_colormap(colorblind)
+        ax = fig.axes[0]
+        data_vals = getattr(ax, "values", np.array([]))
+        is_polar = ax.name == "polar"
+        vmin, vmax = np.rad2deg(ax.get_xlim()) if is_polar else ax.get_xlim()
+        vmin_, vmax_ = (0.0, 180.0) if var.name.startswith("Rho") else (vmin, vmax)
+        norm = mpl.colors.Normalize(vmin=vmin_, vmax=vmax_)
+
+        for patch in list(ax.patches):
+            patch.remove()
+        bins = np.linspace(vmin, vmax, nbins + 1)
+        distribution, bin_edges = np.histogram(
+            data_vals, bins=bins, range=(vmin, vmax)
+        )
+        bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
+        width = np.deg2rad(bins[1] - bins[0]) if is_polar else (bins[1] - bins[0])
+        colors = cmap(norm(bin_centers))
+        plot_centers = np.deg2rad(bin_centers) if is_polar else bin_centers
+        ax.bar(
+            plot_centers,
+            distribution,
+            width=width,
+            color=colors,
+            edgecolor="k",
+            linewidth=0.5,
+        )
+        max_count = int(np.amax(distribution)) if distribution.size else 0
+        ax.set_ylim(0, max(1.0, max_count * 1.1))
+        if is_polar and max_count > 0:
+            num = 10 ** max(0, len(str(max_count)) - 2)
+            ax.set_rticks(np.floor(np.linspace(0, max_count, 3) / num) * num)
+        fig.canvas.draw_idle()

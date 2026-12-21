@@ -1,0 +1,559 @@
+"""Interactive PyPOLAR Colorbar Generator dialog and standalone colorbar figure window."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Callable, List, Optional
+
+from matplotlib.figure import Figure
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from pypolar.plotting.colorbar import (
+    COLORBAR_COLORS,
+    COLORBAR_EXTENSIONS,
+    COLORBAR_FONT_STYLES,
+    COLORBAR_FONTS,
+    COLORBAR_LABEL_SIDES,
+    COLORBAR_RESOLUTIONS,
+    COLORBAR_VARIABLES,
+    ColorbarSpec,
+    build_colorbar_figure,
+    save_colorbar_figure,
+)
+from pypolar.plotting.toolbar import PyPOLARCanvasWidget
+from pypolar.theme import TEXT_ON_ACCENT
+from pypolar.ui.widgets import (
+    CardFrame,
+    ColormapSwatch,
+    IconRegistry,
+    ToggleSwitch,
+    apply_uniform_icon_spacing,
+)
+
+
+def _save_dialog_filter(extension: str) -> str:
+    ext = extension.lower()
+    mapping = {
+        ".tif": "TIFF Image (*.tif *.tiff)",
+        ".png": "PNG Image (*.png)",
+        ".pdf": "PDF Document (*.pdf)",
+        ".svg": "SVG Vector (*.svg)",
+    }
+    ordered = [mapping[ext]] if ext in mapping else []
+    for k, label in mapping.items():
+        if k != ext:
+            ordered.append(label)
+    ordered.append("All Files (*)")
+    return ";;".join(ordered)
+
+
+class ColorbarFigureWindow(QDialog):
+    """Standalone interactive figure window displaying a generated PyPOLAR colorbar."""
+
+    def __init__(
+        self,
+        fig: Figure,
+        spec: ColorbarSpec,
+        icons: IconRegistry,
+        *,
+        initial_dir: Optional[Path] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.figure = fig
+        self.spec = spec
+        self._initial_dir = initial_dir or Path.home()
+
+        self.setWindowTitle(
+            f"PyPOLAR Colorbar \u2014 {spec.variable} ({spec.colorbar_type})"
+        )
+        self.setWindowFlag(Qt.WindowType.Window, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.resize(620, 520)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+
+        header = QHBoxLayout()
+        header.setSpacing(10)
+        vmin, vmax = spec.effective_range()
+        summary = (
+            f"{spec.variable}  \u00b7  {spec.colorbar_type}  \u00b7  "
+            f"[{vmin:g}, {vmax:g}]  \u00b7  {spec.resolution} DPI"
+        )
+        summary_lbl = QLabel(summary, self)
+        summary_lbl.setObjectName("MutedLabel")
+        header.addWidget(summary_lbl, stretch=1)
+
+        save_btn = QPushButton(f"Save ({spec.save_extension})", self)
+        save_btn.setIcon(icons.get("save", color=TEXT_ON_ACCENT, size=18))
+        save_btn.setProperty("variant", "accent")
+        save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_btn.setToolTip(
+            f"Save transparent colorbar at {spec.resolution} DPI (bbox_inches='tight')"
+        )
+        save_btn.clicked.connect(self._save_figure)
+        header.addWidget(save_btn)
+        layout.addLayout(header)
+
+        self.canvas_widget = PyPOLARCanvasWidget(
+            fig, parent=self, tab_title=f"{spec.variable} Colorbar"
+        )
+        layout.addWidget(self.canvas_widget, stretch=1)
+        apply_uniform_icon_spacing(self)
+
+    def _save_figure(self) -> None:
+        default_path = self._initial_dir / self.spec.default_filename()
+        selected, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Colorbar",
+            str(default_path),
+            _save_dialog_filter(self.spec.save_extension),
+        )
+        if not selected:
+            return
+        dest = Path(selected)
+        if not dest.suffix:
+            dest = dest.with_suffix(self.spec.save_extension)
+        try:
+            save_colorbar_figure(
+                self.figure,
+                dest,
+                dpi=self.spec.resolution,
+                transparent=True,
+            )
+            self._initial_dir = dest.parent
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "Save Colorbar Failed",
+                f"Could not save colorbar:\n{exc}",
+            )
+
+
+class ColorbarDialog(QDialog):
+    """Interactive PyPOLAR Colorbar Generator exposing all notebook options."""
+
+    def __init__(
+        self,
+        icons: IconRegistry,
+        *,
+        initial_colorblind: bool = True,
+        initial_dir_provider: Optional[Callable[[], Path]] = None,
+        on_figure_created: Optional[Callable[[ColorbarFigureWindow], None]] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.icons = icons
+        self._initial_colorblind = bool(initial_colorblind)
+        self._initial_dir_provider = initial_dir_provider
+        self._on_figure_created = on_figure_created
+        self._open_windows: List[ColorbarFigureWindow] = []
+
+        self.setWindowTitle("PyPOLAR Colorbar Generator")
+        self.setWindowFlag(Qt.WindowType.Window, True)
+        self.setMinimumWidth(680)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(14)
+
+        subtitle = QLabel(
+            "Configure colorbar geometry, ticks, typography, and export settings, "
+            "then generate the colorbar in a new figure window.",
+            self,
+        )
+        subtitle.setObjectName("MutedLabel")
+        subtitle.setWordWrap(True)
+        root.addWidget(subtitle)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(14)
+
+        # --- Card 1: Variable & Range ---
+        self.colorblind_switch = ToggleSwitch()
+        self.colorblind_switch.setChecked(self._initial_colorblind)
+        self.colorblind_switch.setToolTip(
+            "Use colorblind-friendly colormaps (colorwheel / viridis / plasma)"
+        )
+        self.colorblind_switch.toggled.connect(lambda _c: self._update_palette_preview())
+        cb_header = QWidget(self)
+        cb_header.setObjectName("ColorbarHeader")
+        cb_header.setStyleSheet("QWidget#ColorbarHeader { background: transparent; }")
+        cb_header_layout = QHBoxLayout(cb_header)
+        cb_header_layout.setContentsMargins(0, 0, 0, 0)
+        cb_header_layout.setSpacing(8)
+        cb_lbl = QLabel("Colorblind", cb_header)
+        cb_lbl.setObjectName("MutedLabel")
+        cb_header_layout.addWidget(cb_lbl)
+        cb_header_layout.addWidget(self.colorblind_switch)
+
+        data_card = CardFrame("Variable & Palette", self, header_widget=cb_header)
+        data_form = QFormLayout()
+        data_form.setSpacing(10)
+
+        self.variable_combo = QComboBox(data_card)
+        self.variable_combo.addItems(list(COLORBAR_VARIABLES.keys()))
+        self.variable_combo.setToolTip("Polarimetry variable whose colormap is displayed")
+        self.variable_combo.currentTextChanged.connect(self._on_variable_changed)
+        data_form.addRow("Variable:", self.variable_combo)
+
+        self.type_combo = QComboBox(data_card)
+        self.type_combo.setToolTip("Colorbar layout (linear bar or polar arc)")
+        self.type_combo.currentTextChanged.connect(self._on_type_changed)
+        data_form.addRow("Colorbar type:", self.type_combo)
+
+        self.vmin_spin = QDoubleSpinBox(data_card)
+        self.vmin_spin.setRange(-10000.0, 10000.0)
+        self.vmin_spin.setDecimals(2)
+        self.vmin_spin.setSingleStep(10.0)
+        self.vmin_spin.setToolTip("Lower bound shown on the colorbar")
+        data_form.addRow("Minimum value:", self.vmin_spin)
+
+        self.vmax_spin = QDoubleSpinBox(data_card)
+        self.vmax_spin.setRange(-10000.0, 10000.0)
+        self.vmax_spin.setDecimals(2)
+        self.vmax_spin.setSingleStep(10.0)
+        self.vmax_spin.setToolTip("Upper bound shown on the colorbar")
+        data_form.addRow("Maximum value:", self.vmax_spin)
+
+        self.palette_preview = ColormapSwatch(width=160, height=14, parent=data_card)
+        data_form.addRow("Palette preview:", self.palette_preview)
+
+        data_card.body_layout.addLayout(data_form)
+        data_card.body_layout.addStretch(1)
+        grid.addWidget(data_card, 0, 0)
+
+        # --- Card 2: Layout & Ticks ---
+        layout_card = CardFrame("Layout & Ticks", self)
+        layout_form = QFormLayout()
+        layout_form.setSpacing(10)
+
+        self.color_combo = QComboBox(layout_card)
+        self.color_combo.setEditable(True)
+        self.color_combo.addItems(list(COLORBAR_COLORS))
+        self.color_combo.setCurrentText("k")
+        self.color_combo.setToolTip(
+            "Axis, tick, and label color ('k' = black, 'w' = white, or any Matplotlib color/hex)"
+        )
+        layout_form.addRow("Axis / text color:", self.color_combo)
+
+        self.label_side_combo = QComboBox(layout_card)
+        self.label_side_combo.addItems(list(COLORBAR_LABEL_SIDES))
+        self.label_side_combo.setCurrentText("bottom")
+        self.label_side_combo.setToolTip(
+            "Side where tick labels appear ('none' hides tick labels)"
+        )
+        layout_form.addRow("Label side:", self.label_side_combo)
+
+        self.ticks_spin = QSpinBox(layout_card)
+        self.ticks_spin.setRange(2, 30)
+        self.ticks_spin.setValue(8)
+        self.ticks_spin.setToolTip("Number of evenly spaced ticks along the colorbar")
+        layout_form.addRow("Number of ticks:", self.ticks_spin)
+
+        self.figsize_spin = QDoubleSpinBox(layout_card)
+        self.figsize_spin.setRange(1.5, 20.0)
+        self.figsize_spin.setDecimals(1)
+        self.figsize_spin.setSingleStep(0.5)
+        self.figsize_spin.setValue(5.0)
+        self.figsize_spin.setToolTip("Figure width and height in inches")
+        layout_form.addRow("Figure size (in):", self.figsize_spin)
+
+        self.aspect_spin = QSpinBox(layout_card)
+        self.aspect_spin.setRange(1, 100)
+        self.aspect_spin.setValue(20)
+        self.aspect_spin.setToolTip(
+            "Length-to-thickness ratio for linear colorbars (unused for polar arcs)"
+        )
+        layout_form.addRow("Aspect ratio:", self.aspect_spin)
+
+        layout_card.body_layout.addLayout(layout_form)
+        layout_card.body_layout.addStretch(1)
+        grid.addWidget(layout_card, 0, 1)
+
+        # --- Card 3: Typography & Export ---
+        typo_card = CardFrame("Typography & Export", self)
+        typo_grid = QGridLayout()
+        typo_grid.setHorizontalSpacing(18)
+        typo_grid.setVerticalSpacing(10)
+
+        left_form = QFormLayout()
+        left_form.setSpacing(10)
+        self.font_combo = QComboBox(typo_card)
+        self.font_combo.addItems(list(COLORBAR_FONTS))
+        self.font_combo.setCurrentText("STIXGeneral")
+        left_form.addRow("Font family:", self.font_combo)
+
+        self.font_style_combo = QComboBox(typo_card)
+        self.font_style_combo.addItems(list(COLORBAR_FONT_STYLES))
+        self.font_style_combo.setCurrentText("bold")
+        left_form.addRow("Font style:", self.font_style_combo)
+
+        self.font_size_spin = QSpinBox(typo_card)
+        self.font_size_spin.setRange(6, 48)
+        self.font_size_spin.setValue(12)
+        left_form.addRow("Font size (pt):", self.font_size_spin)
+
+        right_form = QFormLayout()
+        right_form.setSpacing(10)
+        self.extension_combo = QComboBox(typo_card)
+        self.extension_combo.addItems(list(COLORBAR_EXTENSIONS))
+        self.extension_combo.setCurrentText(".tif")
+        self.extension_combo.setToolTip("Default file format when saving colorbars")
+        right_form.addRow("Save format:", self.extension_combo)
+
+        self.resolution_combo = QComboBox(typo_card)
+        self.resolution_combo.setEditable(True)
+        self.resolution_combo.addItems([str(r) for r in COLORBAR_RESOLUTIONS])
+        self.resolution_combo.setCurrentText("150")
+        self.resolution_combo.setToolTip("Export resolution in DPI (e.g. 150, 300, 600)")
+        right_form.addRow("Resolution (DPI):", self.resolution_combo)
+
+        typo_grid.addLayout(left_form, 0, 0)
+        typo_grid.addLayout(right_form, 0, 1)
+        typo_grid.setColumnStretch(0, 1)
+        typo_grid.setColumnStretch(1, 1)
+        typo_card.body_layout.addLayout(typo_grid)
+        grid.addWidget(typo_card, 1, 0, 1, 2)
+
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        root.addLayout(grid)
+
+        # --- Bottom action buttons ---
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+
+        reset_btn = QPushButton("Reset Defaults", self)
+        reset_btn.setIcon(icons.get("delete_forever", size=18))
+        reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        reset_btn.clicked.connect(self.reset_defaults)
+        btn_row.addWidget(reset_btn)
+
+        btn_row.addStretch(1)
+
+        save_btn = QPushButton("Save Colorbar...", self)
+        save_btn.setIcon(icons.get("save", size=18))
+        save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_btn.setToolTip("Generate and save colorbar directly with transparent background")
+        save_btn.clicked.connect(self.save_colorbar)
+        btn_row.addWidget(save_btn)
+
+        self.show_btn = QPushButton("Show Colorbar", self)
+        self.show_btn.setIcon(icons.get("palette", color=TEXT_ON_ACCENT, size=18))
+        self.show_btn.setProperty("variant", "accent")
+        self.show_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.show_btn.setToolTip("Render the colorbar in a new figure window")
+        self.show_btn.clicked.connect(self.show_colorbar)
+        btn_row.addWidget(self.show_btn)
+
+        close_btn = QPushButton("Close", self)
+        close_btn.setIcon(icons.get("close", size=18))
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.clicked.connect(self.close)
+        btn_row.addWidget(close_btn)
+
+        root.addLayout(btn_row)
+
+        # Populate dependent choices for default variable ("Rho")
+        self._on_variable_changed(self.variable_combo.currentText())
+        self.type_combo.setCurrentText("horizontal")
+        apply_uniform_icon_spacing(self)
+
+    def _current_initial_dir(self) -> Path:
+        if self._initial_dir_provider is not None:
+            try:
+                return Path(self._initial_dir_provider())
+            except Exception:
+                pass
+        return Path.home()
+
+    def _on_variable_changed(self, variable: str) -> None:
+        info = COLORBAR_VARIABLES.get(variable)
+        if info is None:
+            return
+        prev_type = self.type_combo.currentText()
+        self.type_combo.blockSignals(True)
+        self.type_combo.clear()
+        self.type_combo.addItems(list(info.allowed_types))
+        if prev_type in info.allowed_types:
+            self.type_combo.setCurrentText(prev_type)
+        else:
+            self.type_combo.setCurrentIndex(0)
+        self.type_combo.blockSignals(False)
+        self._on_type_changed(self.type_combo.currentText())
+        self._update_palette_preview()
+
+    def _update_palette_preview(self) -> None:
+        info = COLORBAR_VARIABLES.get(self.variable_combo.currentText())
+        if info is None or not hasattr(self, "palette_preview"):
+            return
+        cmap_spec = info.colormaps[1] if self.colorblind_switch.isChecked() else info.colormaps[0]
+        self.palette_preview.set_colormap(cmap_spec)
+
+    def _on_type_changed(self, cbar_type: str) -> None:
+        variable = self.variable_combo.currentText()
+        info = COLORBAR_VARIABLES.get(variable)
+        if info is None:
+            return
+        is_polar = cbar_type.startswith("polar")
+        self.aspect_spin.setEnabled(not is_polar)
+
+        vmin, vmax = (0.0, 90.0) if cbar_type == "polar90" else info.default_range
+        step = 0.2 if variable.startswith("S") else 10.0
+        self.vmin_spin.setSingleStep(step)
+        self.vmax_spin.setSingleStep(step)
+        self.vmin_spin.setValue(vmin)
+        self.vmax_spin.setValue(vmax)
+
+        # Keep label side aligned with orientation when switching vertical <-> horizontal
+        current_side = self.label_side_combo.currentText()
+        if cbar_type == "vertical" and current_side in ("bottom", "top"):
+            self.label_side_combo.setCurrentText("right")
+        elif cbar_type == "horizontal" and current_side in ("left", "right"):
+            self.label_side_combo.setCurrentText("bottom")
+
+    def reset_defaults(self) -> None:
+        """Restore all controls to the notebook defaults."""
+        self.variable_combo.setCurrentText("Rho")
+        self.type_combo.setCurrentText("horizontal")
+        self.color_combo.setCurrentText("k")
+        self.label_side_combo.setCurrentText("bottom")
+        self.colorblind_switch.setChecked(self._initial_colorblind)
+        self.ticks_spin.setValue(8)
+        self.figsize_spin.setValue(5.0)
+        self.aspect_spin.setValue(20)
+        self.font_combo.setCurrentText("STIXGeneral")
+        self.font_style_combo.setCurrentText("bold")
+        self.font_size_spin.setValue(12)
+        self.extension_combo.setCurrentText(".tif")
+        self.resolution_combo.setCurrentText("150")
+
+    def current_spec(self) -> ColorbarSpec:
+        """Collect current dialog inputs into a :class:`ColorbarSpec`."""
+        try:
+            dpi = max(36, int(float(self.resolution_combo.currentText().strip())))
+        except ValueError:
+            dpi = 150
+        color_text = self.color_combo.currentText().strip() or "k"
+        vmin = float(self.vmin_spin.value())
+        vmax = float(self.vmax_spin.value())
+        if vmax <= vmin:
+            raise ValueError("Maximum value must be strictly greater than minimum value.")
+
+        return ColorbarSpec(
+            variable=self.variable_combo.currentText(),
+            colorbar_type=self.type_combo.currentText(),
+            color=color_text,
+            label_side=self.label_side_combo.currentText(),
+            colorblind=self.colorblind_switch.isChecked(),
+            nbr_ticks=int(self.ticks_spin.value()),
+            figsize=float(self.figsize_spin.value()),
+            aspect_ratio=int(self.aspect_spin.value()),
+            font_size=int(self.font_size_spin.value()),
+            font=self.font_combo.currentText(),
+            font_style=self.font_style_combo.currentText(),
+            save_extension=self.extension_combo.currentText(),
+            resolution=dpi,
+            value_range=(vmin, vmax),
+        )
+
+    def show_colorbar(self) -> Optional[ColorbarFigureWindow]:
+        """Build the colorbar figure and display it in a new figure window."""
+        try:
+            spec = self.current_spec()
+            fig = build_colorbar_figure(spec)
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "Invalid Colorbar Settings",
+                str(exc),
+            )
+            return None
+
+        win = ColorbarFigureWindow(
+            fig,
+            spec,
+            self.icons,
+            initial_dir=self._current_initial_dir(),
+            parent=self.parentWidget(),
+        )
+        self._open_windows.append(win)
+        win.destroyed.connect(
+            lambda _obj=None, w=win: self._open_windows.remove(w)
+            if w in self._open_windows
+            else None
+        )
+        if self._on_figure_created is not None:
+            self._on_figure_created(win)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        return win
+
+    def save_colorbar(self) -> Optional[Path]:
+        """Build the colorbar figure and save it directly with transparent background."""
+        try:
+            spec = self.current_spec()
+            fig = build_colorbar_figure(spec)
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "Invalid Colorbar Settings",
+                str(exc),
+            )
+            return None
+
+        default_path = self._current_initial_dir() / spec.default_filename()
+        selected, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Colorbar",
+            str(default_path),
+            _save_dialog_filter(spec.save_extension),
+        )
+        if not selected:
+            return None
+        dest = Path(selected)
+        if not dest.suffix:
+            dest = dest.with_suffix(spec.save_extension)
+        try:
+            return save_colorbar_figure(
+                fig,
+                dest,
+                dpi=spec.resolution,
+                transparent=True,
+            )
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "Save Colorbar Failed",
+                f"Could not save colorbar:\n{exc}",
+            )
+            return None
+
+    def close_colorbar_windows(self) -> None:
+        """Close all colorbar figure windows spawned by this dialog."""
+        for win in list(self._open_windows):
+            try:
+                win.close()
+            except RuntimeError:
+                pass
+        self._open_windows.clear()

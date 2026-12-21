@@ -1,0 +1,354 @@
+"""Unit tests for IO readers/writers and calibration data processing."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+from scipy.io import savemat
+
+from pypolar.core.calibration import (
+    CALIBRATION_CSV_HEADER,
+    NO_DISTORTION_DISK,
+    Calibration,
+    format_calibration_data,
+    get_lowest_std_psi,
+    organize_per_disk,
+)
+from pypolar.core.models import DataStack, Stack, Variable
+from pypolar.io.readers import (
+    classify_dropped_paths,
+    load_rois_from_file,
+    read_csv,
+)
+from pypolar.io.writers import (
+    merge_csv_files,
+    merge_mat_files,
+    save_calibration_csv,
+    save_rois_imagej,
+    save_rois_pyroi,
+    save_stack_csv,
+    save_stack_gif,
+    save_stack_mat,
+)
+
+
+class TestIOAndCalibration(unittest.TestCase):
+    def test_calibration_does_not_mutate_class_dict(self) -> None:
+        before = dict(Calibration.DICT_4POLAR)
+        # Non-interactive load with missing file fails gracefully without mutating DICT_4POLAR
+        _ = Calibration(method="4POLAR 3D", label="no distortions", interactive=False)
+        self.assertEqual(Calibration.DICT_4POLAR, before)
+        self.assertIn("no distortions", Calibration.list_labels("1PF"))
+        self.assertIn("no distortions", Calibration.list_labels("4POLAR 3D"))
+        self.assertEqual(Calibration.list_labels("SHG"), [" "])
+
+    def test_calibration_define_disk_and_4polar_matrix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mat_path = tmp_path / "Disk_Test.mat"
+            savemat(
+                str(mat_path),
+                {
+                    "RoTest": np.full((5, 5), 42.0),
+                    "PsiTest": np.full((5, 5), 88.0),
+                    "NbMapValues": 5,
+                },
+            )
+            cal_1pf = Calibration(method="1PF", file_path=mat_path, interactive=False)
+            self.assertEqual(cal_1pf.name, "Disk_Test")
+            self.assertEqual(cal_1pf.RhoPsi.shape, (5, 5, 2))
+            self.assertEqual(len(cal_1pf.xy[0]), 5)
+
+            txt_path = tmp_path / "Calib_th_3D.txt"
+            np.savetxt(txt_path, np.eye(4))
+            cal_4p = Calibration(
+                method="4POLAR 3D", file_path=txt_path, interactive=False
+            )
+            self.assertEqual(cal_4p.invKmat.shape, (4, 4))
+
+    def test_format_organize_and_rank_calibration_results(self) -> None:
+        rows = [
+            ["f1", 1, 10, 1, 80, 2, 100, 5, 0, 50, NO_DISTORTION_DISK, 480, 0, "cw", 1, 1],
+            ["f2", 1, 12, 1, 90, 2, 100, 5, 0, 50, NO_DISTORTION_DISK, 480, 0, "cw", 1, 1],
+            ["f1", 1, 10, 1, 85, 2, 100, 5, 0, 50, "Disk_Best", 480, 0, "cw", 1, 1],
+            ["f2", 1, 12, 1, 86, 2, 100, 5, 0, 50, "Disk_Best", 480, 0, "cw", 1, 1],
+        ]
+        formatted, header = format_calibration_data(rows, CALIBRATION_CSV_HEADER)
+        self.assertIn("DiskNumber", header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_file = Path(tmp) / "calib.csv"
+            save_calibration_csv(csv_file, formatted, header)
+            read_header, read_rows = read_csv(csv_file)
+            self.assertEqual(read_header, header)
+            disk_data = organize_per_disk(read_rows, read_header)
+            lowest, no_dist = get_lowest_std_psi(disk_data, count=1)
+            self.assertEqual(list(lowest.keys()), ["Disk_Best"])
+            self.assertIsNotNone(no_dist)
+            self.assertGreater(no_dist["std_psi"], lowest["Disk_Best"]["std_psi"])
+
+    def test_save_and_load_pyroi_roundtrip(self) -> None:
+        rois = [
+            {
+                "indx": 1,
+                "label": (1.0, 2.0),
+                "vertices": np.array([[1.0, 5.0, 5.0], [2.0, 2.0, 6.0]]),
+                "ILow": "10",
+                "label 1": "cellA",
+                "label 2": "",
+                "label 3": "",
+                "select": True,
+            }
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            roi_file = Path(tmp) / "test.pyroi"
+            save_rois_pyroi(rois, roi_file)
+            loaded = load_rois_from_file(roi_file)
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["label 1"], "cellA")
+            np.testing.assert_allclose(loaded[0]["vertices"], rois[0]["vertices"])
+
+    def test_save_stack_csv_with_edge_contours_preserves_separate_filters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stack = Stack(Path(tmp) / "sample.tif")
+            stack.nangle, stack.height, stack.width = 4, 3, 3
+            ds = DataStack(stack)
+            yy, xx = np.indices((3, 3), dtype=float)
+            ds.xmap, ds.ymap = xx, yy
+            ds.xct, ds.yct = xx.copy(), yy.copy()
+
+            rho = Variable("Rho", values=np.full((3, 3), 30.0))
+            psi = Variable("Psi", values=np.full((3, 3), 70.0))
+            # Only 2 finite pixels in contour maps vs 9 in standard maps
+            rho_ct_vals = np.full((3, 3), np.nan)
+            rho_ct_vals[0, 0] = 15.0
+            rho_ct_vals[0, 1] = 20.0
+            psi_ct_vals = np.full((3, 3), np.nan)
+            psi_ct_vals[0, 0] = 70.0
+            psi_ct_vals[0, 1] = 70.0
+            ds.vars = [
+                rho,
+                psi,
+                Variable("Rho_contour", values=rho_ct_vals),
+                Variable("Psi_contour", values=psi_ct_vals),
+            ]
+            roi_map = np.ones((1, 3, 3), dtype=np.int32)
+            written = save_stack_csv(
+                ds, roi_map, method="1PF", has_edge_contours=True
+            )
+            self.assertEqual(len(written), 2)
+
+            # Main CSV must have all 9 rows (not truncated to 2 by contour filter)
+            _, main_rows = read_csv(written[0])
+            # Row 0 is column header (read_csv consumes line 0 metadata as header)
+            self.assertEqual(main_rows[0], ["X", "Y", "Rho", "Psi"])
+            self.assertEqual(len(main_rows) - 1, 9)
+
+            # Contour CSV must have exactly 2 rows
+            _, ct_rows = read_csv(written[1])
+            self.assertEqual(ct_rows[0], ["X_ct", "Y_ct", "Rho_contour", "Psi_contour"])
+            self.assertEqual(len(ct_rows) - 1, 2)
+
+    def test_merge_mat_and_csv_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for idx, rho_val in enumerate((10.0, 20.0)):
+                stack = Stack(folder / f"s{idx}.tif")
+                stack.nangle, stack.height, stack.width = 4, 2, 2
+                ds = DataStack(stack)
+                yy, xx = np.indices((2, 2), dtype=float)
+                ds.xmap, ds.ymap = xx, yy
+                ds.vars = [
+                    Variable("Rho", values=np.full((2, 2), rho_val)),
+                    Variable("Psi", values=np.full((2, 2), 90.0)),
+                ]
+                roi_map = np.ones((1, 2, 2), dtype=np.int32)
+                save_stack_mat(ds, roi_map, method="1PF")
+                save_stack_csv(ds, roi_map, method="1PF")
+
+            mat_merged, mat_vars = merge_mat_files(folder, "1PF")
+            self.assertEqual(set(mat_vars), {"Rho", "Psi"})
+            self.assertEqual(mat_merged["Rho"].size, 8)
+            self.assertTrue((folder / f"{folder.stem}_ConcatHisto.mat").exists())
+
+            csv_merged, csv_vars = merge_csv_files(folder)
+            self.assertEqual(set(csv_vars), {"Rho", "Psi"})
+            self.assertEqual(csv_merged["Rho"].size, 8)
+            self.assertTrue((folder / f"{folder.stem}_ConcatData.csv").exists())
+
+    def test_classify_dropped_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            t1 = root / "stack_a.tif"
+            t2 = root / "stack_b.TIFF"
+            pyfig = root / "fig.pyfig"
+            pyroi = root / "cells.pyroi"
+            pyreg = root / "beads.pyreg"
+            txt = root / "notes.txt"
+            empty_dir = root / "empty"
+            tif_dir = root / "batch"
+            empty_dir.mkdir()
+            tif_dir.mkdir()
+            for f in (t1, t2, pyfig, pyroi, pyreg, txt, tif_dir / "img1.tif", tif_dir / "img2.TIF"):
+                f.write_bytes(b"")
+
+            p_single = classify_dropped_paths([t1])
+            self.assertEqual(p_single.kind, "tiff_file")
+            self.assertEqual(p_single.source, t1)
+
+            p_multi = classify_dropped_paths([t2, t1])
+            self.assertEqual(p_multi.kind, "tiff_files")
+            self.assertEqual(p_multi.paths, [t1, t2])
+
+            p_folder = classify_dropped_paths([tif_dir])
+            self.assertEqual(p_folder.kind, "tiff_folder")
+            self.assertEqual(len(p_folder.paths), 2)
+
+            self.assertEqual(classify_dropped_paths([empty_dir]).kind, "empty_folder")
+            self.assertEqual(classify_dropped_paths([pyfig]).kind, "pyfig")
+            self.assertEqual(classify_dropped_paths([pyroi]).kind, "roi_file")
+            self.assertEqual(classify_dropped_paths([pyreg]).kind, "pyreg")
+            self.assertEqual(classify_dropped_paths([txt]).kind, "unsupported")
+
+    def test_save_stack_gif_clamps_crop_limits_to_image_size(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stack = Stack(Path(tmp) / "movie.tif")
+            stack.nangle, stack.height, stack.width = 3, 20, 30
+            stack.values = np.linspace(0, 100, 3 * 20 * 30).reshape(3, 20, 30)
+
+            # Out-of-bounds crop should be clamped cleanly to (30, 20)
+            gif_path = save_stack_gif(
+                stack, contrast=1.0, xylim=(-10, 500, -5, 400)
+            )
+            self.assertTrue(gif_path.exists())
+            with Image.open(gif_path) as im:
+                self.assertEqual(im.size, (30, 20))
+
+            # Valid sub-crop should produce exact cropped dimensions (12, 8)
+            gif_path = save_stack_gif(
+                stack, contrast=1.0, xylim=(4, 16, 2, 10)
+            )
+            with Image.open(gif_path) as im:
+                self.assertEqual(im.size, (12, 8))
+
+    def test_save_and_load_imagej_rois_zip_and_single_roundtrip(self) -> None:
+        rois = [
+            {
+                "indx": 1,
+                "label": (10.5, 20.5),
+                "vertices": np.array(
+                    [[10.5, 50.5, 50.5, 10.5], [20.5, 20.5, 60.5, 60.5]]
+                ),
+                "label 1": "fiber",
+                "select": True,
+            },
+            {
+                "indx": 2,
+                "label": (5.0, 5.0),
+                "vertices": np.array([[5.0, 25.0, 15.0], [5.0, 10.0, 30.0]]),
+                "label 1": "fiber",  # duplicate name should be deduplicated cleanly
+                "select": True,
+            },
+            {
+                "indx": 3,
+                "label": (1.0, 1.0),
+                "vertices": np.array([[1.0, 4.0, 4.0], [1.0, 1.0, 4.0]]),
+                "label 1": "ignored",
+                "select": False,
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Multi-ROI .zip export & round-trip (with deduplicated names)
+            zip_out = save_rois_imagej(rois, root / "cells.zip")
+            self.assertEqual(zip_out, root / "cells.zip")
+            loaded = load_rois_from_file(zip_out)
+            self.assertEqual(len(loaded), 3)
+            self.assertEqual(
+                [r["label 1"] for r in loaded], ["fiber", "fiber_2", "ignored"]
+            )
+            np.testing.assert_allclose(loaded[0]["vertices"], rois[0]["vertices"], atol=1e-4)
+
+            # selected_only=True filters out unselected ROI #3
+            sel_zip = save_rois_imagej(rois, root / "selected.zip", selected_only=True)
+            self.assertEqual(len(load_rois_from_file(sel_zip)), 2)
+
+            # Single ROI .roi export & round-trip
+            single_out = save_rois_imagej([rois[0]], root / "one.roi")
+            self.assertEqual(single_out, root / "one.roi")
+            loaded_one = load_rois_from_file(single_out)
+            self.assertEqual(len(loaded_one), 1)
+            self.assertEqual(loaded_one[0]["label 1"], "fiber")
+            np.testing.assert_allclose(loaded_one[0]["vertices"], rois[0]["vertices"], atol=1e-4)
+
+            # Multiple ROIs saved with .roi path automatically promote to .zip
+            auto_zip = save_rois_imagej(rois[:2], root / "multi.roi")
+            self.assertEqual(auto_zip, root / "multi.zip")
+            self.assertEqual(len(load_rois_from_file(auto_zip)), 2)
+
+    def test_4polar_matrix_storage_export_filename_and_dialog(self) -> None:
+        from datetime import date
+
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+
+        from pypolar.core.calibration import (
+            default_4polar_export_filename,
+            save_4polar_matrix,
+        )
+        from pypolar.ui.app import Polarimetry
+        from pypolar.ui.dialogs import CalibrationMatrixDialog
+
+        # Default export filename format: Calib_YYMMDD_nD.txt
+        self.assertEqual(
+            default_4polar_export_filename(2, today=date(2026, 12, 21)),
+            "Calib_261221_2D.txt",
+        )
+        self.assertEqual(
+            default_4polar_export_filename(3, today=date(2026, 12, 21)),
+            "Calib_261221_3D.txt",
+        )
+
+        # Calibration preserves raw Kmat and round-trips through save_4polar_matrix
+        c2 = Calibration("4POLAR 2D", interactive=False)
+        self.assertIsNotNone(c2.Kmat)
+        self.assertEqual(c2.Kmat.shape, (4, 3))
+        self.assertEqual(c2.invKmat.shape, (3, 4))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = save_4polar_matrix(c2.Kmat, Path(tmp) / "Calib_261221_2D.txt")
+            c2_reloaded = Calibration("4POLAR 2D", file_path=out, interactive=False)
+            np.testing.assert_allclose(c2_reloaded.Kmat, c2.Kmat, atol=1e-6)
+            np.testing.assert_allclose(c2_reloaded.invKmat, c2.invKmat, atol=1e-6)
+
+        # Dialog behavior: 4POLAR button swap, editable toggle, Save updates CD
+        app = QApplication.instance() or QApplication([])
+        win = Polarimetry()
+        win._apply_method_silently("4POLAR 2D")
+        app.processEvents()
+        self.assertTrue(win.view_disk_btn.isHidden())
+        self.assertTrue(win.wizard_btn.isHidden())
+        self.assertFalse(win.edit_calib_matrix_btn.isHidden())
+
+        dlg = CalibrationMatrixDialog(win, "4POLAR 2D")
+        self.assertFalse(dlg.editable_switch.isChecked())
+        self.assertFalse(
+            bool(dlg.table.item(0, 0).flags() & Qt.ItemFlag.ItemIsEditable)
+        )
+        dlg.editable_switch.setChecked(True)
+        self.assertTrue(
+            bool(dlg.table.item(0, 0).flags() & Qt.ItemFlag.ItemIsEditable)
+        )
+        dlg.table.item(0, 0).setText("0.5123")
+        dlg._on_save()
+        self.assertAlmostEqual(float(win.CD.Kmat[0, 0]), 0.5123, places=4)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,913 @@
+"""Reusable PySide6 UI components, icon tinting, toggle switches, cards, and dialogs."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Dict, Optional, Sequence, Tuple
+
+from PySide6.QtCore import (
+    QEasingCurve,
+    QPointF,
+    QRectF,
+    QSize,
+    Qt,
+    QVariantAnimation,
+    Signal,
+)
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QGuiApplication,
+    QIcon,
+    QImage,
+    QLinearGradient,
+    QPainter,
+    QPen,
+    QPixmap,
+    QPolygonF,
+)
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+
+from pypolar.config import ICONS_DIR
+from pypolar.core.thresholding import IntensityHistogram
+from pypolar.theme import ORANGE, TEXT_DISABLED, get_palette
+
+
+ICON_DPR_SCALES: Tuple[float, ...] = (1.0, 2.0, 3.0)
+
+
+def _current_screen_dpr() -> float:
+    """Return the active display's device pixel ratio (minimum ``2.0`` on macOS Retina)."""
+    try:
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            dpr = float(screen.devicePixelRatio())
+            if dpr >= 1.0:
+                return dpr
+    except Exception:
+        pass
+    return 2.0
+
+
+def _tint_pixmap(
+    pixmap: QPixmap,
+    color_hex: str,
+    size: int,
+    *,
+    dpr: float = 1.0,
+    source_path: Optional[Path] = None,
+) -> QPixmap:
+    """Scale an icon to ``size * dpr`` physical pixels with crisp filtering and tint it.
+
+    When ``source_path`` is provided, Pillow's Lanczos resampler is used to downscale
+    directly from the high-resolution PNG source for razor-sharp edges on Retina/HiDPI
+    displays, with ``QPixmap.scaled`` as a fallback.
+    """
+    target_px = max(1, int(round(size * dpr)))
+
+    if source_path is not None and source_path.exists():
+        try:
+            from PIL import Image
+
+            with Image.open(source_path) as im:
+                rgba = im.convert("RGBA")
+                src_w, src_h = rgba.size
+                if src_w > 0 and src_h > 0:
+                    scale = min(target_px / src_w, target_px / src_h)
+                    new_w = max(1, int(round(src_w * scale)))
+                    new_h = max(1, int(round(src_h * scale)))
+                    resized = rgba.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                    alpha = resized.getchannel("A")
+                    qc = QColor(color_hex)
+                    rgb_fill = Image.new(
+                        "RGBA", (new_w, new_h), (qc.red(), qc.green(), qc.blue(), 255)
+                    )
+                    rgb_fill.putalpha(alpha)
+                    raw_bytes = rgb_fill.tobytes("raw", "RGBA")
+                    qimg = QImage(
+                        raw_bytes,
+                        new_w,
+                        new_h,
+                        new_w * 4,
+                        QImage.Format.Format_RGBA8888,
+                    ).copy()
+                    pm = QPixmap.fromImage(qimg)
+                    pm.setDevicePixelRatio(dpr)
+                    return pm
+        except Exception:
+            pass
+
+    scaled = pixmap.scaled(
+        target_px,
+        target_px,
+        Qt.AspectRatioMode.KeepAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    tinted = QPixmap(scaled.size())
+    tinted.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(tinted)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    painter.drawPixmap(0, 0, scaled)
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+    painter.fillRect(tinted.rect(), QColor(color_hex))
+    painter.end()
+    tinted.setDevicePixelRatio(dpr)
+    return tinted
+
+
+ICON_TEXT_GAP_PX: int = 10
+BUTTON_ICON_SIZE_PX: int = 18
+
+
+def _pad_pixmap_right(pixmap: QPixmap, pad_right: int) -> QPixmap:
+    """Return ``pixmap`` left-aligned inside a wider transparent HiDPI canvas."""
+    if pad_right <= 0 or pixmap.isNull():
+        return pixmap
+    dpr = float(pixmap.devicePixelRatio()) or 1.0
+    pad_px = int(round(pad_right * dpr))
+    padded = QPixmap(pixmap.width() + pad_px, pixmap.height())
+    padded.setDevicePixelRatio(dpr)
+    padded.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(padded)
+    painter.drawPixmap(0, 0, pixmap)
+    painter.end()
+    return padded
+
+
+def pad_icon_right(icon: QIcon, base_size: QSize, pad_right: int) -> QIcon:
+    """Pad every mode/state/DPR pixmap of ``icon`` on the right by ``pad_right`` logical px."""
+    if pad_right <= 0 or icon.isNull():
+        return icon
+    padded = QIcon()
+    for mode in (
+        QIcon.Mode.Normal,
+        QIcon.Mode.Disabled,
+        QIcon.Mode.Active,
+        QIcon.Mode.Selected,
+    ):
+        for state in (QIcon.State.Off, QIcon.State.On):
+            for dpr in ICON_DPR_SCALES:
+                pm = icon.pixmap(base_size, dpr, mode, state)
+                if not pm.isNull():
+                    padded.addPixmap(_pad_pixmap_right(pm, pad_right), mode, state)
+    return padded
+
+
+def apply_uniform_icon_spacing(
+    root: QWidget,
+    target_gap: int = ICON_TEXT_GAP_PX,
+    icon_size: int = BUTTON_ICON_SIZE_PX,
+) -> None:
+    """Normalize icon size (``18×18``) and icon-to-text gap (``10 px``) on all buttons & comboboxes.
+
+    Leaves icon-only buttons untouched so centered tool icons remain perfectly centered.
+    """
+    for btn in root.findChildren(QPushButton):
+        if btn.icon().isNull() or not btn.text().strip():
+            continue
+        if btn.property("_icon_spaced"):
+            continue
+        variant = btn.property("variant")
+        native_gap = (
+            4 if variant in ("sidebar", "card-action", "split-left") else 2
+        )
+        pad = max(0, target_gap - native_gap)
+        h = icon_size
+        if pad > 0:
+            btn.setIcon(pad_icon_right(btn.icon(), QSize(h, h), pad))
+            btn.setIconSize(QSize(h + pad, h))
+        else:
+            btn.setIconSize(QSize(h, h))
+        btn.setProperty("_icon_spaced", True)
+
+    for combo in root.findChildren(QComboBox):
+        if combo.property("_icon_spaced"):
+            continue
+        has_icon = any(
+            not combo.itemIcon(i).isNull() and bool(combo.itemText(i).strip())
+            for i in range(combo.count())
+        )
+        if not has_icon:
+            continue
+        pad = max(0, target_gap - 6)
+        h = icon_size
+        if pad > 0:
+            for i in range(combo.count()):
+                ic = combo.itemIcon(i)
+                if not ic.isNull() and combo.itemText(i).strip():
+                    combo.setItemIcon(i, pad_icon_right(ic, QSize(h, h), pad))
+            combo.setIconSize(QSize(h + pad, h))
+        else:
+            combo.setIconSize(QSize(h, h))
+        combo.setProperty("_icon_spaced", True)
+
+
+def load_tinted_icon(
+    path: Path,
+    color: str = ORANGE[0],
+    size: int = 20,
+    active_color: Optional[str] = None,
+    pad_right: int = 0,
+) -> QIcon:
+    """Load a monochrome PNG icon and tint multi-DPI (1x/2x/3x) variants for PyPOLAR."""
+    if not path.exists():
+        return QIcon()
+    raw = QPixmap(str(path))
+    if raw.isNull():
+        return QIcon()
+
+    icon = QIcon()
+    for dpr in ICON_DPR_SCALES:
+        normal_pm = _pad_pixmap_right(
+            _tint_pixmap(raw, color, size, dpr=dpr, source_path=path), pad_right
+        )
+        icon.addPixmap(normal_pm, QIcon.Mode.Normal, QIcon.State.Off)
+
+        disabled_pm = _pad_pixmap_right(
+            _tint_pixmap(raw, TEXT_DISABLED, size, dpr=dpr, source_path=path),
+            pad_right,
+        )
+        icon.addPixmap(disabled_pm, QIcon.Mode.Disabled, QIcon.State.Off)
+
+        if active_color is not None:
+            active_pm = _pad_pixmap_right(
+                _tint_pixmap(raw, active_color, size, dpr=dpr, source_path=path),
+                pad_right,
+            )
+            icon.addPixmap(active_pm, QIcon.Mode.Normal, QIcon.State.On)
+            icon.addPixmap(active_pm, QIcon.Mode.Active, QIcon.State.On)
+    return icon
+
+
+_VECTOR_ICONS = frozenset({"csv_file", "plot_lowest", "plot_all"})
+
+
+def _render_vector_pixmap(
+    stem: str, color_hex: str, size: int, *, dpr: float = 1.0
+) -> QPixmap:
+    """Render a crisp HiDPI vector icon on a 24x24 logical grid."""
+    px = max(1, int(round(size * dpr)))
+    pm = QPixmap(px, px)
+    pm.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.scale(px / 24.0, px / 24.0)
+
+    qc = QColor(color_hex)
+
+    def _pen(width: float) -> QPen:
+        pen = QPen(qc, width)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        return pen
+
+    if stem == "csv_file":
+        # Folded document sheet with a 2x2 tabular CSV grid inside
+        painter.setPen(_pen(1.8))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        doc = QPolygonF(
+            [
+                QPointF(4.5, 2.5),
+                QPointF(14.5, 2.5),
+                QPointF(19.5, 7.5),
+                QPointF(19.5, 21.5),
+                QPointF(4.5, 21.5),
+            ]
+        )
+        painter.drawPolygon(doc)
+        painter.drawPolyline(
+            QPolygonF([QPointF(14.5, 2.5), QPointF(14.5, 7.5), QPointF(19.5, 7.5)])
+        )
+        # Table grid (rows + columns)
+        painter.setPen(_pen(1.4))
+        painter.drawRect(QRectF(7.5, 11.0, 9.0, 7.5))
+        painter.drawLine(QPointF(7.5, 14.75), QPointF(16.5, 14.75))
+        painter.drawLine(QPointF(12.0, 11.0), QPointF(12.0, 18.5))
+
+    elif stem == "plot_lowest":
+        # L-shaped axes + 3 ascending bars + downward arrow pointing at the lowest bar
+        painter.setPen(_pen(1.8))
+        painter.drawPolyline(
+            QPolygonF([QPointF(3.0, 3.0), QPointF(3.0, 20.5), QPointF(21.0, 20.5)])
+        )
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(qc)
+        painter.drawRoundedRect(QRectF(6.2, 15.2, 3.2, 4.3), 0.9, 0.9)
+        painter.drawRoundedRect(QRectF(11.4, 11.0, 3.2, 8.5), 0.9, 0.9)
+        painter.drawRoundedRect(QRectF(16.6, 6.2, 3.2, 13.3), 0.9, 0.9)
+        # Downward pointer arrow directly above the lowest bar
+        painter.setPen(_pen(1.7))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawLine(QPointF(7.8, 4.0), QPointF(7.8, 11.8))
+        painter.drawPolyline(
+            QPolygonF([QPointF(5.5, 9.6), QPointF(7.8, 12.1), QPointF(10.1, 9.6)])
+        )
+
+    elif stem == "plot_all":
+        # 2x2 grid of miniature plots representing all 4 calibration summary charts
+        panels = (
+            QRectF(2.5, 2.5, 8.2, 8.2),
+            QRectF(13.3, 2.5, 8.2, 8.2),
+            QRectF(2.5, 13.3, 8.2, 8.2),
+            QRectF(13.3, 13.3, 8.2, 8.2),
+        )
+        painter.setPen(_pen(1.5))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for rect in panels:
+            painter.drawRoundedRect(rect, 1.5, 1.5)
+        # Miniature scatter dots inside each panel
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(qc)
+        dots = (
+            (5.0, 8.0), (6.7, 6.2), (8.4, 4.8),
+            (15.8, 5.2), (17.5, 7.6), (19.2, 6.0),
+            (5.0, 16.0), (6.7, 18.2), (8.4, 16.6),
+            (15.8, 18.4), (17.4, 17.0), (19.1, 15.6),
+        )
+        for dx, dy in dots:
+            painter.drawEllipse(QPointF(dx, dy), 0.95, 0.95)
+
+    painter.end()
+    pm.setDevicePixelRatio(dpr)
+    return pm
+
+
+def load_vector_icon(
+    stem: str,
+    color: str = ORANGE[0],
+    size: int = 20,
+    active_color: Optional[str] = None,
+    pad_right: int = 0,
+) -> QIcon:
+    """Build a multi-DPI (1x/2x/3x) vector ``QIcon`` matching ``load_tinted_icon``."""
+    icon = QIcon()
+    for dpr in ICON_DPR_SCALES:
+        normal_pm = _pad_pixmap_right(
+            _render_vector_pixmap(stem, color, size, dpr=dpr), pad_right
+        )
+        icon.addPixmap(normal_pm, QIcon.Mode.Normal, QIcon.State.Off)
+
+        disabled_pm = _pad_pixmap_right(
+            _render_vector_pixmap(stem, TEXT_DISABLED, size, dpr=dpr), pad_right
+        )
+        icon.addPixmap(disabled_pm, QIcon.Mode.Disabled, QIcon.State.Off)
+
+        if active_color is not None:
+            active_pm = _pad_pixmap_right(
+                _render_vector_pixmap(stem, active_color, size, dpr=dpr), pad_right
+            )
+            icon.addPixmap(active_pm, QIcon.Mode.Normal, QIcon.State.On)
+            icon.addPixmap(active_pm, QIcon.Mode.Active, QIcon.State.On)
+    return icon
+
+
+class IconRegistry:
+    """Lazy cache of tinted Material Design icons stored in ``pypolar/icons``."""
+
+    def __init__(self, icons_dir: Path = ICONS_DIR) -> None:
+        self._dir = icons_dir
+        self._cache: Dict[Tuple[str, str, int, Optional[str], int], QIcon] = {}
+
+    def get(
+        self,
+        stem: str,
+        *,
+        color: str = ORANGE[0],
+        size: int = 20,
+        active_color: Optional[str] = None,
+        pad_right: int = 0,
+    ) -> QIcon:
+        key = (stem, color, size, active_color, pad_right)
+        if key not in self._cache:
+            if stem in _VECTOR_ICONS and not (self._dir / f"{stem}.png").exists():
+                self._cache[key] = load_vector_icon(
+                    stem,
+                    color=color,
+                    size=size,
+                    active_color=active_color,
+                    pad_right=pad_right,
+                )
+            else:
+                self._cache[key] = load_tinted_icon(
+                    self._dir / f"{stem}.png",
+                    color=color,
+                    size=size,
+                    active_color=active_color,
+                    pad_right=pad_right,
+                )
+        return self._cache[key]
+
+    def pixmap(
+        self,
+        stem: str,
+        *,
+        color: str = ORANGE[0],
+        size: int = 32,
+        dpr: Optional[float] = None,
+    ) -> QPixmap:
+        scale = _current_screen_dpr() if dpr is None else float(dpr)
+        return self.get(stem, color=color, size=size).pixmap(QSize(size, size), scale)
+
+
+class ToggleSwitch(QCheckBox):
+    """Sleek animated pill-shaped toggle switch backed by :class:`QCheckBox`."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(40, 22)
+        self._thumb_pos: float = 1.0 if self.isChecked() else 0.0
+        self._hovered: bool = False
+
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(140)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim_value)
+        self.toggled.connect(self._on_toggled)
+
+    def _on_anim_value(self, value: Any) -> None:
+        self._thumb_pos = float(value)
+        self.update()
+
+    def _on_toggled(self, checked: bool) -> None:
+        target = 1.0 if checked else 0.0
+        if not self.isVisible():
+            self._anim.stop()
+            self._thumb_pos = target
+            self.update()
+            return
+        self._anim.stop()
+        self._anim.setStartValue(self._thumb_pos)
+        self._anim.setEndValue(target)
+        self._anim.start()
+
+    def enterEvent(self, event: Any) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: Any) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def hitButton(self, pos: Any) -> bool:
+        return self.contentsRect().contains(pos)
+
+    def paintEvent(self, _event: Any) -> None:
+        p = get_palette()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        rect = QRectF(1.5, 1.5, self.width() - 3.0, self.height() - 3.0)
+        radius = rect.height() / 2.0
+
+        off_color = QColor(p.bg_input)
+        on_color = QColor(p.orange[0])
+
+        if not self.isEnabled():
+            track_color = QColor(p.bg_window)
+            thumb_color = QColor(p.text_disabled)
+            border_pen = QPen(QColor(p.border_color), 1.0)
+        else:
+            t = max(0.0, min(1.0, self._thumb_pos))
+            track_color = QColor(
+                int(round(off_color.red() * (1.0 - t) + on_color.red() * t)),
+                int(round(off_color.green() * (1.0 - t) + on_color.green() * t)),
+                int(round(off_color.blue() * (1.0 - t) + on_color.blue() * t)),
+            )
+            thumb_off = QColor(p.orange[0])
+            thumb_on = QColor(p.text_on_accent)
+            thumb_color = QColor(
+                int(round(thumb_off.red() * (1.0 - t) + thumb_on.red() * t)),
+                int(round(thumb_off.green() * (1.0 - t) + thumb_on.green() * t)),
+                int(round(thumb_off.blue() * (1.0 - t) + thumb_on.blue() * t)),
+            )
+            if self._hovered:
+                border_pen = QPen(QColor(p.orange[1]), 1.4)
+            elif t < 0.5:
+                border_pen = QPen(QColor(p.border_color), 1.1)
+            else:
+                border_pen = QPen(Qt.PenStyle.NoPen)
+
+        painter.setPen(border_pen)
+        painter.setBrush(track_color)
+        painter.drawRoundedRect(rect, radius, radius)
+
+        thumb_r = radius - 2.6
+        left_x = rect.left() + radius
+        right_x = rect.right() - radius
+        cx = left_x + max(0.0, min(1.0, self._thumb_pos)) * (right_x - left_x)
+        cy = rect.center().y()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(thumb_color)
+        painter.drawEllipse(QPointF(cx, cy), thumb_r, thumb_r)
+        painter.end()
+
+
+class SectionLabel(QLabel):
+    """Uppercase muted section heading for sidebar navigation groups."""
+
+    def __init__(self, text: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__(text.upper(), parent)
+        self.setObjectName("SectionLabel")
+
+
+class CardFrame(QFrame):
+    """Rounded card with an orange accent bar, title bar, optional header control, and body."""
+
+    def __init__(
+        self,
+        title: str,
+        parent: Optional[QWidget] = None,
+        header_widget: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("Card")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(12)
+
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(9)
+
+        accent_bar = QFrame(self)
+        accent_bar.setObjectName("CardAccentBar")
+        accent_bar.setFixedSize(3, 16)
+        header_row.addWidget(accent_bar)
+
+        title_lbl = QLabel(title, self)
+        title_lbl.setObjectName("CardTitle")
+        header_row.addWidget(title_lbl)
+        header_row.addStretch(1)
+        if header_widget is not None:
+            header_row.addWidget(header_widget)
+        outer.addLayout(header_row)
+
+        divider = QFrame(self)
+        divider.setObjectName("CardDivider")
+        divider.setFrameShape(QFrame.Shape.HLine)
+        outer.addWidget(divider)
+
+        self.body_layout = QVBoxLayout()
+        self.body_layout.setContentsMargins(0, 0, 0, 0)
+        self.body_layout.setSpacing(10)
+        outer.addLayout(self.body_layout)
+
+
+class IconToolButton(QPushButton):
+    """Compact square icon button for vertical tool rails and compact toolbars."""
+
+    def __init__(
+        self,
+        icon: QIcon,
+        tooltip: str = "",
+        parent: Optional[QWidget] = None,
+        *,
+        checkable: bool = False,
+        variant: str = "tool",
+        size: int = 38,
+    ) -> None:
+        super().__init__(parent)
+        self.setIcon(icon)
+        self.setIconSize(QSize(20, 20))
+        self.setFixedSize(size, size)
+        self.setCheckable(checkable)
+        self.setProperty("variant", variant)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        if tooltip:
+            self.setToolTip(tooltip.strip())
+
+
+class ColormapSwatch(QWidget):
+    """Compact rounded horizontal gradient strip previewing a Matplotlib/colorcet colormap."""
+
+    def __init__(
+        self,
+        cmap_spec: Any = "hsv",
+        *,
+        width: int = 64,
+        height: int = 12,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._stops: list[Tuple[float, QColor]] = []
+        self._cmap_name: str = ""
+        self.setFixedSize(width, height)
+        self.set_colormap(cmap_spec)
+
+    def set_colormap(self, cmap_spec: Any) -> None:
+        """Update the displayed colormap gradient from a name, token, or Colormap."""
+        from pypolar.core.models import resolve_colormap
+
+        cmap = resolve_colormap(cmap_spec)
+        self._cmap_name = getattr(cmap, "name", str(cmap_spec))
+        stops: list[Tuple[float, QColor]] = []
+        n_samples = 32
+        for i in range(n_samples):
+            t = i / (n_samples - 1)
+            r, g, b, a = cmap(t)
+            stops.append(
+                (
+                    t,
+                    QColor(
+                        int(round(r * 255)),
+                        int(round(g * 255)),
+                        int(round(b * 255)),
+                        int(round(a * 255)),
+                    ),
+                )
+            )
+        self._stops = stops
+        self.setToolTip(f"Colormap: {self._cmap_name}")
+        self.update()
+
+    def paintEvent(self, _event: Any) -> None:
+        p = get_palette()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        rect = QRectF(0.75, 0.75, self.width() - 1.5, self.height() - 1.5)
+        radius = min(rect.height() / 2.0, 5.0)
+        grad = QLinearGradient(rect.left(), 0.0, rect.right(), 0.0)
+        for pos, col in self._stops:
+            grad.setColorAt(pos, col)
+        painter.setBrush(grad)
+        painter.setPen(QPen(QColor(p.border_color), 1.0))
+        painter.drawRoundedRect(rect, radius, radius)
+        painter.end()
+
+
+class IntensityHistogramWidget(QWidget):
+    """Compact interactive intensity histogram with a draggable ``Ilow`` marker.
+
+    Clicking or dragging anywhere along the histogram emits
+    :attr:`threshold_changed` with the corresponding intensity value.
+    """
+
+    threshold_changed = Signal(float)
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._histogram: Optional[IntensityHistogram] = None
+        self._threshold: float = 0.0
+        self._dragging: bool = False
+        self.setMinimumHeight(56)
+        self.setMaximumHeight(64)
+        self.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self.setCursor(Qt.CursorShape.SplitHCursor)
+        self.setToolTip(
+            "Intensity distribution — click or drag to adjust Ilow threshold"
+        )
+
+    def set_histogram(
+        self, histogram: Optional[IntensityHistogram], threshold: float
+    ) -> None:
+        """Replace the displayed histogram and update the threshold marker."""
+        self._histogram = histogram
+        self._threshold = float(threshold)
+        self.update()
+
+    def set_threshold(self, threshold: float) -> None:
+        """Move the vertical threshold marker without recomputing bins."""
+        self._threshold = float(threshold)
+        self.update()
+
+    def _plot_rect(self) -> QRectF:
+        return QRectF(6.0, 8.0, max(1.0, self.width() - 12.0), max(1.0, self.height() - 16.0))
+
+    def _x_to_threshold(self, x_pos: float) -> float:
+        assert self._histogram is not None
+        rect = self._plot_rect()
+        frac = max(0.0, min(1.0, (x_pos - rect.left()) / rect.width()))
+        span = self._histogram.vmax - self._histogram.vmin
+        return self._histogram.vmin + frac * span
+
+    def _threshold_to_x(self, value: float) -> float:
+        assert self._histogram is not None
+        rect = self._plot_rect()
+        span = self._histogram.vmax - self._histogram.vmin
+        frac = (value - self._histogram.vmin) / span if span > 0 else 0.0
+        frac = max(0.0, min(1.0, frac))
+        return rect.left() + frac * rect.width()
+
+    def mousePressEvent(self, event: Any) -> None:
+        if (
+            self._histogram is not None
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            self._dragging = True
+            val = self._x_to_threshold(event.position().x())
+            self._threshold = val
+            self.update()
+            self.threshold_changed.emit(val)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: Any) -> None:
+        if self._dragging and self._histogram is not None:
+            val = self._x_to_threshold(event.position().x())
+            self._threshold = val
+            self.update()
+            self.threshold_changed.emit(val)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: Any) -> None:
+        if self._dragging and event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, _event: Any) -> None:
+        p = get_palette()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        outer = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        painter.setPen(QPen(QColor(p.border_color), 1.0))
+        painter.setBrush(QColor(p.bg_window))
+        painter.drawRoundedRect(outer, 7.0, 7.0)
+
+        rect = self._plot_rect()
+        if self._histogram is None or self._histogram.display_heights.size == 0:
+            painter.setPen(QColor(p.text_disabled))
+            fnt = QFont(self.font())
+            fnt.setPointSize(11)
+            painter.setFont(fnt)
+            painter.drawText(
+                rect,
+                Qt.AlignmentFlag.AlignCenter,
+                "Load a TIFF stack to view intensity histogram",
+            )
+            painter.end()
+            return
+
+        heights = self._histogram.display_heights
+        edges = self._histogram.bin_edges
+        nbins = len(heights)
+        bar_w = rect.width() / nbins
+
+        below_color = QColor("#C6CFDC" if p.mode == "light" else "#3D4452")
+        above_color = QColor(p.orange[0])
+        above_color.setAlpha(215)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        for i in range(nbins):
+            h_frac = float(heights[i])
+            if h_frac <= 0.0:
+                continue
+            bar_h = max(1.5, h_frac * (rect.height() - 4.0))
+            x_left = rect.left() + i * bar_w
+            y_top = rect.bottom() - bar_h
+            bin_center = 0.5 * (float(edges[i]) + float(edges[i + 1]))
+            painter.setBrush(above_color if bin_center >= self._threshold else below_color)
+            painter.drawRect(QRectF(x_left, y_top, max(1.0, bar_w - 0.4), bar_h))
+
+        # Subtle baseline
+        painter.setPen(QPen(QColor(p.border_color), 1.0))
+        painter.drawLine(
+            QPointF(rect.left(), rect.bottom()),
+            QPointF(rect.right(), rect.bottom()),
+        )
+
+        # Threshold cursor line + top pointer triangle
+        tx = self._threshold_to_x(self._threshold)
+        painter.setPen(QPen(QColor(p.text_primary), 1.8))
+        painter.drawLine(QPointF(tx, rect.top() - 2.0), QPointF(tx, rect.bottom()))
+
+        tri = QPolygonF(
+            [
+                QPointF(tx - 5.0, rect.top() - 6.0),
+                QPointF(tx + 5.0, rect.top() - 6.0),
+                QPointF(tx, rect.top() + 1.0),
+            ]
+        )
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(p.orange[0]))
+        painter.drawPolygon(tri)
+
+        # Compact min / max labels
+        lbl_font = QFont(self.font())
+        lbl_font.setPointSize(9)
+        painter.setFont(lbl_font)
+        painter.setPen(QColor(p.text_secondary))
+        painter.drawText(
+            QRectF(rect.left() + 2.0, rect.top(), 80.0, 14.0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
+            f"{self._histogram.vmin:.0f}",
+        )
+        painter.drawText(
+            QRectF(rect.right() - 82.0, rect.top(), 80.0, 14.0),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop,
+            f"{self._histogram.vmax:.0f}",
+        )
+        painter.end()
+
+
+class ActionPromptDialog(QDialog):
+    """Styled action dialog supporting an icon, message, and arbitrary action buttons."""
+
+    def __init__(
+        self,
+        message: str,
+        button_labels: Sequence[str],
+        parent: Optional[QWidget] = None,
+        *,
+        title: str = "PyPOLAR",
+        pixmap: Optional[QPixmap] = None,
+        disabled_labels: Sequence[str] = (),
+        primary_label: Optional[str] = None,
+        modal: bool = True,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setModal(modal)
+        self.setWindowModality(
+            Qt.WindowModality.ApplicationModal
+            if modal
+            else Qt.WindowModality.NonModal
+        )
+        self.selected_label: Optional[str] = None
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 18)
+        layout.setSpacing(18)
+
+        content_row = QHBoxLayout()
+        content_row.setSpacing(16)
+        if pixmap is not None and not pixmap.isNull():
+            icon_lbl = QLabel(self)
+            icon_lbl.setPixmap(pixmap)
+            icon_lbl.setAlignment(Qt.AlignmentFlag.AlignTop)
+            content_row.addWidget(icon_lbl)
+
+        msg_lbl = QLabel(message.strip(), self)
+        msg_lbl.setWordWrap(True)
+        msg_lbl.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+        msg_lbl.setMinimumWidth(260)
+        content_row.addWidget(msg_lbl, stretch=1)
+        layout.addLayout(content_row)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        disabled_set = set(disabled_labels)
+        for idx, label in enumerate(button_labels):
+            btn = QPushButton(label, self)
+            btn.setMinimumWidth(90)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            if label in disabled_set:
+                btn.setEnabled(False)
+            if primary_label is not None and label == primary_label:
+                btn.setProperty("variant", "accent")
+            elif primary_label is None and idx == 0 and label != "Cancel":
+                btn.setProperty("variant", "accent")
+            btn.clicked.connect(lambda _checked=False, lbl=label: self._choose(lbl))
+            btn_row.addWidget(btn)
+        layout.addLayout(btn_row)
+
+    def _choose(self, label: str) -> None:
+        self.selected_label = label
+        self.accept()
+
+
+def prompt_action(
+    parent: Optional[QWidget],
+    message: str,
+    button_labels: Sequence[str] = ("OK",),
+    *,
+    title: str = "PyPOLAR",
+    pixmap: Optional[QPixmap] = None,
+    disabled_labels: Sequence[str] = (),
+    primary_label: Optional[str] = None,
+) -> Optional[str]:
+    """Show an :class:`ActionPromptDialog` and return the clicked button label."""
+    dlg = ActionPromptDialog(
+        message=message,
+        button_labels=button_labels,
+        parent=parent,
+        title=title,
+        pixmap=pixmap,
+        disabled_labels=disabled_labels,
+        primary_label=primary_label,
+    )
+    dlg.exec()
+    return dlg.selected_label

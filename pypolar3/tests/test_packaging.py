@@ -1,0 +1,456 @@
+"""Unit tests for frozen-bundle path resolution and PyInstaller packaging config."""
+
+from __future__ import annotations
+
+import ast
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from installer.build_app import (
+    DMG_VOLUME_NAME,
+    DMG_WINDOW_SIZE,
+    SPEC_FILE,
+    build_finder_applescript,
+    generate_dmg_background,
+    stage_macos_dmg_dir,
+    validate_assets,
+)
+from pypolar.config import PACKAGE_DIR, resolve_package_dir
+
+
+class TestPackaging(unittest.TestCase):
+    def test_resolve_package_dir_source_mode(self) -> None:
+        self.assertEqual(resolve_package_dir(), PACKAGE_DIR)
+        self.assertTrue((PACKAGE_DIR / "config.py").exists())
+
+    def test_resolve_package_dir_frozen_meipass_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundled_pkg = Path(tmp) / "pypolar"
+            bundled_pkg.mkdir()
+            with (
+                patch.object(sys, "frozen", True, create=True),
+                patch.object(sys, "_MEIPASS", tmp, create=True),
+            ):
+                self.assertEqual(resolve_package_dir(), bundled_pkg)
+
+    def test_pypolar_spec_parses_and_bundles_required_assets(self) -> None:
+        spec_source = SPEC_FILE.read_text(encoding="utf-8")
+        ast.parse(spec_source, filename=str(SPEC_FILE))
+        for asset_dir in (
+            "pypolar/icons",
+            "pypolar/fonts",
+            "pypolar/diskcones",
+            "pypolar/calibration",
+        ):
+            self.assertIn(asset_dir, spec_source)
+        self.assertIn("PySide6", spec_source)
+        self.assertIn("PyPOLAR.app", spec_source)
+        # Verify macOS document icon declarations for .pyroi, .pyreg, .pyfig
+        self.assertIn("UTExportedTypeDeclarations", spec_source)
+        self.assertIn('"CFBundleTypeIconSystemGenerated": 0', spec_source)
+        for stem in ("pyroi", "pyreg", "pyfig"):
+            self.assertIn(f'"CFBundleTypeIconFile": "{stem}"', spec_source)
+            self.assertIn(f'"UTTypeIconFile": "{stem}"', spec_source)
+
+    def test_macos_document_icons_and_windows_installer_associations(self) -> None:
+        from installer.build_app import install_macos_document_icons
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_app = Path(tmp) / "PyPOLAR.app"
+            installed = install_macos_document_icons(fake_app, pkg_dir=PACKAGE_DIR)
+            names = sorted(p.name for p in installed)
+            self.assertEqual(names, ["pyfig.icns", "pyreg.icns", "pyroi.icns"])
+            for icon_path in installed:
+                self.assertTrue(icon_path.exists())
+                self.assertEqual(icon_path.parent, fake_app / "Contents" / "Resources")
+                self.assertGreater(icon_path.stat().st_size, 1024)
+
+        iss_path = SPEC_FILE.parent / "windows_installer.iss"
+        self.assertTrue(iss_path.exists())
+        iss_text = iss_path.read_text(encoding="utf-8")
+        self.assertIn("ChangesAssociations=yes", iss_text)
+        for ext, ico in (
+            (".pyroi", "pyroi.ico"),
+            (".pyreg", "pyreg.ico"),
+            (".pyfig", "pyfig.ico"),
+        ):
+            self.assertIn(ext, iss_text)
+            self.assertIn(ico, iss_text)
+
+    def test_linux_appimage_deb_staging_and_release_workflow(self) -> None:
+        from installer.build_app import stage_linux_appdir, stage_linux_deb_dir
+        from installer.publish_pypi import ROOT_DIR
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bundle = root / "PyPOLAR"
+            fake_bundle.mkdir()
+            exe = fake_bundle / "PyPOLAR"
+            exe.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+
+            # 1. AppImage AppDir layout
+            appdir = stage_linux_appdir(
+                fake_bundle, root / "PyPOLAR.AppDir", pkg_dir=PACKAGE_DIR
+            )
+            self.assertTrue((appdir / "AppRun").exists())
+            self.assertTrue((appdir / "pypolar.desktop").exists())
+            self.assertTrue((appdir / "pypolar.png").exists())
+            self.assertTrue((appdir / ".DirIcon").exists())
+            self.assertTrue((appdir / "usr" / "lib" / "pypolar" / "PyPOLAR").exists())
+            for mime_icon in (
+                "application-x-pypolar-roi",
+                "application-x-pypolar-registration",
+                "application-x-pypolar-figure",
+            ):
+                self.assertTrue(
+                    (appdir / "usr" / "share" / "mime" / "packages" / f"{mime_icon}.xml").exists()
+                )
+                self.assertTrue(
+                    (
+                        appdir
+                        / "usr"
+                        / "share"
+                        / "icons"
+                        / "hicolor"
+                        / "256x256"
+                        / "mimetypes"
+                        / f"{mime_icon}.png"
+                    ).exists()
+                )
+
+            # 2. Debian .deb package tree
+            deb_root = stage_linux_deb_dir(
+                fake_bundle,
+                root / "pypolar_3.0.0_amd64",
+                version="3.0.0",
+                pkg_dir=PACKAGE_DIR,
+                deb_arch="amd64",
+            )
+            control = (deb_root / "DEBIAN" / "control").read_text(encoding="utf-8")
+            self.assertIn("Package: pypolar", control)
+            self.assertIn("Version: 3.0.0", control)
+            self.assertIn("Architecture: amd64", control)
+            self.assertTrue((deb_root / "DEBIAN" / "postinst").exists())
+            self.assertTrue((deb_root / "DEBIAN" / "postrm").exists())
+            self.assertTrue((deb_root / "usr" / "bin" / "pypolar").is_symlink())
+            self.assertEqual(
+                os.readlink(deb_root / "usr" / "bin" / "pypolar"),
+                "/opt/pypolar/PyPOLAR",
+            )
+            self.assertTrue(
+                (deb_root / "usr" / "share" / "applications" / "pypolar.desktop").exists()
+            )
+            self.assertTrue(
+                (
+                    deb_root
+                    / "usr"
+                    / "share"
+                    / "icons"
+                    / "hicolor"
+                    / "256x256"
+                    / "apps"
+                    / "pypolar.png"
+                ).exists()
+            )
+
+        # 3. Multi-OS GitHub Actions release workflow (at project root or repo parent root)
+        wf_dir = (
+            ROOT_DIR / ".github" / "workflows"
+            if (ROOT_DIR / ".github" / "workflows").is_dir()
+            else ROOT_DIR.parent / ".github" / "workflows"
+        )
+        wf = wf_dir / "release-installers.yml"
+        self.assertTrue(wf.exists(), f"Missing workflow at {wf}")
+        wf_text = wf.read_text(encoding="utf-8")
+        for token in (
+            "macos-latest",
+            "windows-latest",
+            "ubuntu-latest",
+            "--dmg",
+            "--deb --appimage",
+            "windows_installer.iss",
+            "gh release upload",
+        ):
+            self.assertIn(token, wf_text)
+
+    def test_embedded_pdf_documentation_bundled_and_opened(self) -> None:
+        from pypolar.config import PDF_DOC_PATH, URL_PDF
+        from pypolar.ui import platform_integration as pi
+
+        self.assertTrue(PDF_DOC_PATH.exists())
+        self.assertGreater(PDF_DOC_PATH.stat().st_size, 10_000)
+
+        spec_source = SPEC_FILE.read_text(encoding="utf-8")
+        self.assertIn("PyPOLAR_documentation.pdf", spec_source)
+        pyproject_text = (SPEC_FILE.parent.parent / "pyproject.toml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("PyPOLAR_documentation.pdf", pyproject_text)
+
+        # Verify local embedded PDF opens via file:// URI (including when called
+        # with Qt's QPushButton.clicked / QAction.triggered bool argument `False`)
+        opened_urls = []
+        with (
+            patch.object(pi, "OS_NAME", "Linux"),
+            patch.object(
+                pi.webbrowser,
+                "open",
+                side_effect=lambda u, new=2: (opened_urls.append(u), True)[1],
+            ),
+        ):
+            pi.open_pdf_guide(PDF_DOC_PATH)
+            pi.open_pdf_guide(False)  # type: ignore[arg-type]
+        self.assertEqual(len(opened_urls), 2)
+        for u in opened_urls:
+            self.assertTrue(u.startswith("file://"))
+            self.assertTrue(u.endswith("PyPOLAR_documentation.pdf"))
+
+        # Verify missing PDF falls back cleanly to URL_PDF
+        fallback_urls = []
+        with patch.object(pi, "open_web", side_effect=fallback_urls.append):
+            pi.open_pdf_guide(Path("/nonexistent/missing_guide.pdf"))
+        self.assertEqual(fallback_urls, [URL_PDF])
+
+    def test_register_file_associations_overwrites_existing_icons_all_os(self) -> None:
+        from pypolar.ui import platform_integration as pi
+
+        # 1. macOS: forces lsregister -f on enclosing .app bundle
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_app = Path(tmp) / "PyPOLAR.app"
+            fake_exe = fake_app / "Contents" / "MacOS" / "PyPOLAR"
+            fake_exe.parent.mkdir(parents=True)
+            fake_exe.write_text("", encoding="utf-8")
+            fake_lsreg = Path(tmp) / "lsregister"
+            fake_lsreg.write_text("", encoding="utf-8")
+
+            cmds = []
+            with (
+                patch.object(pi, "OS_NAME", "Darwin"),
+                patch.object(pi, "MACOS_LSREGISTER", fake_lsreg),
+                patch.object(pi, "_find_enclosing_macos_app", return_value=fake_app),
+                patch.object(
+                    pi.subprocess,
+                    "run",
+                    side_effect=lambda cmd, **kw: cmds.append(cmd),
+                ),
+            ):
+                pi.register_file_associations(None)
+            self.assertEqual(
+                cmds,
+                [
+                    [str(fake_lsreg), "-f", str(fake_app)],
+                    ["qlmanage", "-r"],
+                    ["qlmanage", "-r", "cache"],
+                ],
+            )
+
+        # 2. Linux: overwrites pre-existing stale PNG icons & refreshes gtk icon cache
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            stale = (
+                fake_home
+                / ".local/share/icons/hicolor/256x256/mimetypes/application-x-pypolar-roi.png"
+            )
+            stale.parent.mkdir(parents=True, exist_ok=True)
+            stale.write_bytes(b"OLD_STALE_ICON")
+
+            linux_cmds = []
+            with (
+                patch.object(pi, "OS_NAME", "Linux"),
+                patch.object(Path, "home", return_value=fake_home),
+                patch.object(
+                    pi.subprocess,
+                    "run",
+                    side_effect=lambda cmd, **kw: linux_cmds.append(cmd),
+                ),
+            ):
+                pi.register_file_associations(None)
+
+            self.assertNotEqual(stale.read_bytes(), b"OLD_STALE_ICON")
+            self.assertGreater(stale.stat().st_size, 100)
+            self.assertTrue(
+                any(c[0] == "gtk-update-icon-cache" and "-f" in c for c in linux_cmds)
+            )
+
+    def test_validate_assets_passes_for_workspace_and_flags_empty_dir(self) -> None:
+        self.assertEqual(validate_assets(PACKAGE_DIR), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            problems = validate_assets(Path(tmp))
+            self.assertGreaterEqual(len(problems), 4)
+
+    def test_stage_macos_dmg_dir_includes_app_and_applications_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_app = root / "PyPOLAR.app"
+            (fake_app / "Contents" / "MacOS").mkdir(parents=True)
+            (fake_app / "Contents" / "MacOS" / "PyPOLAR").write_text("#!/bin/sh\n")
+            os.symlink("PyPOLAR", fake_app / "Contents" / "MacOS" / "PyPOLAR-link")
+
+            staging = root / "dmg_stage"
+            stage_macos_dmg_dir(fake_app, staging, version="3.0.0")
+
+            staged_app = staging / "PyPOLAR.app"
+            self.assertTrue(staged_app.is_dir())
+            self.assertTrue(
+                (staged_app / "Contents" / "MacOS" / "PyPOLAR-link").is_symlink()
+            )
+            apps_link = staging / "Applications"
+            self.assertTrue(apps_link.is_symlink())
+            self.assertEqual(os.readlink(apps_link), "/Applications")
+
+            bg_file = staging / ".background" / "background.png"
+            self.assertTrue(bg_file.exists())
+            from PIL import Image
+
+            with Image.open(bg_file) as im:
+                self.assertEqual(im.size, DMG_WINDOW_SIZE)
+
+            vol_icon = staging / ".VolumeIcon.icns"
+            self.assertTrue(vol_icon.exists())
+            self.assertGreater(vol_icon.stat().st_size, 1024)
+
+    def test_dmg_background_and_finder_applescript(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bg_path = Path(tmp) / "bg.png"
+            generate_dmg_background(bg_path, version="3.0.0")
+            self.assertTrue(bg_path.exists())
+            self.assertGreater(bg_path.stat().st_size, 1024)
+
+        script = build_finder_applescript()
+        self.assertIn(f'tell disk "{DMG_VOLUME_NAME}"', script)
+        self.assertIn(".background:background.png", script)
+        self.assertIn('item "PyPOLAR.app"', script)
+        self.assertIn('item "Applications"', script)
+
+    def test_pypi_release_metadata_and_workflows_are_valid(self) -> None:
+        import zipfile
+        from installer.publish_pypi import (
+            ROOT_DIR,
+            inspect_wheel_contents,
+            read_pyproject_metadata,
+            validate_release_metadata,
+        )
+        from pypolar.config import __version__
+
+        self.assertEqual(validate_release_metadata(), [])
+        self.assertEqual(validate_release_metadata(expected_tag=f"v{__version__}"), [])
+        self.assertTrue(validate_release_metadata(expected_tag="v0.0.1"))
+
+        meta = read_pyproject_metadata()
+        self.assertEqual(meta["project"]["name"], "Polarimetry")
+        self.assertEqual(meta["project"]["version"], __version__)
+        scripts = meta["project"].get("scripts", {})
+        self.assertIn("pypolar", scripts)
+        self.assertEqual(
+            len(scripts),
+            len({name.lower() for name in scripts}),
+            "Console scripts must be unique case-insensitively (macOS/Windows safety)",
+        )
+
+        wf_dir = (
+            ROOT_DIR / ".github" / "workflows"
+            if (ROOT_DIR / ".github" / "workflows").is_dir()
+            else ROOT_DIR.parent / ".github" / "workflows"
+        )
+        publish_wf = wf_dir / "publish-pypi.yml"
+        ci_wf = wf_dir / "ci.yml"
+        self.assertTrue(publish_wf.exists(), f"Missing workflow at {publish_wf}")
+        self.assertTrue(ci_wf.exists(), f"Missing workflow at {ci_wf}")
+        wf_text = publish_wf.read_text(encoding="utf-8")
+        self.assertIn("pypa/gh-action-pypi-publish@release/v1", wf_text)
+        self.assertIn("id-token: write", wf_text)
+        self.assertIn("testpypi", wf_text)
+
+        # Verify wheel inspection flags missing assets & .DS_Store and passes when clean
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_whl = Path(tmp) / "bad.whl"
+            with zipfile.ZipFile(bad_whl, "w") as zf:
+                zf.writestr("pypolar/__init__.py", "")
+                zf.writestr("pypolar/.DS_Store", "junk")
+            bad_problems = inspect_wheel_contents(bad_whl)
+            self.assertGreaterEqual(len(bad_problems), 5)
+
+            good_whl = Path(tmp) / "good.whl"
+            with zipfile.ZipFile(good_whl, "w") as zf:
+                zf.writestr("pypolar/__init__.py", "")
+                zf.writestr("pypolar/icons/home.png", b"png")
+                zf.writestr("pypolar/fonts/Nunito-Regular.ttf", b"ttf")
+                zf.writestr("pypolar/diskcones/Disk.mat", b"mat")
+                zf.writestr("pypolar/calibration/k.txt", "1")
+            self.assertEqual(inspect_wheel_contents(good_whl), [])
+
+    def test_diskutil_image_helpers_parse_size_and_copy_without_symlinks_following(
+        self,
+    ) -> None:
+        from installer.build_app import (
+            _copy_staged_contents_to_volume,
+            _estimate_dmg_size_mib,
+            _parse_attach_output,
+        )
+
+        # APFS output from `diskutil image attach`
+        apfs_out = (
+            "/dev/disk5  \tGUID_partition_scheme\n"
+            "/dev/disk5s1\tApple_APFS\n"
+            "/dev/disk6  \tApple_APFS_Container\n"
+            "/dev/disk6s1\tApple_APFS_Volume    \t/Volumes/PyPOLAR_installer\n"
+        )
+        dev, mnt = _parse_attach_output(apfs_out)
+        self.assertEqual(dev, "/dev/disk5")
+        self.assertEqual(mnt, Path("/Volumes/PyPOLAR_installer"))
+
+        # Legacy HFS+ output from `hdiutil attach`
+        hfs_out = (
+            "/dev/disk4          \tGUID_partition_scheme\n"
+            "/dev/disk4s1        \tApple_HFS                      \t/Volumes/PyPOLAR_installer\n"
+        )
+        dev2, mnt2 = _parse_attach_output(hfs_out)
+        self.assertEqual(dev2, "/dev/disk4")
+        self.assertEqual(mnt2, Path("/Volumes/PyPOLAR_installer"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / "stage"
+            vol = Path(tmp) / "vol"
+            (stage / "PyPOLAR.app" / "Contents").mkdir(parents=True)
+            (stage / "PyPOLAR.app" / "Contents" / "Info.plist").write_text(
+                "<plist/>", encoding="utf-8"
+            )
+            (stage / ".VolumeIcon.icns").write_bytes(b"icns")
+            (stage / ".metadata_never_index").write_text("", encoding="utf-8")
+            os.symlink("/Applications", stage / "Applications")
+            vol.mkdir()
+
+            # Size estimator must not follow /Applications symlink and returns >= 64 MiB
+            size_mib = _estimate_dmg_size_mib(stage)
+            self.assertGreaterEqual(size_mib, 64)
+            self.assertLess(size_mib, 200)
+
+            _copy_staged_contents_to_volume(stage, vol)
+            self.assertTrue((vol / "PyPOLAR.app" / "Contents" / "Info.plist").is_file())
+            self.assertTrue((vol / "Applications").is_symlink())
+            self.assertEqual(os.readlink(vol / "Applications"), "/Applications")
+            self.assertTrue((vol / ".metadata_never_index").is_file())
+            self.assertFalse((vol / ".VolumeIcon.icns").exists())
+
+    def test_format_shortcut_adapts_to_os(self) -> None:
+        from pypolar.ui.platform_integration import format_shortcut
+
+        self.assertEqual(format_shortcut("Ctrl+O", platform_name="darwin"), "Cmd+O")
+        self.assertEqual(
+            format_shortcut("Ctrl+Shift+W", platform_name="darwin"), "Cmd+Shift+W"
+        )
+        self.assertEqual(
+            format_shortcut("Ctrl+Shift+T", platform_name="darwin"), "Cmd+Shift+T"
+        )
+        self.assertEqual(format_shortcut("Ctrl+O", platform_name="win32"), "Ctrl+O")
+        self.assertEqual(
+            format_shortcut("Ctrl+Shift+W", platform_name="linux"), "Ctrl+Shift+W"
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

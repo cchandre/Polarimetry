@@ -1,0 +1,6416 @@
+"""Main PySide6 desktop application for PyPOLAR."""
+
+from __future__ import annotations
+
+import copy
+import logging
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import cv2
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib.backend_bases import MouseEvent
+from matplotlib.figure import Figure
+from mpl_toolkits.axes_grid1 import make_axes_locatable
+from PySide6.QtCore import QPoint, QSize, Qt
+from PySide6.QtGui import QActionGroup, QCursor
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSlider,
+    QSpinBox,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+from scipy.ndimage import rotate
+
+from pypolar.config import (
+    CONTACT_EMAIL,
+    DEFAULT_FIGSIZE_INCHES,
+    DEFAULT_SIFT_CONTRAST_THRESHOLD,
+    DEFAULT_SIFT_SIGMA,
+    DEFAULT_WINDOW_SIZE,
+    ICONS_DIR,
+    MIN_1PF_DARK_VALUE,
+    POLARIMETRY_METHODS,
+    SIDEBAR_WIDTH,
+    TOOL_RAIL_WIDTH,
+    URL_FRESNEL,
+    URL_GITHUB,
+    URL_WIKI,
+    __version__,
+    __version_date__,
+)
+from pypolar.core.analysis import (
+    AnalysisParams,
+    bin_field,
+    build_summary_rows,
+    compute_contour_orientation_map,
+    compute_fields,
+    compute_roi_map,
+    compute_statistics_row,
+    get_slice_roi,
+    smooth_contours,
+)
+from pypolar.core.batch import (
+    BatchJobConfig,
+    ProcessedStackResult,
+    clone_preloaded_inputs,
+)
+from pypolar.core.calibration import Calibration
+from pypolar.core.presets import AnalysisPreset, load_preset, save_preset
+from pypolar.core.math_utils import (
+    adjust,
+    convex_hull_roi,
+    duplicate_roi,
+    find_roi_at_point,
+    find_roi_interactive_handle,
+    fit_ellipse_roi,
+    fit_rectangle_roi,
+    infer_roi_shape,
+    make_ellipse_vertices,
+    make_rectangle_vertices,
+    move_polygon_vertex,
+    resize_box_roi_vertices,
+    roi_center,
+    roi_oriented_box,
+    roi_top_right_corner,
+    rotate_points,
+    rotate_roi,
+    rotate_roi_vertices,
+    translate_roi,
+)
+from pypolar.core.models import (
+    COLORWHEEL_TOKEN,
+    ROI,
+    DataStack,
+    Stack,
+    Variable,
+    resolve_colormap,
+)
+from pypolar.core.registration import (
+    AlignmentResult,
+    build_4polar_order_map,
+    compute_quadrant_alignment,
+    extract_bead_quadrants,
+    find_whitelight_file,
+    format_registration_error,
+    slice_4polar_stack,
+)
+from pypolar.core.thresholding import (
+    AUTO_THRESHOLD_METHODS,
+    compute_auto_threshold,
+    compute_intensity_histogram,
+    compute_retained_fraction,
+)
+from pypolar.io.readers import (
+    classify_dropped_paths,
+    list_tiff_files,
+    load_mask_file,
+    load_pyfig,
+    load_registration,
+    load_rois_for_stack,
+    load_rois_from_file,
+    load_tiff_stack,
+)
+from pypolar.io.writers import (
+    append_stats_excel,
+    merge_csv_files,
+    merge_mat_files,
+    save_mask_png,
+    save_registration,
+    save_rois_imagej,
+    save_stack_csv,
+    save_stack_gif,
+    save_stack_mat,
+)
+from pypolar.plotting.figures import (
+    PlotOptions,
+    add_roi_patches,
+    build_sticks_collection,
+    fit_axes_to_image,
+    plot_composite,
+    plot_histogram,
+    plot_individual_fit,
+    plot_intensity,
+    plot_sticks,
+    update_histogram_bins_on_figures,
+)
+from pypolar.plotting.links import FigureLinkManager
+from pypolar.plotting.toolbar import PyPOLARCanvasWidget
+from pypolar.theme import (
+    BLUE,
+    DEFAULT_FONTNAME,
+    ORANGE,
+    TEXT_ON_ACCENT,
+    TEXT_PRIMARY,
+    active_theme_mode,
+    apply_theme,
+    get_palette,
+    normalize_theme_mode,
+)
+from pypolar.ui.colorbar_dialog import ColorbarDialog
+from pypolar.ui.dialogs import (
+    CalibrationDialog,
+    CalibrationMatrixDialog,
+    CropManagerDialog,
+    RegistrationParamsDialog,
+    RegistrationQualityDialog,
+)
+from pypolar.ui.platform_integration import (
+    configure_windows_app_id,
+    format_shortcut,
+    load_bundled_fonts,
+    open_pdf_guide,
+    open_web,
+    rebuild_recent_menu,
+    register_file_associations,
+    send_bug_report_email,
+    setup_menubar,
+    show_update_dialog,
+)
+from pypolar.ui.results_panel import DockedFiguresWidget, SummaryTableWidget
+from pypolar.ui.roi_dialogs import (
+    EnlargeROIDialog,
+    RotateROIDialog,
+    ScaleROIDialog,
+    SpecifyROIDialog,
+    TranslateROIDialog,
+)
+from pypolar.ui.roi_manager import ROIManager
+from pypolar.ui.settings import (
+    AppSettings,
+    SettingsStore,
+    prune_missing_paths,
+    update_recent_paths,
+)
+from pypolar.ui.widgets import (
+    ICON_TEXT_GAP_PX,
+    CardFrame,
+    ColormapSwatch,
+    IconRegistry,
+    IconToolButton,
+    IntensityHistogramWidget,
+    SectionLabel,
+    ToggleSwitch,
+    apply_uniform_icon_spacing,
+    prompt_action,
+)
+from pypolar.ui.workers import (
+    BatchAnalysisWorker,
+    RegistrationOptimizeWorker,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _configure_matplotlib() -> None:
+    """Configure Matplotlib to use QtAgg with PyPOLAR defaults."""
+    mpl.use("QtAgg")
+    plt.rcParams["font.size"] = 13
+    plt.rcParams["font.family"] = "sans-serif"
+    plt.rcParams["image.origin"] = "upper"
+    plt.rcParams["figure.max_open_warning"] = 100
+    plt.rcParams["axes.unicode_minus"] = False
+    plt.rcParams["savefig.bbox"] = "tight"
+    plt.rcParams["savefig.dpi"] = 100
+    plt.ion()
+
+
+class _DropOverlay(QFrame):
+    """Translucent drop-zone overlay displayed over the workspace during file drag."""
+
+    def __init__(self, icons: IconRegistry, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setStyleSheet(
+            f"""
+            QFrame {{
+                background-color: rgba(21, 24, 28, 210);
+                border: 2px dashed {ORANGE[0]};
+                border-radius: 12px;
+            }}
+            QLabel {{
+                background: transparent;
+                border: none;
+            }}
+            """
+        )
+        layout = QVBoxLayout(self)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.setSpacing(10)
+
+        icon_lbl = QLabel(self)
+        icon_lbl.setPixmap(icons.pixmap("download_file", color=ORANGE[0], size=48))
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(icon_lbl)
+
+        title = QLabel("Drop files or folder to open", self)
+        title.setStyleSheet(
+            f"color: {TEXT_PRIMARY}; font-size: 18px; font-weight: 700;"
+        )
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(title)
+
+        subtitle = QLabel(
+            "Supports .tif / .tiff stacks, folders, .pyfig figures, ROIs (.pyroi/.roi/.zip), and .pyreg",
+            self,
+        )
+        subtitle.setStyleSheet("color: #9EA6B5; font-size: 13px;")
+        subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(subtitle)
+        self.hide()
+
+
+class Polarimetry(QMainWindow):
+    """Main PyPOLAR PySide6 window for polarization-resolved microscopy analysis."""
+
+    __version__ = __version__
+    __version_date__ = __version_date__
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("PyPOLAR")
+        self.resize(*DEFAULT_WINDOW_SIZE)
+        self.setMinimumSize(940, 640)
+        self.setAcceptDrops(True)
+
+        self.icons = IconRegistry(ICONS_DIR)
+        self.figsize = DEFAULT_FIGSIZE_INCHES
+
+        # Application state
+        self.settings_store = SettingsStore()
+        self.recent_paths: List[str] = []
+        self.open_mode: str = "Open file"
+        self.filelist: List[Path] = []
+        self.last_opened_dir: Path = Path.home()
+        self.calculated_dark: float = 0.0
+        self.removed_intensity: float = 0.0
+        self.beads_name: str = ""
+        self.contrastThreshold: float = DEFAULT_SIFT_CONTRAST_THRESHOLD
+        self.sigma: float = DEFAULT_SIFT_SIGMA
+        self.dict_polar = build_4polar_order_map()
+        self.polar_dir_value: str = "clockwise"
+        self.thrsh_colormap: str = "hot"
+        self.crop_limits: Optional[Tuple[int, int, int, int]] = None
+        self.registration: Dict[str, Any] = {}
+        self.registration_path: str = ""
+        self.custom_calibration_path: str = ""
+        self._seg_mask: Optional[np.ndarray] = None
+        self.maskfolder: Optional[Path] = None
+        self.roifolder: Optional[Path] = None
+        self.figure_links = FigureLinkManager(enabled=True)
+        self._workspace_zoom_links = FigureLinkManager(enabled=True)
+        self.roi_manager: Optional[ROIManager] = None
+        self.crop_window: Optional[CropManagerDialog] = None
+        self.calib_window: Optional[CalibrationDialog] = None
+        self._reg_quality_dialog: Optional[RegistrationQualityDialog] = None
+        self._colorbar_dialog: Optional[ColorbarDialog] = None
+        self._bg_watermark: Optional[np.ndarray] = None
+        self.theme_mode: str = active_theme_mode()
+        self._font_family: str = DEFAULT_FONTNAME
+        self._edge_tab_widget: Optional[QWidget] = None
+        self._analysis_worker: Optional[BatchAnalysisWorker] = None
+        self._reg_worker: Optional[RegistrationOptimizeWorker] = None
+        self._batch_errors: List[str] = []
+        self._batch_is_folder: bool = False
+        self._cid1: Optional[int] = None
+        self._cid2: Optional[int] = None
+        self._cid3: Optional[int] = None
+        self._cid_key: Optional[int] = None
+        self._cid_scroll: Optional[int] = None
+        self._adding_roi: bool = False
+        self.roi_shape: str = "Polygon / Freeform"
+        self._roi_shape_actions: Dict[str, List[Any]] = {}
+        self._roi_draw_angle: float = 0.0
+        self._roi_preview_line: Optional[Any] = None
+        self._roi_last_cursor: Optional[Tuple[float, float]] = None
+        self._roi_hover_key: Optional[Tuple[Any, ...]] = None
+        self._roi_hover_ax: Optional[Any] = None
+        self._roi_hover_canvas: Optional[Any] = None
+        self._roi_hover_artists: List[Any] = []
+        self._direct_drag_idx: Optional[int] = None
+        self._direct_drag_mode: Optional[str] = None  # "center", "rotate", "resize", "vertex"
+        self._direct_drag_ax: Optional[Any] = None
+        self._direct_drag_canvas: Optional[Any] = None
+        self._direct_drag_orig_verts: Optional[np.ndarray] = None
+        self._direct_drag_orig_label: Optional[Tuple[float, float]] = None
+        self._direct_drag_orig_roi: Optional[Dict[str, Any]] = None
+        self._direct_drag_center: Optional[Tuple[float, float]] = None
+        self._direct_drag_corner: Optional[Tuple[float, float]] = None
+        self._direct_drag_local: Optional[Tuple[int, int]] = None
+        self._direct_drag_vertex_idx: Optional[int] = None
+        self._direct_drag_start_xy: Tuple[float, float] = (0.0, 0.0)
+        self._direct_drag_start_angle: float = 0.0
+        self._direct_drag_delta_xy: Tuple[float, float] = (0.0, 0.0)
+        self._direct_drag_delta_deg: float = 0.0
+        self._direct_drag_result_verts: Optional[np.ndarray] = None
+        self._direct_drag_result_label: Optional[Tuple[float, float]] = None
+        self._direct_drag_result_angle: Optional[float] = None
+        self._direct_drag_artists: List[Any] = []
+        self._computing_angle: bool = False
+
+        register_file_associations(self)
+        setup_menubar(self)
+        self._build_ui()
+        self._build_status_bar()
+        self.startup()
+
+    # ------------------------------------------------------------------
+    # UI Construction
+    # ------------------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        central = QWidget(self)
+        self.setCentralWidget(central)
+        root_layout = QHBoxLayout(central)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        background = self._load_background_image()
+        root_layout.addWidget(self._build_sidebar())
+
+        self.tabs = QTabWidget(central)
+        self.tabs.setDocumentMode(True)
+        self.tabs.addTab(self._build_intensity_tab(background), "Intensity")
+        self.tabs.addTab(
+            self._build_thresholding_tab(background), "Thresholding / Mask"
+        )
+        self.summary_table_widget: Optional[SummaryTableWidget] = None
+        self.docked_figures_widget: Optional[DockedFiguresWidget] = None
+        self.tabs.addTab(self._build_options_tab(), "Options")
+        self.tabs.addTab(self._build_advanced_tab(), "Advanced")
+        self.tabs.addTab(self._build_about_tab(), "About")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+
+        # Compact one-click Dark / Light theme toggle in the top-right corner of the tab bar
+        corner = QWidget(self.tabs)
+        corner.setObjectName("TabCornerWidget")
+        corner.setStyleSheet("QWidget#TabCornerWidget { background: transparent; }")
+        corner_layout = QHBoxLayout(corner)
+        corner_layout.setContentsMargins(0, 2, 10, 2)
+        corner_layout.setSpacing(0)
+        self.theme_toggle_btn = QPushButton(corner)
+        self.theme_toggle_btn.setProperty("variant", "ghost-icon")
+        self.theme_toggle_btn.setFixedSize(28, 28)
+        self.theme_toggle_btn.setIconSize(QSize(16, 16))
+        self.theme_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.theme_toggle_btn.clicked.connect(self.toggle_theme_mode)
+        self._update_theme_toggle_button()
+        corner_layout.addWidget(self.theme_toggle_btn)
+        self.tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
+
+        root_layout.addWidget(self.tabs, stretch=1)
+
+        self._drop_overlay = _DropOverlay(self.icons, self.tabs)
+        self._couple_workspace_canvases()
+        apply_uniform_icon_spacing(self)
+
+    def _build_status_bar(self) -> None:
+        sb = self.statusBar()
+        self.status_label = QLabel(
+            "Ready — select a method, open, or drag & drop a TIFF file or folder.",
+            self,
+        )
+        sb.addWidget(self.status_label, stretch=1)
+
+        self.batch_progress = QProgressBar(self)
+        self.batch_progress.setFixedWidth(180)
+        self.batch_progress.setVisible(False)
+        sb.addPermanentWidget(self.batch_progress)
+
+        self.cancel_batch_button = QPushButton("Cancel", self)
+        self.cancel_batch_button.setProperty("variant", "danger")
+        self.cancel_batch_button.setFixedHeight(22)
+        self.cancel_batch_button.setStyleSheet(
+            "QPushButton { padding: 1px 10px; font-size: 11px; border-radius: 4px; }"
+        )
+        self.cancel_batch_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cancel_batch_button.setToolTip("Cancel the running analysis batch")
+        self.cancel_batch_button.setVisible(False)
+        self.cancel_batch_button.clicked.connect(self.cancel_analysis)
+        sb.addPermanentWidget(self.cancel_batch_button)
+
+        # At-a-glance status bar HUD pills
+        self.hud_method_pill = QLabel("1PF", self)
+        self.hud_method_pill.setObjectName("StatusPillAccent")
+        self.hud_method_pill.setToolTip("Active polarimetry method")
+        sb.addPermanentWidget(self.hud_method_pill)
+
+        self.hud_size_pill = QLabel("", self)
+        self.hud_size_pill.setObjectName("StatusPill")
+        self.hud_size_pill.setToolTip("Loaded stack dimensions (width × height × slices)")
+        self.hud_size_pill.setVisible(False)
+        sb.addPermanentWidget(self.hud_size_pill)
+
+        self.hud_dark_pill = QLabel("Dark 0", self)
+        self.hud_dark_pill.setObjectName("StatusPill")
+        self.hud_dark_pill.setToolTip("Dark background value subtracted from intensity")
+        sb.addPermanentWidget(self.hud_dark_pill)
+
+        self.hud_offset_pill = QLabel("Offset 0\u00B0", self)
+        self.hud_offset_pill.setObjectName("StatusPill")
+        self.hud_offset_pill.setToolTip("Polarization offset angle (degrees)")
+        sb.addPermanentWidget(self.hud_offset_pill)
+
+        self.hud_polar_pill = QLabel(self)
+        self.hud_polar_pill.setObjectName("StatusPill")
+        self.hud_polar_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sb.addPermanentWidget(self.hud_polar_pill)
+
+        self.hud_polar4_pill = QLabel("", self)
+        self.hud_polar4_pill.setObjectName("StatusPill")
+        self.hud_polar4_pill.setToolTip("4POLAR quadrant order (0\u00B0, 90\u00B0, 45\u00B0, 135\u00B0)")
+        self.hud_polar4_pill.setVisible(False)
+        sb.addPermanentWidget(self.hud_polar4_pill)
+
+        self.hud_bin_pill = QLabel("", self)
+        self.hud_bin_pill.setObjectName("StatusPill")
+        self.hud_bin_pill.setToolTip("Active spatial binning")
+        self.hud_bin_pill.setVisible(False)
+        sb.addPermanentWidget(self.hud_bin_pill)
+
+    def _load_background_image(self) -> Optional[np.ndarray]:
+        bg_path = ICONS_DIR / "blur_circular-512.png"
+        self._bg_watermark = plt.imread(bg_path) if bg_path.exists() else None
+        return self._bg_watermark
+
+    def _render_empty_canvas(
+        self,
+        ax: plt.Axes,
+        fig: Figure,
+        canvas_widget: PyPOLARCanvasWidget,
+    ) -> None:
+        """Render the circular watermark and subtle empty-state prompt on an idle canvas."""
+        p = get_palette(self.theme_mode)
+        fig.set_facecolor(p.plot_bg)
+        ax.clear()
+        ax.set_axis_off()
+        if self._bg_watermark is not None:
+            ax.imshow(
+                self._bg_watermark,
+                cmap="gray",
+                interpolation="bicubic",
+                alpha=0.06 if p.mode == "light" else 0.08,
+            )
+            fit_axes_to_image(
+                ax, self._bg_watermark.shape[1], self._bg_watermark.shape[0]
+            )
+        shortcut = format_shortcut("Ctrl+O")
+        ax.text(
+            0.5,
+            0.09,
+            f"Drop a TIFF file or folder here, or choose Open File\u2026 ({shortcut})",
+            transform=ax.transAxes,
+            ha="center",
+            va="center",
+            color=p.text_secondary,
+            fontsize=11,
+            fontweight="normal",
+            alpha=0.88,
+        )
+        canvas_widget.canvas.draw_idle()
+
+    def _build_sidebar(self) -> QFrame:
+        sidebar = QFrame(self)
+        sidebar.setObjectName("Sidebar")
+        sidebar.setFixedWidth(SIDEBAR_WIDTH)
+
+        layout = QVBoxLayout(sidebar)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+
+        # Brand header
+        brand_btn = QPushButton(sidebar)
+        brand_btn.setProperty("variant", "ghost")
+        brand_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        brand_btn.setToolTip(
+            "Workflow:\n"
+            "• Select a polarimetry method\n"
+            "• Open a .tif/.tiff stack, folder, or .pyfig figure\n"
+            "• Choose Thresholding, Mask, or ROI mode\n"
+            "• Optionally draw ROIs and click Run Analysis"
+        )
+        brand_btn.clicked.connect(self.toggle_about_tab)
+
+        brand_row = QHBoxLayout(brand_btn)
+        brand_row.setContentsMargins(4, 4, 4, 4)
+        brand_row.setSpacing(8)
+        logo_lbl = QLabel(brand_btn)
+        logo_lbl.setPixmap(self.icons.pixmap("blur_circular", color=ORANGE[0], size=28))
+        brand_row.addWidget(logo_lbl)
+        title_lbl = QLabel("PyPOLAR", brand_btn)
+        title_lbl.setObjectName("BrandTitle")
+        brand_row.addWidget(title_lbl)
+        brand_row.addStretch(1)
+        ver_badge = QLabel(f"v{self.__version__}", brand_btn)
+        ver_badge.setObjectName("VersionBadge")
+        brand_row.addWidget(ver_badge)
+        brand_btn.setFixedHeight(44)
+        layout.addWidget(brand_btn)
+        layout.addSpacing(6)
+
+        def _add_section_divider() -> None:
+            layout.addSpacing(8)
+            div = QFrame(sidebar)
+            div.setObjectName("CardDivider")
+            div.setFrameShape(QFrame.Shape.HLine)
+            layout.addWidget(div)
+            layout.addSpacing(2)
+
+        # Workflow section
+        layout.addWidget(SectionLabel("Workflow", sidebar))
+
+        method_lbl = QLabel("Polarimetry Method", sidebar)
+        method_lbl.setObjectName("MutedLabel")
+        layout.addWidget(method_lbl)
+
+        self.method_combo = QComboBox(sidebar)
+        self.method_combo.setIconSize(QSize(18, 18))
+        microscope_icon = self.icons.get("microscope", size=18)
+        for method_name in POLARIMETRY_METHODS:
+            self.method_combo.addItem(microscope_icon, method_name)
+        self.method_combo.setToolTip(
+            "1PF: one-photon fluorescence\n"
+            "CARS: coherent anti-Stokes Raman scattering\n"
+            "SRS: stimulated Raman scattering\n"
+            "SHG: second-harmonic generation\n"
+            "2PF: two-photon fluorescence\n"
+            "4POLAR 2D / 3D: 4-channel polarization fluorescence"
+        )
+        self.method_combo.currentTextChanged.connect(self.method_dropdown_callback)
+        layout.addWidget(self.method_combo)
+
+        # Data source selector (styled identically to Polarimetry Method & Analysis Mode)
+        open_lbl = QLabel("Open Data", sidebar)
+        open_lbl.setObjectName("MutedLabel")
+        layout.addWidget(open_lbl)
+
+        self.open_combo = QComboBox(sidebar)
+        self.open_combo.setIconSize(QSize(18, 18))
+        self.open_combo.addItem(
+            self.icons.get("photo_fill", size=18), "Open File...", "Open file"
+        )
+        self.open_combo.addItem(
+            self.icons.get("folder_open", size=18), "Open Folder...", "Open folder"
+        )
+        self.open_combo.addItem(
+            self.icons.get("imagesmode", size=18), "Open Figure...", "Open figure"
+        )
+        self.open_combo.setToolTip(
+            "Open a TIFF stack file, a folder of TIFF stacks, or a saved .pyfig figure"
+        )
+        self.open_combo.activated.connect(self._on_open_combo_activated)
+        layout.addWidget(self.open_combo)
+
+        mode_lbl = QLabel("Analysis Mode", sidebar)
+        mode_lbl.setObjectName("MutedLabel")
+        layout.addWidget(mode_lbl)
+
+        self.option_combo = QComboBox(sidebar)
+        self.option_combo.setIconSize(QSize(18, 18))
+        for icon_stem, label in (
+            ("threshold", "Thresholding"),
+            ("mask", "Mask"),
+            ("roi", "ROI"),
+        ):
+            self.option_combo.addItem(self.icons.get(icon_stem, size=18), label)
+        self.option_combo.setEnabled(False)
+        self.option_combo.setToolTip(
+            "Select intensity thresholding, segmentation mask (.png), "
+            "or pre-saved ROI files for single or batch analysis"
+        )
+        self.option_combo.activated.connect(self._on_option_activated)
+        layout.addWidget(self.option_combo)
+
+        # Regions of interest section
+        _add_section_divider()
+        layout.addWidget(SectionLabel("Regions of interest", sidebar))
+
+        roi_split = QFrame(sidebar)
+        roi_split.setObjectName("SplitButtonGroup")
+        roi_split_layout = QHBoxLayout(roi_split)
+        roi_split_layout.setContentsMargins(0, 0, 0, 0)
+        roi_split_layout.setSpacing(0)
+
+        self.add_roi_button = QPushButton("Add ROI", roi_split)
+        self.add_roi_button.setIcon(
+            self.icons.get(
+                "roi", size=18, active_color=TEXT_ON_ACCENT
+            )
+        )
+        self.add_roi_button.setIconSize(QSize(18, 18))
+        self.add_roi_button.setCheckable(True)
+        self.add_roi_button.setProperty("variant", "split-left")
+        self.add_roi_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._update_add_roi_tooltip()
+        self.add_roi_button.clicked.connect(self.add_roi_callback)
+        roi_split_layout.addWidget(self.add_roi_button, stretch=1)
+
+        split_divider = QFrame(roi_split)
+        split_divider.setObjectName("SplitDivider")
+        split_divider.setFrameShape(QFrame.Shape.VLine)
+        roi_split_layout.addWidget(split_divider)
+
+        self.roi_options_button = QPushButton(roi_split)
+        self.roi_options_button.setIcon(self.icons.get("gear", size=18))
+        self.roi_options_button.setIconSize(QSize(18, 18))
+        self.roi_options_button.setFixedWidth(38)
+        self.roi_options_button.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding
+        )
+        self.roi_options_button.setProperty("variant", "split-right")
+        self.roi_options_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.roi_options_button.setToolTip(
+            "ROI Options:\n"
+            "\u2022 Choose ROI Shape (Polygon / Freeform, Rectangle, Ellipse)\n"
+            "\u2022 Specify, Rotate, Translate, Scale, Enlarge / Shrink\n"
+            "\u2022 Fit Rectangle, Fit Ellipse, Convex Hull, Duplicate\n"
+            "\u2022 Hover an ROI center to move it, or its top-right corner to rotate it\n"
+            "\u2022 Right-click any ROI on Thresholding / Mask for quick options"
+        )
+
+        roi_opt_menu = QMenu(self.roi_options_button)
+        self._populate_roi_shape_submenu(roi_opt_menu)
+        roi_opt_menu.addAction(
+            self.icons.get("build", size=16), "Specify...", self.roi_specify_callback
+        )
+        roi_opt_menu.addSeparator()
+        roi_opt_menu.addAction(
+            self.icons.get("clockwise", size=16),
+            "Rotate...",
+            self.roi_rotate_dialog_callback,
+        )
+        roi_opt_menu.addAction(
+            self.icons.get("pan", size=16),
+            "Translate...",
+            self.roi_translate_dialog_callback,
+        )
+        roi_opt_menu.addAction(
+            self.icons.get("crop", size=16),
+            "Scale...",
+            self.roi_scale_dialog_callback,
+        )
+        roi_opt_menu.addAction(
+            self.icons.get("zoom", size=16),
+            "Enlarge / Shrink...",
+            self.roi_enlarge_dialog_callback,
+        )
+        roi_opt_menu.addSeparator()
+        roi_opt_menu.addAction("Fit Rectangle", self.roi_fit_rectangle_callback)
+        roi_opt_menu.addAction("Fit Ellipse", self.roi_fit_ellipse_callback)
+        roi_opt_menu.addAction("Convex Hull", self.roi_convex_hull_callback)
+        roi_opt_menu.addSeparator()
+        roi_opt_menu.addAction(
+            self.icons.get("copy_table", size=16),
+            "Duplicate ROI(s)",
+            self.roi_duplicate_callback,
+        )
+        roi_opt_menu.addAction(
+            "Select All ROIs", lambda: self.roi_set_all_selected(True)
+        )
+        roi_opt_menu.addAction(
+            "Select None", lambda: self.roi_set_all_selected(False)
+        )
+        roi_opt_menu.addAction(
+            self.icons.get("open_in_new", size=16),
+            "Export ImageJ (.zip / .roi)...",
+            self.roi_export_imagej_callback,
+        )
+        roi_opt_menu.addAction(
+            self.icons.get("delete_forever", size=16),
+            "Delete All ROIs",
+            self.roi_delete_all_callback,
+        )
+        self._roi_options_menu = roi_opt_menu
+        self.roi_options_button.clicked.connect(
+            lambda _checked=False: self._roi_options_menu.exec(
+                roi_split.mapToGlobal(QPoint(0, roi_split.height()))
+            )
+        )
+        roi_split_layout.addWidget(self.roi_options_button)
+        layout.addWidget(roi_split)
+
+        roi_mgr_btn = QPushButton("ROI Manager", sidebar)
+        roi_mgr_btn.setIcon(self.icons.get("format_list", size=18))
+        roi_mgr_btn.setIconSize(QSize(18, 18))
+        roi_mgr_btn.setProperty("variant", "sidebar")
+        roi_mgr_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        roi_mgr_btn.setToolTip(
+            f"Open tabular ROI Manager to edit, save, load, or delete ROIs ({format_shortcut('Ctrl+M')})"
+        )
+        roi_mgr_btn.clicked.connect(self.roimanager_callback)
+        layout.addWidget(roi_mgr_btn)
+
+        # Figures section
+        _add_section_divider()
+        layout.addWidget(SectionLabel("Figures", sidebar))
+
+        crop_mgr_btn = QPushButton("Crop Manager", sidebar)
+        crop_mgr_btn.setIcon(self.icons.get("crop", size=18))
+        crop_mgr_btn.setIconSize(QSize(18, 18))
+        crop_mgr_btn.setProperty("variant", "sidebar")
+        crop_mgr_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        crop_mgr_btn.setToolTip(
+            "Open Crop Manager to crop, resize, reset, or create ROIs from figures"
+        )
+        crop_mgr_btn.clicked.connect(self.crop_figures_callback)
+        layout.addWidget(crop_mgr_btn)
+
+        layout.addStretch(1)
+
+        # Actions pinned at bottom
+        layout.addWidget(SectionLabel("Actions", sidebar))
+
+        self.analysis_button = QPushButton("Run Analysis", sidebar)
+        self.analysis_button.setIcon(
+            self.icons.get("play", color="#FFFFFF", size=18)
+        )
+        self.analysis_button.setIconSize(QSize(18, 18))
+        self.analysis_button.setProperty("variant", "primary")
+        self.analysis_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.analysis_button.setToolTip(
+            f"Perform polarimetry analysis on active file or folder ({format_shortcut('Ctrl+R')})"
+        )
+        self.analysis_button.clicked.connect(self.analysis_callback)
+        layout.addWidget(self.analysis_button)
+
+        close_figs_btn = QPushButton("Close Figures", sidebar)
+        close_figs_btn.setIcon(self.icons.get("close", color="#E3786C", size=18))
+        close_figs_btn.setIconSize(QSize(18, 18))
+        close_figs_btn.setProperty("variant", "danger")
+        close_figs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_figs_btn.setToolTip(
+            f"Close all open Matplotlib figures ({format_shortcut('Ctrl+Shift+W')})"
+        )
+        close_figs_btn.clicked.connect(self.close_all_figures)
+        layout.addWidget(close_figs_btn)
+
+        return sidebar
+
+    def _build_intensity_tab(self, background: Optional[np.ndarray]) -> QWidget:
+        tab = QWidget(self)
+        outer = QVBoxLayout(tab)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+
+        self.intensity_fig = Figure(facecolor=get_palette(self.theme_mode).plot_bg)
+        self.intensity_axis = self.intensity_fig.add_axes([0, 0, 1, 1])
+        self.intensity_axis.set_axis_off()
+        self.intensity_canvas_widget = PyPOLARCanvasWidget(
+            self.intensity_fig, parent=tab, tab_title="Intensity"
+        )
+        self._render_empty_canvas(
+            self.intensity_axis, self.intensity_fig, self.intensity_canvas_widget
+        )
+        self._bind_roi_canvas_events(self.intensity_canvas_widget, self.intensity_axis)
+        body.addWidget(self.intensity_canvas_widget, stretch=1)
+
+        # Right tool rail
+        rail = QFrame(tab)
+        rail.setObjectName("ToolRail")
+        rail.setFixedWidth(TOOL_RAIL_WIDTH)
+        rail_layout = QVBoxLayout(rail)
+        rail_layout.setContentsMargins(8, 14, 8, 14)
+        rail_layout.setSpacing(10)
+        rail_layout.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+
+        contrast_btn = IconToolButton(
+            self.icons.get("contrast"),
+            tooltip=(
+                "Toggle contrast (0.5 / 1.0).\n"
+                "Used for intensity display only; does not affect analysis."
+            ),
+            parent=rail,
+        )
+        contrast_btn.clicked.connect(self.contrast_intensity_button_callback)
+        rail_layout.addWidget(contrast_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        self.contrast_intensity_slider = QSlider(Qt.Orientation.Vertical, rail)
+        self.contrast_intensity_slider.setRange(1, 100)
+        self.contrast_intensity_slider.setValue(100)
+        self.contrast_intensity_slider.setFixedSize(24, 140)
+        self.contrast_intensity_slider.setMaximumSize(24, 140)
+        self.contrast_intensity_slider.valueChanged.connect(
+            self.contrast_intensity_slider_callback
+        )
+        rail_layout.addWidget(
+            self.contrast_intensity_slider, alignment=Qt.AlignmentFlag.AlignHCenter
+        )
+
+        rail_layout.addSpacing(4)
+        rail_layout.addWidget(
+            self._make_rail_divider(rail), alignment=Qt.AlignmentFlag.AlignHCenter
+        )
+        rail_layout.addSpacing(4)
+
+        self.compute_angle_button = IconToolButton(
+            self.icons.get("square", active_color=TEXT_ON_ACCENT),
+            tooltip=(
+                "Measure segment angle and length:\n"
+                "Left-click start and end points on the intensity image."
+            ),
+            parent=rail,
+            checkable=True,
+        )
+        self.compute_angle_button.clicked.connect(self.compute_angle)
+        rail_layout.addWidget(
+            self.compute_angle_button, alignment=Qt.AlignmentFlag.AlignHCenter
+        )
+
+        px_lbl = QLabel("px (nm)", rail)
+        px_lbl.setObjectName("MutedLabel")
+        px_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        rail_layout.addWidget(px_lbl)
+
+        self.pixel_size_spin = QSpinBox(rail)
+        self.pixel_size_spin.setRange(0, 10000)
+        self.pixel_size_spin.setValue(0)
+        self.pixel_size_spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.pixel_size_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.pixel_size_spin.setFixedWidth(46)
+        self.pixel_size_spin.setToolTip("Pixel size in nanometers (0 = pixels only)")
+        rail_layout.addWidget(
+            self.pixel_size_spin, alignment=Qt.AlignmentFlag.AlignHCenter
+        )
+        rail_layout.addStretch(1)
+        body.addWidget(rail)
+        outer.addLayout(body, stretch=1)
+
+        # Bottom control bar
+        bar = QFrame(tab)
+        bar.setObjectName("ControlBar")
+        bar_layout = QHBoxLayout(bar)
+        bar_layout.setContentsMargins(16, 10, 16, 10)
+        bar_layout.setSpacing(14)
+
+        self.filename_label = QLabel("No file loaded", bar)
+        self.filename_label.setToolTip("Name of the stack currently loaded")
+        self.filename_label.setStyleSheet("font-weight: 700; background: transparent;")
+        bar_layout.addWidget(self.filename_label, stretch=1)
+
+        stack_lbl = QLabel("Stack Slice:", bar)
+        stack_lbl.setObjectName("MutedLabel")
+        bar_layout.addWidget(stack_lbl)
+
+        self.stack_slider = QSlider(Qt.Orientation.Horizontal, bar)
+        self.stack_slider.setRange(0, 18)
+        self.stack_slider.setValue(0)
+        self.stack_slider.setFixedSize(180, 24)
+        self.stack_slider.setMaximumSize(180, 24)
+        self.stack_slider.setEnabled(False)
+        self.stack_slider.setToolTip(
+            "Leftmost position (T) shows total intensity; drag to inspect individual slices"
+        )
+        self.stack_slider.valueChanged.connect(self.stack_slider_callback)
+        bar_layout.addWidget(self.stack_slider)
+
+        self.stack_slider_label = QLabel("T", bar)
+        self.stack_slider_label.setFixedWidth(36)
+        self.stack_slider_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.stack_slider_label.setStyleSheet(
+            f"color: {ORANGE[0]}; font-weight: 700; background: transparent;"
+        )
+        bar_layout.addWidget(self.stack_slider_label)
+        outer.addWidget(bar)
+        return tab
+
+    def _build_thresholding_tab(self, background: Optional[np.ndarray]) -> QWidget:
+        tab = QWidget(self)
+        outer = QVBoxLayout(tab)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+
+        self.thrsh_fig = Figure(facecolor=get_palette(self.theme_mode).plot_bg)
+        self.thrsh_axis = self.thrsh_fig.add_axes([0, 0, 1, 1])
+        self.thrsh_axis.set_axis_off()
+        self.thrsh_canvas_widget = PyPOLARCanvasWidget(
+            self.thrsh_fig, parent=tab, tab_title="Thresholding / Mask"
+        )
+        self._render_empty_canvas(
+            self.thrsh_axis, self.thrsh_fig, self.thrsh_canvas_widget
+        )
+        self._bind_roi_canvas_events(self.thrsh_canvas_widget, self.thrsh_axis)
+        body.addWidget(self.thrsh_canvas_widget, stretch=1)
+
+        # Right tool rail
+        rail = QFrame(tab)
+        rail.setObjectName("ToolRail")
+        rail.setFixedWidth(TOOL_RAIL_WIDTH)
+        rail_layout = QVBoxLayout(rail)
+        rail_layout.setContentsMargins(8, 14, 8, 14)
+        rail_layout.setSpacing(8)
+        rail_layout.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+
+        contrast_btn = IconToolButton(
+            self.icons.get("contrast"),
+            tooltip="Toggle contrast (0.5 / 1.0) on thresholded display",
+            parent=rail,
+        )
+        contrast_btn.clicked.connect(self.contrast_thrsh_button_callback)
+        rail_layout.addWidget(contrast_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        self.contrast_thrsh_slider = QSlider(Qt.Orientation.Vertical, rail)
+        self.contrast_thrsh_slider.setRange(1, 100)
+        self.contrast_thrsh_slider.setValue(100)
+        self.contrast_thrsh_slider.setFixedSize(24, 130)
+        self.contrast_thrsh_slider.setMaximumSize(24, 130)
+        self.contrast_thrsh_slider.valueChanged.connect(
+            self.contrast_thrsh_slider_callback
+        )
+        rail_layout.addWidget(
+            self.contrast_thrsh_slider, alignment=Qt.AlignmentFlag.AlignHCenter
+        )
+
+        rail_layout.addSpacing(2)
+        rail_layout.addWidget(
+            self._make_rail_divider(rail), alignment=Qt.AlignmentFlag.AlignHCenter
+        )
+        rail_layout.addSpacing(2)
+
+        cmap_btn = IconToolButton(
+            self.icons.get("colorize"),
+            tooltip="Toggle thresholding colormap ('hot' or 'gray')",
+            parent=rail,
+        )
+        cmap_btn.clicked.connect(self.change_colormap)
+        rail_layout.addWidget(cmap_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        self.no_background_button = IconToolButton(
+            self.icons.get("photo_fill", active_color=TEXT_ON_ACCENT),
+            tooltip="Toggle dark/black canvas background for visibility",
+            parent=rail,
+            checkable=True,
+        )
+        self.no_background_button.clicked.connect(self.no_background)
+        rail_layout.addWidget(
+            self.no_background_button, alignment=Qt.AlignmentFlag.AlignHCenter
+        )
+
+        rail_layout.addSpacing(2)
+        rail_layout.addWidget(
+            self._make_rail_divider(rail), alignment=Qt.AlignmentFlag.AlignHCenter
+        )
+        rail_layout.addSpacing(2)
+
+        export_btn = IconToolButton(
+            self.icons.get("open_in_new"),
+            tooltip="Export mask as .png (respects 'per ROI' when checked)",
+            parent=rail,
+        )
+        export_btn.clicked.connect(self.export_mask)
+        rail_layout.addWidget(export_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        self.edge_button = IconToolButton(
+            self.icons.get("multiline_chart", active_color="#FFFFFF"),
+            tooltip=(
+                "Detect edges of the thresholded image and compute orientations "
+                "relative to contours"
+            ),
+            parent=rail,
+            checkable=True,
+            variant="tool-blue",
+        )
+        self.edge_button.clicked.connect(self.edge_button_callback)
+        rail_layout.addWidget(
+            self.edge_button, alignment=Qt.AlignmentFlag.AlignHCenter
+        )
+        rail_layout.addStretch(1)
+        body.addWidget(rail)
+        outer.addLayout(body, stretch=1)
+
+        # Bottom control bar (collapsible histogram/filter drawer + always-on Ilow/Transparency)
+        bar = QFrame(tab)
+        bar.setObjectName("ControlBar")
+        bar_outer = QVBoxLayout(bar)
+        bar_outer.setContentsMargins(16, 2, 16, 6)
+        bar_outer.setSpacing(1)
+
+        # Collapsible drawer handle (wedge/triangle above the Ilow -- Transparency bar)
+        handle_row = QHBoxLayout()
+        handle_row.setContentsMargins(0, 0, 0, 0)
+        handle_row.addStretch(1)
+        self.hist_toggle_btn = QPushButton(bar)
+        self.hist_toggle_btn.setObjectName("HistogramToggle")
+        self.hist_toggle_btn.setIconSize(QSize(12, 12))
+        self.hist_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.hist_toggle_btn.clicked.connect(self.toggle_histogram_panel)
+        handle_row.addWidget(self.hist_toggle_btn)
+        handle_row.addStretch(1)
+        bar_outer.addLayout(handle_row)
+
+        # Row 1 (collapsible, default lowered/hidden): live intensity histogram + auto-threshold
+        self.thrsh_hist_panel = QWidget(bar)
+        self.thrsh_hist_panel.setObjectName("ThrshHistPanel")
+        self.thrsh_hist_panel.setStyleSheet(
+            "QWidget#ThrshHistPanel { background: transparent; }"
+        )
+        hist_row = QHBoxLayout(self.thrsh_hist_panel)
+        hist_row.setContentsMargins(0, 4, 0, 4)
+        hist_row.setSpacing(10)
+
+        self.thrsh_histogram = IntensityHistogramWidget(self.thrsh_hist_panel)
+        self.thrsh_histogram.threshold_changed.connect(
+            self._on_histogram_threshold_changed
+        )
+        hist_row.addWidget(self.thrsh_histogram, stretch=1)
+
+        auto_col = QVBoxLayout()
+        auto_col.setContentsMargins(0, 0, 0, 0)
+        auto_col.setSpacing(4)
+
+        meta_row = QHBoxLayout()
+        meta_row.setSpacing(8)
+        self.hist_log_check = QCheckBox("Log", self.thrsh_hist_panel)
+        self.hist_log_check.setChecked(True)
+        self.hist_log_check.setToolTip(
+            "Use logarithmic counts so faint signal tails remain visible"
+        )
+        self.hist_log_check.toggled.connect(self._refresh_threshold_histogram)
+        meta_row.addWidget(self.hist_log_check)
+
+        meta_row.addStretch(1)
+        self.kept_pixels_label = QLabel("\u2014", self.thrsh_hist_panel)
+        self.kept_pixels_label.setObjectName("MutedLabel")
+        self.kept_pixels_label.setToolTip(
+            "Percentage of pixels above the current Ilow threshold"
+        )
+        meta_row.addWidget(self.kept_pixels_label)
+        auto_col.addLayout(meta_row)
+
+        auto_btn_row = QHBoxLayout()
+        auto_btn_row.setSpacing(6)
+        self.auto_thrsh_combo = QComboBox(self.thrsh_hist_panel)
+        self.auto_thrsh_combo.setIconSize(QSize(18, 18))
+        filter_icon = self.icons.get("filter", size=18)
+        for label in ("None", *AUTO_THRESHOLD_METHODS):
+            self.auto_thrsh_combo.addItem(filter_icon, label)
+        self.auto_thrsh_combo.setCurrentText("None")
+        self.auto_thrsh_combo.setFixedWidth(156)
+        self.auto_thrsh_combo.setToolTip(
+            "Automatic thresholding algorithm (applied immediately on selection):\n"
+            "\u2022 None: manual Ilow thresholding\n"
+            "\u2022 Otsu: optimal bimodal separation\n"
+            "\u2022 Triangle: sparse bright filaments on dark background\n"
+            "\u2022 Li: minimum cross-entropy\n"
+            "\u2022 P75 / P85 / P90 / P95: intensity percentiles"
+        )
+        self.auto_thrsh_combo.activated.connect(self._on_auto_threshold_selected)
+        auto_btn_row.addWidget(self.auto_thrsh_combo)
+        auto_col.addLayout(auto_btn_row)
+
+        hist_row.addLayout(auto_col)
+        bar_outer.addWidget(self.thrsh_hist_panel)
+        self.set_histogram_panel_expanded(False)
+
+        # Row 2: Ilow slider + numeric entry + Transparency slider
+        bar_layout = QHBoxLayout()
+        bar_layout.setSpacing(12)
+
+        ilow_lbl = QLabel("Ilow:", bar)
+        ilow_lbl.setObjectName("MutedLabel")
+        bar_layout.addWidget(ilow_lbl)
+
+        self.ilow_slider = QSlider(Qt.Orientation.Horizontal, bar)
+        self.ilow_slider.setRange(0, 1000)
+        self.ilow_slider.setValue(0)
+        self.ilow_slider.setFixedSize(180, 24)
+        self.ilow_slider.setMaximumSize(180, 24)
+        self.ilow_slider.setToolTip("Intensity threshold below which pixels are masked")
+        self.ilow_slider.valueChanged.connect(self.ilow_slider_callback)
+        bar_layout.addWidget(self.ilow_slider)
+
+        self.ilow_input = QLineEdit("0", bar)
+        self.ilow_input.setFixedWidth(86)
+        self.ilow_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.ilow_input.setToolTip("Enter intensity threshold and press Enter")
+        self.ilow_input.returnPressed.connect(self.ilow2slider_callback)
+        bar_layout.addWidget(self.ilow_input)
+
+        bar_layout.addStretch(1)
+
+        trans_lbl = QLabel("Transparency:", bar)
+        trans_lbl.setObjectName("MutedLabel")
+        bar_layout.addWidget(trans_lbl)
+
+        self.transparency_slider = QSlider(Qt.Orientation.Horizontal, bar)
+        self.transparency_slider.setRange(0, 100)
+        self.transparency_slider.setValue(0)
+        self.transparency_slider.setFixedSize(150, 24)
+        self.transparency_slider.setMaximumSize(150, 24)
+        self.transparency_slider.setToolTip("Adjust visibility of below-threshold background pixels")
+        self.transparency_slider.valueChanged.connect(
+            self.transparency_slider_callback
+        )
+        bar_layout.addWidget(self.transparency_slider)
+
+        self.transparency_value_label = QLabel("0%", bar)
+        self.transparency_value_label.setFixedWidth(38)
+        self.transparency_value_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.transparency_value_label.setObjectName("MutedLabel")
+        bar_layout.addWidget(self.transparency_value_label)
+
+        bar_outer.addLayout(bar_layout)
+        outer.addWidget(bar)
+        return tab
+
+    def _build_scrollable_grid_tab(self) -> Tuple[QScrollArea, QGridLayout]:
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        container = QWidget(scroll)
+        grid = QGridLayout(container)
+        grid.setContentsMargins(20, 18, 20, 18)
+        grid.setHorizontalSpacing(18)
+        grid.setVerticalSpacing(18)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        scroll.setWidget(container)
+        return scroll, grid
+
+    def _build_options_tab(self) -> QWidget:
+        scroll, grid = self._build_scrollable_grid_tab()
+
+        # 1. Figures card
+        self.reset_tables_btn = IconToolButton(
+            self.icons.get("reset", size=18),
+            "Reset Tables — clear all selections in Figures, Variables, and Export tables",
+            variant="ghost-icon",
+            size=26,
+        )
+        self.reset_tables_btn.setIconSize(QSize(18, 18))
+        self.reset_tables_btn.clicked.connect(self.initialize_tables)
+        fig_card = CardFrame("Figures", header_widget=self.reset_tables_btn)
+        fig_grid = QGridLayout()
+        fig_grid.setHorizontalSpacing(20)
+        fig_grid.setVerticalSpacing(10)
+
+        lbl_show = QLabel("Show")
+        lbl_show.setObjectName("MutedLabel")
+        lbl_save = QLabel("Save")
+        lbl_save.setObjectName("MutedLabel")
+        fig_grid.addWidget(lbl_show, 0, 1, Qt.AlignmentFlag.AlignCenter)
+        fig_grid.addWidget(lbl_save, 0, 2, Qt.AlignmentFlag.AlignCenter)
+
+        fig_labels = ("Composite", "Sticks", "Histogram", "Intensity")
+        self.show_checks: List[QCheckBox] = []
+        self.save_checks: List[QCheckBox] = []
+        for idx, name in enumerate(fig_labels, start=1):
+            fig_grid.addWidget(QLabel(name), idx, 0)
+            cb_show = QCheckBox()
+            cb_save = QCheckBox()
+            cb_save.stateChanged.connect(self.click_save_output)
+            fig_grid.addWidget(cb_show, idx, 1, Qt.AlignmentFlag.AlignCenter)
+            fig_grid.addWidget(cb_save, idx, 2, Qt.AlignmentFlag.AlignCenter)
+            self.show_checks.append(cb_show)
+            self.save_checks.append(cb_save)
+        fig_grid.setColumnStretch(0, 1)
+        fig_card.body_layout.addLayout(fig_grid)
+        fig_card.body_layout.addStretch(1)
+        grid.addWidget(fig_card, 0, 0)
+
+        # 2. Variables card (dynamically populated per method)
+        self.variable_bounds_switch = ToggleSwitch()
+        self.variable_bounds_switch.setToolTip("Unlock custom Min / Max bounds for variables")
+        self.variable_bounds_switch.toggled.connect(self._on_variable_bounds_toggled)
+        self.variables_card = CardFrame(
+            "Variables", header_widget=self.variable_bounds_switch
+        )
+        self.variable_grid = QGridLayout()
+        self.variable_grid.setHorizontalSpacing(12)
+        self.variable_grid.setVerticalSpacing(8)
+        self.variables_card.body_layout.addLayout(self.variable_grid)
+        self.variables_card.body_layout.addStretch(1)
+        grid.addWidget(self.variables_card, 0, 1)
+
+        # 3. Preferences card
+        pref_card = CardFrame("Preferences")
+        self.add_axes_checkbox = QCheckBox("Axes on figures")
+        self.add_axes_checkbox.setChecked(True)
+        self.add_axes_checkbox.toggled.connect(self.add_axes_on_all_figures)
+        pref_card.body_layout.addWidget(self.add_axes_checkbox)
+
+        self.colorbar_checkbox = QCheckBox("Colorbar on figures")
+        self.colorbar_checkbox.setChecked(True)
+        self.colorbar_checkbox.toggled.connect(self.colorbar_on_all_figures)
+        pref_card.body_layout.addWidget(self.colorbar_checkbox)
+
+        self.colorblind_checkbox = QCheckBox("Colorblind-friendly palettes")
+        self.colorblind_checkbox.toggled.connect(self.colorblind_on_all_figures)
+        pref_card.body_layout.addWidget(self.colorblind_checkbox)
+
+        self.link_figures_checkbox = QCheckBox("Link zoom / pan across figures")
+        self.link_figures_checkbox.setChecked(True)
+        self.link_figures_checkbox.setToolTip(
+            "Synchronize zoom and pan across Intensity, Composite, and Sticks figures for the same stack"
+        )
+        self.link_figures_checkbox.toggled.connect(self.figure_links.set_enabled)
+        pref_card.body_layout.addWidget(self.link_figures_checkbox)
+
+        self.dock_results_checkbox = QCheckBox("Dock results in Results tab")
+        self.dock_results_checkbox.setChecked(False)
+        self.dock_results_checkbox.setToolTip(
+            "Display per-ROI and per-stack summary statistics inside a Results tab"
+        )
+        self.dock_results_checkbox.toggled.connect(self._sync_results_tab)
+        pref_card.body_layout.addWidget(self.dock_results_checkbox)
+
+        self.dock_figures_checkbox = QCheckBox("Dock output figures in Figures tab")
+        self.dock_figures_checkbox.setChecked(False)
+        self.dock_figures_checkbox.setToolTip(
+            "Display generated output figures inside the main window's Figures tab instead of separate windows"
+        )
+        self.dock_figures_checkbox.toggled.connect(self._sync_figures_tab)
+        pref_card.body_layout.addWidget(self.dock_figures_checkbox)
+
+        pref_form = QFormLayout()
+        pref_form.setSpacing(10)
+        self.stick_x_spin = QSpinBox()
+        self.stick_x_spin.setRange(1, 20)
+        self.stick_x_spin.setValue(1)
+        self.stick_x_spin.setToolTip("Horizontal pixel spacing between sticks")
+        self.stick_x_spin.valueChanged.connect(self.pixelsperstick_spinbox_callback)
+
+        self.stick_y_spin = QSpinBox()
+        self.stick_y_spin.setRange(1, 20)
+        self.stick_y_spin.setValue(1)
+        self.stick_y_spin.setToolTip("Vertical pixel spacing between sticks")
+        self.stick_y_spin.valueChanged.connect(self.pixelsperstick_spinbox_callback)
+
+        self.histo_nbins_spin = QSpinBox()
+        self.histo_nbins_spin.setRange(10, 90)
+        self.histo_nbins_spin.setSingleStep(5)
+        self.histo_nbins_spin.setValue(60)
+        self.histo_nbins_spin.setToolTip("Number of bins used in histograms")
+        self.histo_nbins_spin.valueChanged.connect(self.update_histogram_bins)
+
+        pref_form.addRow("Pixels per stick (horizontal):", self.stick_x_spin)
+        pref_form.addRow("Pixels per stick (vertical):", self.stick_y_spin)
+        pref_form.addRow("Histogram bins:", self.histo_nbins_spin)
+        pref_form.setLabelAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+        pref_labels = [
+            pref_form.itemAt(r, QFormLayout.ItemRole.LabelRole).widget()
+            for r in range(pref_form.rowCount())
+            if pref_form.itemAt(r, QFormLayout.ItemRole.LabelRole) is not None
+        ]
+        if pref_labels:
+            max_w = max(lbl.sizeHint().width() for lbl in pref_labels) + 4
+            for lbl in pref_labels:
+                lbl.setFixedWidth(max_w)
+        pref_card.body_layout.addLayout(pref_form)
+        pref_card.body_layout.addStretch(1)
+        grid.addWidget(pref_card, 1, 0, 2, 1)
+
+        # 4. Export card
+        self.per_roi_check = QCheckBox("Per ROI")
+        self.per_roi_check.setToolTip(
+            "Show and save data and histograms separately for each selected ROI"
+        )
+        self.per_roi_check.toggled.connect(self.per_roi_callback)
+        export_card = CardFrame("Export", header_widget=self.per_roi_check)
+        export_form = QFormLayout()
+        export_form.setSpacing(10)
+
+        self.figure_ext_combo = QComboBox()
+        self.figure_ext_combo.addItems(
+            [".pdf", ".png", ".jpeg", ".tif", ".tif (ImageJ)", ".pyfig"]
+        )
+        self.figure_ext_combo.setEnabled(False)
+        self.figure_ext_combo.setToolTip("File format for saved figures")
+        export_form.addRow("Figure format:", self.figure_ext_combo)
+        export_card.body_layout.addLayout(export_form)
+
+        ext_labels = (
+            "Data (.csv)",
+            "Data (.mat)",
+            "Mean values (.xlsx)",
+            "Movie (.gif)",
+        )
+        self.extension_checks: List[QCheckBox] = []
+        ext_grid = QGridLayout()
+        ext_grid.setVerticalSpacing(8)
+        for idx, text in enumerate(ext_labels):
+            cb = QCheckBox(text)
+            ext_grid.addWidget(cb, idx // 2, idx % 2)
+            self.extension_checks.append(cb)
+        export_card.body_layout.addLayout(ext_grid)
+        export_card.body_layout.addStretch(1)
+        grid.addWidget(export_card, 1, 1)
+
+        # 5. Tools card
+        tools_card = CardFrame("Tools")
+        tools_grid = QGridLayout()
+        tools_grid.setHorizontalSpacing(8)
+        tools_grid.setVerticalSpacing(8)
+        tools_grid.setColumnStretch(0, 1)
+        tools_grid.setColumnStretch(1, 1)
+
+        fit_btn = QPushButton("Individual Fit")
+        fit_btn.setIcon(self.icons.get("query_stats", size=18))
+        fit_btn.setProperty("variant", "card-action")
+        fit_btn.setToolTip(
+            "Inspect single-pixel modulation fit by clicking on a Rho Composite figure"
+        )
+        fit_btn.clicked.connect(self.show_individual_fit_callback)
+
+        merge_btn = QPushButton("Merge Data")
+        merge_btn.setIcon(self.icons.get("merge", size=18))
+        merge_btn.setProperty("variant", "card-action")
+        merge_btn.setToolTip(
+            "Concatenate .mat or .csv data files in a folder and optionally plot histograms"
+        )
+        merge_btn.clicked.connect(self.merge_histos)
+
+        palette_btn = QPushButton("Colorbars...")
+        palette_btn.setIcon(self.icons.get("palette", size=18))
+        palette_btn.setProperty("variant", "card-action")
+        palette_btn.setToolTip(
+            "Open the Colorbar Generator window to customize and export PyPOLAR colorbars"
+        )
+        palette_btn.clicked.connect(self.open_colorbar_generator)
+
+        save_preset_btn = QPushButton("Save Parameters...")
+        save_preset_btn.setIcon(self.icons.get("save", size=18))
+        save_preset_btn.setProperty("variant", "card-action")
+        save_preset_btn.setToolTip(
+            "Save current analysis parameters (method, dark, binning, calibration, threshold, exports) to JSON"
+        )
+        save_preset_btn.clicked.connect(self.save_preset_dialog)
+
+        load_preset_btn = QPushButton("Load Parameters...")
+        load_preset_btn.setIcon(self.icons.get("folder_open", size=18))
+        load_preset_btn.setProperty("variant", "card-action")
+        load_preset_btn.setToolTip("Load saved JSON analysis parameters")
+        load_preset_btn.clicked.connect(self.load_preset_dialog)
+
+        tools_divider = QFrame()
+        tools_divider.setObjectName("CardDivider")
+        tools_divider.setFrameShape(QFrame.Shape.HLine)
+
+        tools_grid.addWidget(fit_btn, 0, 0)
+        tools_grid.addWidget(merge_btn, 0, 1)
+        tools_grid.addWidget(palette_btn, 1, 0)
+        tools_grid.addWidget(tools_divider, 2, 0, 1, 2)
+        tools_grid.addWidget(save_preset_btn, 3, 0)
+        tools_grid.addWidget(load_preset_btn, 3, 1)
+        tools_card.body_layout.addLayout(tools_grid)
+        tools_card.body_layout.addStretch(1)
+
+        grid.addWidget(tools_card, 2, 1)
+        grid.setRowStretch(3, 1)
+        return scroll
+
+    def _build_advanced_tab(self) -> QWidget:
+        scroll, grid = self._build_scrollable_grid_tab()
+
+        # (0, 0) Dark
+        self.dark_switch = ToggleSwitch()
+        self.dark_switch.setToolTip("Enable manual dark background override")
+        self.dark_switch.toggled.connect(self.dark_switch_callback)
+        dark_card = CardFrame("Dark Background", header_widget=self.dark_switch)
+        dark_form = QFormLayout()
+        dark_form.setSpacing(10)
+        self.dark_input = QLineEdit("0")
+        self.dark_input.setEnabled(False)
+        self.dark_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.dark_input.setMaximumWidth(174)
+        self.dark_input.setToolTip(
+            "For 1PF, use a dark value greater than 480; 0 corresponds to raw images"
+        )
+        self.dark_input.returnPressed.connect(self.intensity_callback)
+        self.dark_input.textChanged.connect(lambda _t: self._refresh_status_hud())
+        dark_form.addRow("Used dark value:", self.dark_input)
+        dark_card.body_layout.addLayout(dark_form)
+        self.calculated_dark_label = QLabel("Calculated dark value = 0")
+        self.calculated_dark_label.setObjectName("MutedLabel")
+        dark_card.body_layout.addWidget(self.calculated_dark_label)
+        dark_card.body_layout.addStretch(1)
+        grid.addWidget(dark_card, 0, 0)
+
+        # (0, 1) Binning
+        bin_card = CardFrame("Spatial Binning")
+        bin_form = QFormLayout()
+        bin_form.setSpacing(10)
+        self.bin_w_spin = QSpinBox()
+        self.bin_w_spin.setRange(1, 20)
+        self.bin_w_spin.setValue(1)
+        self.bin_w_spin.valueChanged.connect(self.intensity_callback)
+        self.bin_h_spin = QSpinBox()
+        self.bin_h_spin.setRange(1, 20)
+        self.bin_h_spin.setValue(1)
+        self.bin_h_spin.valueChanged.connect(self.intensity_callback)
+        bin_form.addRow("Bin width (px):", self.bin_w_spin)
+        bin_form.addRow("Bin height (px):", self.bin_h_spin)
+        bin_card.body_layout.addLayout(bin_form)
+        bin_card.body_layout.addStretch(1)
+        grid.addWidget(bin_card, 0, 1)
+
+        # (1, 0) Polarization
+        self.offset_switch = ToggleSwitch()
+        self.offset_switch.setToolTip("Unlock manual polarization offset angle")
+        self.offset_switch.toggled.connect(self.offset_angle_switch_callback)
+        polar_card = CardFrame("Polarization", header_widget=self.offset_switch)
+        polar_form = QFormLayout()
+        polar_form.setSpacing(10)
+        self.offset_angle_spin = QDoubleSpinBox()
+        self.offset_angle_spin.setRange(-360.0, 360.0)
+        self.offset_angle_spin.setDecimals(2)
+        self.offset_angle_spin.setValue(0.0)
+        self.offset_angle_spin.setEnabled(False)
+        self.offset_angle_spin.valueChanged.connect(lambda _v: self._refresh_status_hud())
+        polar_form.addRow("Offset angle (\u00B0):", self.offset_angle_spin)
+        polar_card.body_layout.addLayout(polar_form)
+
+        self.polarization_button = QPushButton("Direction: Clockwise")
+        self.polarization_button.setIcon(self.icons.get("clockwise", size=18))
+        self.polarization_button.setToolTip("Toggle incident polarization rotation direction")
+        self.polarization_button.clicked.connect(self.change_polarization_direction)
+        polar_card.body_layout.addWidget(self.polarization_button)
+        polar_card.body_layout.addStretch(1)
+        grid.addWidget(polar_card, 1, 0)
+
+        # (1, 1) Rotation
+        rot_card = CardFrame("Rotation & Reference")
+        rot_form = QFormLayout()
+        rot_form.setSpacing(10)
+
+        self.stick_rotation_spin = QDoubleSpinBox()
+        self.stick_rotation_spin.setRange(-360.0, 360.0)
+        self.stick_rotation_spin.setDecimals(1)
+        self.stick_rotation_spin.setToolTip(
+            "Positive = counter-clockwise, negative = clockwise"
+        )
+        self.stick_rotation_spin.editingFinished.connect(self.rotation_callback)
+
+        self.figure_rotation_spin = QDoubleSpinBox()
+        self.figure_rotation_spin.setRange(-360.0, 360.0)
+        self.figure_rotation_spin.setDecimals(1)
+        self.figure_rotation_spin.setToolTip(
+            "Rotate displayed figures (positive = counter-clockwise)"
+        )
+        self.figure_rotation_spin.editingFinished.connect(self.rotation1_callback)
+
+        self.reference_angle_spin = QDoubleSpinBox()
+        self.reference_angle_spin.setRange(-360.0, 360.0)
+        self.reference_angle_spin.setDecimals(1)
+        self.reference_angle_spin.setToolTip(
+            "Normalize \u03C1 relative to this angle (in rotated figure coordinates)"
+        )
+        self.reference_angle_spin.editingFinished.connect(self.rotation_callback)
+
+        rot_form.addRow("Stick (\u00B0):", self.stick_rotation_spin)
+        rot_form.addRow("Figure (\u00B0):", self.figure_rotation_spin)
+        rot_form.addRow("Reference (\u00B0):", self.reference_angle_spin)
+        rot_card.body_layout.addLayout(rot_form)
+        rot_card.body_layout.addStretch(1)
+        grid.addWidget(rot_card, 1, 1)
+
+        # (2, 0) Disk cone / Calibration data
+        self.calib_card = CardFrame("Disk Cone / Calibration Data")
+        calib_row = QHBoxLayout()
+        calib_row.setSpacing(8)
+        self.calib_combo = QComboBox()
+        self.calib_combo.setToolTip("Select disk cone or calibration matrix")
+        self.calib_combo.activated.connect(self._on_calib_activated)
+        calib_row.addWidget(self.calib_combo, stretch=1)
+
+        self.view_disk_btn = IconToolButton(
+            self.icons.get("photo"),
+            tooltip="Display the selected 1PF disk cone maps",
+            size=34,
+        )
+        self.view_disk_btn.clicked.connect(self.diskcone_display)
+        calib_row.addWidget(self.view_disk_btn)
+
+        self.wizard_btn = IconToolButton(
+            self.icons.get("construction"),
+            tooltip="Expert: launch 1PF disk-cone calibration procedure",
+            size=34,
+        )
+        self.wizard_btn.clicked.connect(self.calibration_procedure_callback)
+        calib_row.addWidget(self.wizard_btn)
+
+        self.edit_calib_matrix_btn = IconToolButton(
+            self.icons.get("matrix"),
+            tooltip="View, edit, load, or export the 4POLAR calibration matrix",
+            size=34,
+        )
+        self.edit_calib_matrix_btn.clicked.connect(self.open_4polar_matrix_dialog)
+        self.edit_calib_matrix_btn.setVisible(False)
+        calib_row.addWidget(self.edit_calib_matrix_btn)
+        self.calib_card.body_layout.addLayout(calib_row)
+
+        self.calib_name_box = QLineEdit()
+        self.calib_name_box.setReadOnly(True)
+        self.calib_name_box.setToolTip("Active calibration dataset name")
+        self.calib_card.body_layout.addWidget(self.calib_name_box)
+
+        self.polar4_form = QFormLayout()
+        self.polar4_label = QLabel("4POLAR order:")
+        self.polar_combo = QComboBox()
+        self.polar_combo.addItems(list(self.dict_polar.keys()))
+        self.polar_combo.setEnabled(False)
+        self.polar_combo.setToolTip(
+            "4POLAR quadrant polarization order (UL, UR, LR, LL)"
+        )
+        self.polar_combo.currentTextChanged.connect(self.polar_dropdown_callback)
+        self.polar4_form.addRow(self.polar4_label, self.polar_combo)
+        self.calib_card.body_layout.addLayout(self.polar4_form)
+        self.calib_card.body_layout.addStretch(1)
+        grid.addWidget(self.calib_card, 2, 0)
+
+        # (2, 1) Intensity removal
+        rem_card = CardFrame("Background Intensity Removal")
+        rem_form = QFormLayout()
+        rem_form.setSpacing(10)
+        self.noise_w_spin = QSpinBox()
+        self.noise_w_spin.setRange(3, 19)
+        self.noise_w_spin.setSingleStep(2)
+        self.noise_w_spin.setValue(3)
+
+        self.noise_h_spin = QSpinBox()
+        self.noise_h_spin.setRange(3, 19)
+        self.noise_h_spin.setSingleStep(2)
+        self.noise_h_spin.setValue(3)
+
+        self.noise_factor_spin = QDoubleSpinBox()
+        self.noise_factor_spin.setRange(0.0, 1.0)
+        self.noise_factor_spin.setSingleStep(0.1)
+        self.noise_factor_spin.setDecimals(2)
+        self.noise_factor_spin.setValue(1.0)
+        self.noise_factor_spin.setToolTip(
+            "Fraction of sampled background mean intensity to subtract (0 to 1)"
+        )
+
+        rem_form.addRow("Sample bin width:", self.noise_w_spin)
+        rem_form.addRow("Sample bin height:", self.noise_h_spin)
+        rem_form.addRow("Subtraction factor:", self.noise_factor_spin)
+        rem_card.body_layout.addLayout(rem_form)
+
+        pick_btn = QPushButton("Pick Center on Intensity Image")
+        pick_btn.setIcon(self.icons.get("removal", size=18))
+        pick_btn.setToolTip(
+            "Click then select a background region on the Intensity image"
+        )
+        pick_btn.clicked.connect(
+            lambda: self.click_callback(
+                self.intensity_axis,
+                self.intensity_canvas_widget.canvas,
+                "click background",
+            )
+        )
+        rem_card.body_layout.addWidget(pick_btn)
+
+        self.intensity_removal_label = QLabel("Removed intensity value = 0")
+        self.intensity_removal_label.setObjectName("MutedLabel")
+        rem_card.body_layout.addWidget(self.intensity_removal_label)
+        rem_card.body_layout.addStretch(1)
+        grid.addWidget(rem_card, 2, 1)
+
+        # Align form labels vertically across stacked cards in each column
+        for column_forms in (
+            (dark_form, polar_form, self.polar4_form),
+            (bin_form, rot_form, rem_form),
+        ):
+            col_labels: List[QLabel] = []
+            for form in column_forms:
+                form.setLabelAlignment(
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+                )
+                for row in range(form.rowCount()):
+                    item = form.itemAt(row, QFormLayout.ItemRole.LabelRole)
+                    if item is not None and isinstance(item.widget(), QLabel):
+                        col_labels.append(item.widget())
+            if col_labels:
+                max_w = max(lbl.sizeHint().width() for lbl in col_labels) + 4
+                for lbl in col_labels:
+                    lbl.setFixedWidth(max_w)
+
+        grid.setRowStretch(3, 1)
+        return scroll
+
+    def _build_about_tab(self) -> QWidget:
+        tab = QWidget(self)
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(16)
+
+        hero = CardFrame(f"PyPOLAR  v{self.__version__}  ({self.__version_date__})")
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+        links = (
+            ("web", "Website", lambda _checked=False: open_web(URL_FRESNEL)),
+            ("mail", "Report Bug", lambda _checked=False: send_bug_report_email()),
+            ("GitHub", "GitHub", lambda _checked=False: open_web(URL_GITHUB)),
+            ("pdf", "PDF Guide", lambda _checked=False: open_pdf_guide()),
+            ("contact_support", "Wiki", lambda _checked=False: open_web(URL_WIKI)),
+            (
+                "download",
+                "Check for Updates",
+                lambda _checked=False: show_update_dialog(self),
+            ),
+        )
+        for icon_key, label, handler in links:
+            btn = QPushButton(label)
+            btn.setIcon(self.icons.get(icon_key, size=18))
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(handler)
+            btn_row.addWidget(btn)
+        btn_row.addStretch(1)
+        hero.body_layout.addLayout(btn_row)
+        layout.addWidget(hero)
+
+        credits_box = QPlainTextEdit(tab)
+        credits_box.setReadOnly(True)
+        credits_box.setPlainText(
+            "Based on code originally developed by Sophie Brasselet "
+            "(Institut Fresnel, CNRS).\n\n"
+            "Developers:\n"
+            f"\u2022 Cristel Chandre (Institut de Math\u00E9matiques de Marseille, CNRS): {CONTACT_EMAIL}\n"
+            "\u2022 Manos Mavrakis (Institut Fresnel, CNRS): manos.mavrakis@cnrs.fr\n"
+            "\u2022 Sophie Brasselet (Institut Fresnel, CNRS): sophie.brasselet@fresnel.fr\n\n"
+            "Technical Stack:\n"
+            "Built with Python using PySide6 (Qt 6), NumPy, SciPy, OpenCV, scikit-image, "
+            "Matplotlib, Pillow, tifffile, roifile, openpyxl, colorcet, joblib, "
+            "requests, and packaging.\n"
+            "UI assets include Google Material Design icons and the Nunito typeface.\n\n"
+            "License:\n"
+            "BSD 2-Clause License\n"
+            "Copyright (c) 2021\u20132026, Cristel Chandre. All rights reserved."
+        )
+        layout.addWidget(credits_box, stretch=1)
+        return tab
+
+    # ------------------------------------------------------------------
+    # Startup, state helpers, and parameter builders
+    # ------------------------------------------------------------------
+
+    def startup(self) -> None:
+        self.method_combo.blockSignals(True)
+        self.method_combo.setCurrentText("1PF")
+        self.method_combo.blockSignals(False)
+
+        self.define_variable_table("1PF")
+        self.CD = Calibration("1PF", interactive=False)
+        labels = self.CD.list("1PF")
+        self.calib_combo.clear()
+        self.calib_combo.addItems(labels)
+        self.calib_combo.setCurrentIndex(0)
+        self._update_calib_name_display()
+        self.polar_combo.setCurrentText("UL90-UR0-LR135-LL45")
+        self._update_calibration_card("1PF")
+        self.thrsh_colormap = "hot"
+        self.tabs.setCurrentIndex(0)
+        self.removed_intensity = 0.0
+        self._restore_settings()
+
+    def _apply_method_silently(self, method: str) -> None:
+        """Select ``method`` during startup restoration without modal dialogs."""
+        self.method_combo.blockSignals(True)
+        self.method_combo.setCurrentText(method)
+        self.method_combo.blockSignals(False)
+        self.define_variable_table(method)
+        self.CD = Calibration(method, interactive=False)
+        labels = self.CD.list(method)
+        self.calib_combo.blockSignals(True)
+        self.calib_combo.clear()
+        self.calib_combo.addItems(labels)
+        self.calib_combo.setCurrentIndex(0)
+        self.calib_combo.blockSignals(False)
+        self._update_calib_name_display()
+        self._update_calibration_card(method)
+        self._update_status_bar()
+
+    def _restore_settings(self) -> None:
+        settings = self.settings_store.load()
+        self.resize(settings.window_width, settings.window_height)
+        if settings.window_x is not None and settings.window_y is not None:
+            self.move(settings.window_x, settings.window_y)
+
+        if settings.last_dir and Path(settings.last_dir).is_dir():
+            self.last_opened_dir = Path(settings.last_dir)
+
+        if settings.method != self.method_combo.currentText():
+            self._apply_method_silently(settings.method)
+
+        self.pixel_size_spin.setValue(settings.pixel_size)
+
+        for cb, checked in zip(self.show_checks, settings.show_figures):
+            cb.setChecked(checked)
+        for cb, checked in zip(self.save_checks, settings.save_figures):
+            cb.setChecked(checked)
+        self.figure_ext_combo.setCurrentText(settings.figure_extension)
+        self.click_save_output()
+
+        for cb, checked in zip(self.extension_checks, settings.export_extensions):
+            cb.setChecked(checked)
+        self.per_roi_check.setChecked(settings.per_roi)
+
+        self.add_axes_checkbox.setChecked(settings.show_axes)
+        self.colorbar_checkbox.setChecked(settings.show_colorbar)
+        self.colorblind_checkbox.setChecked(settings.colorblind)
+        self.link_figures_checkbox.setChecked(settings.link_figures)
+        self.figure_links.set_enabled(settings.link_figures)
+        self.dock_results_checkbox.setChecked(settings.dock_results)
+        self._sync_results_tab(settings.dock_results)
+        self.dock_figures_checkbox.setChecked(settings.dock_figures)
+        self._sync_figures_tab(settings.dock_figures)
+        self.stick_x_spin.setValue(settings.stick_x)
+        self.stick_y_spin.setValue(settings.stick_y)
+        self.histo_nbins_spin.setValue(settings.histo_nbins)
+        self.auto_thrsh_combo.blockSignals(True)
+        self.auto_thrsh_combo.setCurrentText("None")
+        self.auto_thrsh_combo.blockSignals(False)
+        self.hist_log_check.setChecked(settings.hist_log_scale)
+        self.set_roi_shape("Polygon / Freeform")
+        self.set_theme_mode(settings.theme_mode)
+
+        self.recent_paths = prune_missing_paths(settings.recent_paths)
+        rebuild_recent_menu(self, self.recent_paths)
+        self._refresh_status_hud()
+
+    def _save_settings(self) -> None:
+        settings = AppSettings(
+            window_width=self.width(),
+            window_height=self.height(),
+            window_x=self.x(),
+            window_y=self.y(),
+            last_dir=str(self.initial_dir()),
+            method=self.method_combo.currentText(),
+            pixel_size=int(self.pixel_size_spin.value()),
+            show_figures=tuple(cb.isChecked() for cb in self.show_checks),  # type: ignore[arg-type]
+            save_figures=tuple(cb.isChecked() for cb in self.save_checks),  # type: ignore[arg-type]
+            figure_extension=self.figure_ext_combo.currentText(),
+            export_extensions=tuple(cb.isChecked() for cb in self.extension_checks),  # type: ignore[arg-type]
+            per_roi=self.per_roi_check.isChecked(),
+            show_axes=self.add_axes_checkbox.isChecked(),
+            show_colorbar=self.colorbar_checkbox.isChecked(),
+            colorblind=self.colorblind_checkbox.isChecked(),
+            link_figures=self.link_figures_checkbox.isChecked(),
+            dock_results=self.dock_results_checkbox.isChecked(),
+            dock_figures=self.dock_figures_checkbox.isChecked(),
+            stick_x=int(self.stick_x_spin.value()),
+            stick_y=int(self.stick_y_spin.value()),
+            histo_nbins=int(self.histo_nbins_spin.value()),
+            auto_threshold_method=self.auto_thrsh_combo.currentText(),
+            hist_log_scale=self.hist_log_check.isChecked(),
+            roi_shape=self.roi_shape,
+            theme_mode=self.theme_mode,
+            recent_paths=list(self.recent_paths),
+        )
+        self.settings_store.save(settings)
+
+    def _record_recent_path(self, path: Path) -> None:
+        self.recent_paths = update_recent_paths(self.recent_paths, path)
+        rebuild_recent_menu(self, self.recent_paths)
+        self.settings_store.save_recent_paths(self.recent_paths)
+
+    def open_recent_path(self, path: Path) -> None:
+        """Open a file or folder selected from ``File → Open Recent``."""
+        if not path.exists():
+            self.recent_paths = prune_missing_paths(self.recent_paths)
+            rebuild_recent_menu(self, self.recent_paths)
+            self.settings_store.save_recent_paths(self.recent_paths)
+            prompt_action(
+                self,
+                f"'{path.name}' no longer exists and was removed from Recent Files.",
+                ("OK",),
+                pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
+            )
+            return
+        self.handle_dropped_paths([path])
+
+    def clear_recent_paths(self) -> None:
+        """Clear the ``File → Open Recent`` list."""
+        self.recent_paths = []
+        rebuild_recent_menu(self, self.recent_paths)
+        self.settings_store.save_recent_paths(self.recent_paths)
+
+    def initial_dir(self) -> Path:
+        if hasattr(self, "stack"):
+            return self.stack.folder
+        return self.last_opened_dir
+
+    def set_theme_mode(self, mode: str) -> None:
+        """Switch live between ``'dark'`` and ``'light'`` PyPOLAR themes."""
+        normalized = normalize_theme_mode(mode)
+        self.theme_mode = normalized
+        app = QApplication.instance()
+        if app is not None:
+            apply_theme(app, font_family=self._font_family, theme_mode=normalized)
+
+        p = get_palette(normalized)
+        if hasattr(self, "_dark_theme_action"):
+            self._dark_theme_action.setChecked(normalized == "dark")
+        if hasattr(self, "_light_theme_action"):
+            self._light_theme_action.setChecked(normalized == "light")
+        self._update_theme_toggle_button()
+
+        if hasattr(self, "intensity_fig") and hasattr(self, "thrsh_fig"):
+            if not hasattr(self, "stack"):
+                self._render_empty_canvas(
+                    self.intensity_axis,
+                    self.intensity_fig,
+                    self.intensity_canvas_widget,
+                )
+                self._render_empty_canvas(
+                    self.thrsh_axis, self.thrsh_fig, self.thrsh_canvas_widget
+                )
+            else:
+                self.intensity_fig.set_facecolor(p.plot_bg)
+                self.intensity_canvas_widget.canvas.draw_idle()
+                bg_thr = (
+                    "#000000"
+                    if self.no_background_button.isChecked()
+                    else p.plot_bg
+                )
+                self.thrsh_fig.set_facecolor(bg_thr)
+                self.thrsh_canvas_widget.canvas.draw_idle()
+
+        if hasattr(self, "thrsh_histogram"):
+            self.thrsh_histogram.update()
+        for sw in self.findChildren(ToggleSwitch):
+            sw.update()
+        self._refresh_status_hud()
+
+    def _make_rail_divider(self, parent: QWidget) -> QFrame:
+        """Create a subtle centered 1 px horizontal divider for vertical tool rails."""
+        line = QFrame(parent)
+        line.setObjectName("RailDivider")
+        line.setFrameShape(QFrame.Shape.HLine)
+        line.setFixedSize(32, 1)
+        return line
+
+    def _update_theme_toggle_button(self) -> None:
+        if not hasattr(self, "theme_toggle_btn"):
+            return
+        shortcut = format_shortcut("Ctrl+Shift+T")
+        if self.theme_mode == "dark":
+            self.theme_toggle_btn.setIcon(self.icons.get("sun", size=16))
+            self.theme_toggle_btn.setToolTip(f"Switch to Light Theme ({shortcut})")
+        else:
+            self.theme_toggle_btn.setIcon(self.icons.get("moon", size=16))
+            self.theme_toggle_btn.setToolTip(f"Switch to Dark Theme ({shortcut})")
+
+    def toggle_theme_mode(self) -> None:
+        """Toggle between Dark and Light themes."""
+        self.set_theme_mode("light" if self.theme_mode == "dark" else "dark")
+
+    def _refresh_status_hud(self) -> None:
+        """Update the compact pill badges on the right side of the status bar."""
+        if not hasattr(self, "hud_method_pill"):
+            return
+        self.hud_method_pill.setText(self.method_combo.currentText())
+
+        if hasattr(self, "stack"):
+            if self.stack.nangle > 1:
+                size_txt = (
+                    f"{self.stack.width} \u00D7 {self.stack.height} \u00D7 {self.stack.nangle}"
+                )
+            else:
+                size_txt = f"{self.stack.width} \u00D7 {self.stack.height}"
+            self.hud_size_pill.setText(size_txt)
+            self.hud_size_pill.setVisible(True)
+        else:
+            self.hud_size_pill.setVisible(False)
+
+        dark_txt = (
+            self.dark_input.text().strip() or "0"
+            if hasattr(self, "dark_input")
+            else "0"
+        )
+        self.hud_dark_pill.setText(f"Dark {dark_txt}")
+
+        offset_val = (
+            float(self.offset_angle_spin.value())
+            if hasattr(self, "offset_angle_spin")
+            else 0.0
+        )
+        self.hud_offset_pill.setText(f"Offset {offset_val:g}\u00B0")
+
+        p = get_palette(self.theme_mode)
+        polar_stem = (
+            "counterclockwise"
+            if self.polar_dir_value == "counterclockwise"
+            else "clockwise"
+        )
+        polar_label = (
+            "Counter-clockwise" if polar_stem == "counterclockwise" else "Clockwise"
+        )
+        self.hud_polar_pill.setPixmap(
+            self.icons.pixmap(polar_stem, color=p.orange[0], size=14)
+        )
+        self.hud_polar_pill.setToolTip(f"Incident polarization direction: {polar_label}")
+
+        method = self.method_combo.currentText()
+        if method.startswith("4POLAR") and hasattr(self, "polar_combo"):
+            order_label = self.polar_combo.currentText()
+            self.hud_polar4_pill.setText(order_label)
+            self.hud_polar4_pill.setToolTip(
+                f"4POLAR quadrant polarization order: {order_label}"
+            )
+            self.hud_polar4_pill.setVisible(True)
+        else:
+            self.hud_polar4_pill.setVisible(False)
+
+        bw = int(self.bin_w_spin.value()) if hasattr(self, "bin_w_spin") else 1
+        bh = int(self.bin_h_spin.value()) if hasattr(self, "bin_h_spin") else 1
+        if bw > 1 or bh > 1:
+            self.hud_bin_pill.setText(f"Bin {bw}\u00D7{bh}")
+            self.hud_bin_pill.setVisible(True)
+        else:
+            self.hud_bin_pill.setVisible(False)
+
+    def _update_status_bar(self, message: Optional[str] = None) -> None:
+        self._refresh_status_hud()
+        if message is not None:
+            self.status_label.setText(message)
+            return
+        if hasattr(self, "stack"):
+            self.status_label.setText(self.stack.name)
+
+    def current_analysis_params(self) -> AnalysisParams:
+        try:
+            dark_val = float(self.dark_input.text())
+        except ValueError:
+            dark_val = 0.0
+        try:
+            ilow_val = float(self.ilow_input.text())
+        except ValueError:
+            ilow_val = 0.0
+        return AnalysisParams(
+            method=self.method_combo.currentText(),
+            polar_dir=self.polar_dir_value,
+            offset_angle=float(self.offset_angle_spin.value()),
+            dark=dark_val,
+            removed_intensity=float(self.removed_intensity),
+            bin_width=int(self.bin_w_spin.value()),
+            bin_height=int(self.bin_h_spin.value()),
+            stick_rotation=float(self.stick_rotation_spin.value()),
+            figure_rotation=float(self.figure_rotation_spin.value()),
+            reference_angle=float(self.reference_angle_spin.value()),
+            ilow=ilow_val,
+            calibration_name=self.CD.name if hasattr(self, "CD") else "",
+            polar_order=self.polar_combo.currentText(),
+            beads_name=self.beads_name,
+            contrast_threshold=self.contrastThreshold,
+            sigma=self.sigma,
+        )
+
+    def _current_plot_options(self) -> PlotOptions:
+        return PlotOptions(
+            figsize=self.figsize,
+            contrast=self.contrast_intensity_slider.value() / 100.0,
+            figure_rotation=float(self.figure_rotation_spin.value()),
+            colorblind=self.colorblind_checkbox.isChecked(),
+            show_axes=self.add_axes_checkbox.isChecked(),
+            show_colorbar=self.colorbar_checkbox.isChecked(),
+            nbins=int(self.histo_nbins_spin.value()),
+            step_x=int(self.stick_x_spin.value()),
+            step_y=int(self.stick_y_spin.value()),
+            figure_extension=self.figure_ext_combo.currentText(),
+        )
+
+    def toggle_about_tab(self) -> None:
+        about_idx = self.tabs.count() - 1
+        self.tabs.setCurrentIndex(
+            0 if self.tabs.currentIndex() == about_idx else about_idx
+        )
+
+    def open_colorbar_generator(self) -> None:
+        """Open the interactive Colorbar Generator window."""
+        if self._colorbar_dialog is None:
+            self._colorbar_dialog = ColorbarDialog(
+                self.icons,
+                initial_colorblind=self.colorblind_checkbox.isChecked(),
+                initial_dir_provider=self.initial_dir,
+                parent=self,
+            )
+        self._colorbar_dialog.show()
+        self._colorbar_dialog.raise_()
+        self._colorbar_dialog.activateWindow()
+
+    def _sync_results_tab(self, enabled: bool) -> None:
+        """Create and insert the Results tab only when dock results is enabled; remove when off."""
+        if enabled:
+            if self.summary_table_widget is None:
+                self.summary_table_widget = SummaryTableWidget(
+                    self.icons,
+                    initial_dir_provider=self.initial_dir,
+                    parent=self.tabs,
+                )
+                self.summary_table_widget.status_message.connect(
+                    self._update_status_bar
+                )
+                apply_uniform_icon_spacing(self.summary_table_widget)
+            if self.tabs.indexOf(self.summary_table_widget) < 0:
+                self.tabs.insertTab(2, self.summary_table_widget, "Results")
+        else:
+            if self.summary_table_widget is not None:
+                idx = self.tabs.indexOf(self.summary_table_widget)
+                if idx >= 0:
+                    self.tabs.removeTab(idx)
+                self.summary_table_widget.clear_results()
+                self.summary_table_widget.deleteLater()
+                self.summary_table_widget = None
+
+    def _sync_figures_tab(self, enabled: bool) -> None:
+        """Create and insert the Figures tab only when docked figures are enabled; remove when off."""
+        if enabled:
+            if self.docked_figures_widget is None:
+                self.docked_figures_widget = DockedFiguresWidget(
+                    self.icons,
+                    on_figure_removed=self.figure_links.unregister_figure,
+                    parent=self.tabs,
+                )
+                apply_uniform_icon_spacing(self.docked_figures_widget)
+            if self.tabs.indexOf(self.docked_figures_widget) < 0:
+                results_idx = (
+                    self.tabs.indexOf(self.summary_table_widget)
+                    if self.summary_table_widget is not None
+                    else -1
+                )
+                insert_pos = results_idx + 1 if results_idx >= 0 else 2
+                self.tabs.insertTab(insert_pos, self.docked_figures_widget, "Figures")
+        else:
+            if self.docked_figures_widget is not None:
+                idx = self.tabs.indexOf(self.docked_figures_widget)
+                if idx >= 0:
+                    self.tabs.removeTab(idx)
+                self.docked_figures_widget.clear_figures()
+                self.docked_figures_widget.deleteLater()
+                self.docked_figures_widget = None
+
+    def close_all_figures(self) -> None:
+        plt.close("all")
+        if self.docked_figures_widget is not None:
+            self.docked_figures_widget.clear_figures()
+        if self._colorbar_dialog is not None:
+            self._colorbar_dialog.close_colorbar_windows()
+        self.figure_links.clear()
+
+    def collect_analysis_preset(self, name: str = "PyPOLAR Parameters") -> AnalysisPreset:
+        """Snapshot the active GUI configuration into a shareable :class:`AnalysisPreset`."""
+        try:
+            dark_val = float(self.dark_input.text())
+        except ValueError:
+            dark_val = 0.0
+        try:
+            ilow_val = float(self.ilow_input.text())
+        except ValueError:
+            ilow_val = 0.0
+        return AnalysisPreset(
+            name=name,
+            method=self.method_combo.currentText(),
+            dark=dark_val,
+            manual_dark=self.dark_switch.isChecked(),
+            removed_intensity=float(self.removed_intensity),
+            bin_width=int(self.bin_w_spin.value()),
+            bin_height=int(self.bin_h_spin.value()),
+            polar_dir=self.polar_dir_value,
+            offset_angle=float(self.offset_angle_spin.value()),
+            manual_offset_angle=self.offset_switch.isChecked(),
+            stick_rotation=float(self.stick_rotation_spin.value()),
+            figure_rotation=float(self.figure_rotation_spin.value()),
+            reference_angle=float(self.reference_angle_spin.value()),
+            calibration_label=self.calib_combo.currentText(),
+            calibration_path=self.custom_calibration_path,
+            polar_order=self.polar_combo.currentText(),
+            registration_path=self.registration_path,
+            analysis_option=self.option_combo.currentText(),
+            ilow=ilow_val,
+            auto_threshold_method=(
+                ""
+                if self.auto_thrsh_combo.currentText() == "None"
+                else self.auto_thrsh_combo.currentText()
+            ),
+            pixel_size=int(self.pixel_size_spin.value()),
+            per_roi=self.per_roi_check.isChecked(),
+            edge_detection=self.edge_button.isChecked(),
+            canny_low=float(self.canny_low_spin.value()) if hasattr(self, "canny_low_spin") else 60.0,
+            canny_high=float(self.canny_high_spin.value()) if hasattr(self, "canny_high_spin") else 100.0,
+            canny_min_length=int(self.canny_min_spin.value()) if hasattr(self, "canny_min_spin") else 100,
+            canny_window=int(self.canny_win_spin.value()) if hasattr(self, "canny_win_spin") else 20,
+            layer_distance=int(self.layer_dist_spin.value()) if hasattr(self, "layer_dist_spin") else 0,
+            layer_width=int(self.layer_width_spin.value()) if hasattr(self, "layer_width_spin") else 10,
+            show_figures=tuple(cb.isChecked() for cb in self.show_checks),  # type: ignore[arg-type]
+            save_figures=tuple(cb.isChecked() for cb in self.save_checks),  # type: ignore[arg-type]
+            figure_extension=self.figure_ext_combo.currentText(),
+            export_csv=self.extension_checks[0].isChecked(),
+            export_mat=self.extension_checks[1].isChecked(),
+            export_excel=self.extension_checks[2].isChecked(),
+            export_gif=self.extension_checks[3].isChecked(),
+            show_axes=self.add_axes_checkbox.isChecked(),
+            show_colorbar=self.colorbar_checkbox.isChecked(),
+            colorblind=self.colorblind_checkbox.isChecked(),
+            stick_x=int(self.stick_x_spin.value()),
+            stick_y=int(self.stick_y_spin.value()),
+            histo_nbins=int(self.histo_nbins_spin.value()),
+        )
+
+    def apply_analysis_preset(self, preset: AnalysisPreset) -> None:
+        """Apply a loaded :class:`AnalysisPreset` to all GUI controls."""
+        # Method & calibration (avoid interactive popups while loading preset)
+        self.method_combo.blockSignals(True)
+        self.method_combo.setCurrentText(preset.method)
+        self.method_combo.blockSignals(False)
+        self.define_variable_table(preset.method)
+
+        if preset.calibration_path and Path(preset.calibration_path).exists():
+            self.CD = Calibration(
+                preset.method,
+                file_path=Path(preset.calibration_path),
+                interactive=False,
+            )
+            self.custom_calibration_path = preset.calibration_path
+        else:
+            self.CD = Calibration(
+                preset.method, label=preset.calibration_label, interactive=False
+            )
+            self.custom_calibration_path = ""
+        labels = self.CD.list(preset.method)
+        self.calib_combo.blockSignals(True)
+        self.calib_combo.clear()
+        self.calib_combo.addItems(labels)
+        if preset.calibration_label in labels:
+            self.calib_combo.setCurrentText(preset.calibration_label)
+        self.calib_combo.blockSignals(False)
+        self._update_calib_name_display()
+        self._update_calibration_card(preset.method)
+
+        if preset.polar_order and preset.polar_order in self.dict_polar:
+            self.polar_combo.setCurrentText(preset.polar_order)
+        if preset.registration_path and Path(preset.registration_path).exists():
+            self.registration = load_registration(Path(preset.registration_path))
+            self.registration_path = preset.registration_path
+
+        self.dark_switch.setChecked(preset.manual_dark)
+        self.dark_input.setEnabled(preset.manual_dark)
+        self.dark_input.setText(f"{preset.dark:g}")
+        self.removed_intensity = preset.removed_intensity
+        self.intensity_removal_label.setText(
+            f"Removed intensity value = {int(round(self.removed_intensity))}"
+        )
+
+        self.bin_w_spin.setValue(preset.bin_width)
+        self.bin_h_spin.setValue(preset.bin_height)
+        self.polar_dir_value = preset.polar_dir
+        self.polarization_button.setText(
+            "Direction: Clockwise"
+            if preset.polar_dir == "clockwise"
+            else "Direction: Counter-CW"
+        )
+        self.offset_switch.setChecked(preset.manual_offset_angle)
+        self.offset_angle_spin.setEnabled(preset.manual_offset_angle)
+        self.offset_angle_spin.setValue(preset.offset_angle)
+        self.stick_rotation_spin.setValue(preset.stick_rotation)
+        self.figure_rotation_spin.setValue(preset.figure_rotation)
+        self.reference_angle_spin.setValue(preset.reference_angle)
+
+        self.pixel_size_spin.setValue(preset.pixel_size)
+        self.ilow_input.setText(f"{preset.ilow:g}")
+        self.auto_thrsh_combo.blockSignals(True)
+        self.auto_thrsh_combo.setCurrentText(preset.auto_threshold_method or "None")
+        self.auto_thrsh_combo.blockSignals(False)
+        if preset.auto_threshold_method and hasattr(self, "datastack"):
+            self.apply_auto_threshold()
+        self.option_combo.setCurrentText(preset.analysis_option)
+
+        for cb, val in zip(self.show_checks, preset.show_figures):
+            cb.setChecked(val)
+        for cb, val in zip(self.save_checks, preset.save_figures):
+            cb.setChecked(val)
+        self.figure_ext_combo.setCurrentText(preset.figure_extension)
+        for cb, val in zip(
+            self.extension_checks,
+            (preset.export_csv, preset.export_mat, preset.export_excel, preset.export_gif),
+        ):
+            cb.setChecked(val)
+        self.per_roi_check.setChecked(preset.per_roi)
+        self.add_axes_checkbox.setChecked(preset.show_axes)
+        self.colorbar_checkbox.setChecked(preset.show_colorbar)
+        self.colorblind_checkbox.setChecked(preset.colorblind)
+        self.stick_x_spin.setValue(preset.stick_x)
+        self.stick_y_spin.setValue(preset.stick_y)
+        self.histo_nbins_spin.setValue(preset.histo_nbins)
+
+        if hasattr(self, "stack"):
+            self.intensity_callback()
+        self._refresh_status_hud()
+
+    def save_preset_dialog(self) -> None:
+        default_path = str(
+            self.initial_dir()
+            / f"PyPOLAR_{self.method_combo.currentText().replace(' ', '_')}_parameters.json"
+        )
+        selected, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Analysis Parameters",
+            default_path,
+            "PyPOLAR Parameters (*.json)",
+        )
+        if not selected:
+            return
+        out = Path(selected)
+        preset = self.collect_analysis_preset(name=out.stem)
+        saved = save_preset(preset, out)
+        self._update_status_bar(f"Saved analysis parameters to {saved.name}")
+
+    def load_preset_dialog(self) -> None:
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load Analysis Parameters",
+            str(self.initial_dir()),
+            "PyPOLAR Parameters (*.json)",
+        )
+        if not selected:
+            return
+        try:
+            preset = load_preset(Path(selected))
+        except Exception as exc:
+            prompt_action(
+                self,
+                f"Could not load parameters:\n{exc}",
+                ("OK",),
+                title="Load Parameters Failed",
+                pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
+            )
+            return
+        self.apply_analysis_preset(preset)
+        self._update_status_bar(f"Loaded analysis parameters '{preset.name}'")
+
+    def initialize_slider(self) -> None:
+        if hasattr(self, "datastack"):
+            self.stack_slider.setRange(0, self.stack.nangle)
+            min_int = float(np.amin(self.datastack.intensity))
+            max_int = float(np.amax(self.datastack.intensity))
+            self.ilow_input.setText(self.stack.display.format(min_int))
+            ratio = min_int / max_int if max_int != 0 else 0.0
+            self.ilow_slider.blockSignals(True)
+            self.ilow_slider.setValue(int(round(ratio * 1000)))
+            self.ilow_slider.blockSignals(False)
+            self.auto_thrsh_combo.blockSignals(True)
+            self.auto_thrsh_combo.setCurrentText("None")
+            self.auto_thrsh_combo.blockSignals(False)
+            self.contrast_intensity_slider.setValue(100)
+            self.contrast_thrsh_slider.setValue(100)
+            self.stack_slider.setValue(0)
+            self.stack_slider_label.setText("T")
+
+    def initialize_noise(self) -> None:
+        self.noise_factor_spin.setValue(1.0)
+        self.noise_w_spin.setValue(3)
+        self.noise_h_spin.setValue(3)
+        self.removed_intensity = 0.0
+        self.intensity_removal_label.setText("Removed intensity value = 0")
+
+    def initialize(self) -> None:
+        self.initialize_slider()
+        self.initialize_noise()
+        if hasattr(self, "datastack"):
+            self.datastack.rois = []
+        if hasattr(self, "stack"):
+            self.ilow_input.setText(
+                self.stack.display.format(np.amin(self.stack.intensity))
+            )
+        self.ontab_intensity()
+        self.ontab_thrsh()
+
+    def initialize_tables(self) -> None:
+        for cb in self.show_checks + self.save_checks + self.extension_checks:
+            cb.setChecked(False)
+        for cb in getattr(self, "variable_checks", []):
+            cb.setChecked(False)
+        self.figure_ext_combo.setEnabled(False)
+
+    def click_save_output(self) -> None:
+        self.figure_ext_combo.setEnabled(
+            any(cb.isChecked() for cb in self.save_checks)
+        )
+
+    # ------------------------------------------------------------------
+    # Dynamic Variables Table
+    # ------------------------------------------------------------------
+
+    def _on_variable_bounds_toggled(self, checked: bool) -> None:
+        for edit in getattr(self, "variable_bound_edits", [])[2:]:
+            edit.setEnabled(checked)
+
+    def define_variable_table(self, method: str) -> None:
+        self.initialize_tables()
+        while self.variable_grid.count():
+            item = self.variable_grid.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+
+        self.variable_bounds_switch.setChecked(False)
+
+        lbl_pal = QLabel("Palette")
+        lbl_pal.setObjectName("MutedLabel")
+        lbl_min = QLabel("Min")
+        lbl_min.setObjectName("MutedLabel")
+        lbl_max = QLabel("Max")
+        lbl_max.setObjectName("MutedLabel")
+        self.variable_grid.addWidget(lbl_pal, 0, 2, Qt.AlignmentFlag.AlignCenter)
+        self.variable_grid.addWidget(lbl_min, 0, 3, Qt.AlignmentFlag.AlignCenter)
+        self.variable_grid.addWidget(lbl_max, 0, 4, Qt.AlignmentFlag.AlignCenter)
+
+        method_specs: Dict[str, Tuple[Tuple[str, ...], Tuple[Tuple[int, int], ...]]] = {
+            "1PF": (("\u03C1", "\u03C8"), ((0, 180), (40, 180))),
+            "4POLAR 2D": (("\u03C1", "\u03C8"), ((0, 180), (40, 180))),
+            "CARS": (("\u03C1", "S2", "S4"), ((0, 180), (0, 1), (-1, 1))),
+            "SRS": (("\u03C1", "S2", "S4"), ((0, 180), (0, 1), (-1, 1))),
+            "2PF": (("\u03C1", "S2", "S4"), ((0, 180), (0, 1), (-1, 1))),
+            "SHG": (
+                ("\u03C1", "S2", "S4", "S"),
+                ((0, 180), (0, 1), (-1, 1), (-1, 1)),
+            ),
+            "4POLAR 3D": (
+                ("\u03C1", "\u03C8", "\u03B7"),
+                ((0, 180), (40, 180), (0, 90)),
+            ),
+        }
+        cmap_pairs: Dict[str, Tuple[str, str]] = {
+            "\u03C1": ("hsv", COLORWHEEL_TOKEN),
+            "\u03C8": ("jet", "viridis"),
+            "\u03B7": ("plasma", "plasma"),
+            "S2": ("jet", "viridis"),
+            "S4": ("jet", "viridis"),
+            "S": ("jet", "viridis"),
+        }
+        variables, bounds = method_specs[method]
+        self.variable_checks: List[QCheckBox] = []
+        self.variable_swatches: List[Tuple[ColormapSwatch, Tuple[str, str]]] = []
+        self.variable_min_edits: List[QLineEdit] = []
+        self.variable_max_edits: List[QLineEdit] = []
+        self.variable_bound_edits: List[QLineEdit] = []
+
+        cb_on = (
+            self.colorblind_checkbox.isChecked()
+            if hasattr(self, "colorblind_checkbox")
+            else False
+        )
+        for idx, (symbol, (lo, hi)) in enumerate(zip(variables, bounds), start=1):
+            cb = QCheckBox()
+            lbl = QLabel(symbol)
+            lbl.setStyleSheet("font-weight: 700; font-size: 14px;")
+            pair = cmap_pairs.get(symbol, ("jet", "viridis"))
+            swatch = ColormapSwatch(pair[1] if cb_on else pair[0], width=60, height=11)
+            min_edit = QLineEdit(str(lo))
+            min_edit.setFixedWidth(68)
+            min_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            min_edit.setEnabled(False)
+            max_edit = QLineEdit(str(hi))
+            max_edit.setFixedWidth(68)
+            max_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            max_edit.setEnabled(False)
+
+            self.variable_grid.addWidget(cb, idx, 0)
+            self.variable_grid.addWidget(lbl, idx, 1)
+            self.variable_grid.addWidget(swatch, idx, 2, Qt.AlignmentFlag.AlignCenter)
+            self.variable_grid.addWidget(min_edit, idx, 3)
+            self.variable_grid.addWidget(max_edit, idx, 4)
+
+            self.variable_checks.append(cb)
+            self.variable_swatches.append((swatch, pair))
+            self.variable_min_edits.append(min_edit)
+            self.variable_max_edits.append(max_edit)
+            self.variable_bound_edits.extend([min_edit, max_edit])
+        self.variable_grid.setColumnStretch(1, 1)
+
+    def get_variable(self, indx: int) -> Tuple[bool, float, float]:
+        return (
+            self.variable_checks[indx].isChecked(),
+            float(self.variable_min_edits[indx].text()),
+            float(self.variable_max_edits[indx].text()),
+        )
+
+    # ------------------------------------------------------------------
+    # Edge Detection Tab & Contours
+    # ------------------------------------------------------------------
+
+    def edge_button_callback(self) -> None:
+        if not hasattr(self, "stack"):
+            self.edge_button.setChecked(False)
+            return
+        if hasattr(self, "edge_contours"):
+            self._remove_edge_detection()
+            return
+
+        choice = prompt_action(
+            self,
+            message="Select the source image for edge detection:",
+            button_labels=("Download Mask", "Compute from Threshold", "Cancel"),
+            title="Edge Detection",
+            pixmap=self.icons.pixmap("multiline_chart", color=BLUE[1], size=34),
+            primary_label="Compute from Threshold",
+        )
+        if choice == "Download Mask":
+            selected, _ = QFileDialog.getOpenFileName(
+                self,
+                "Select a Mask File",
+                str(self.initial_dir()),
+                "PNG files (*.png)",
+            )
+            if not selected:
+                self.edge_button.setChecked(False)
+                return
+            self.edge_method = "download"
+            self.edge_mask = cv2.imread(selected, cv2.IMREAD_GRAYSCALE)
+            self._insert_edge_detection_tab()
+            self.compute_edges()
+            self.edge_button.setChecked(True)
+        elif choice == "Compute from Threshold":
+            self.edge_method = "compute"
+            self._insert_edge_detection_tab()
+            self.compute_edges()
+            self.edge_button.setChecked(True)
+        else:
+            self.edge_button.setChecked(False)
+
+    def _remove_edge_detection(self) -> None:
+        if hasattr(self, "edge_contours"):
+            delattr(self, "edge_contours")
+        if self._edge_tab_widget is not None:
+            idx = self.tabs.indexOf(self._edge_tab_widget)
+            if idx >= 0:
+                self.tabs.removeTab(idx)
+            self._edge_tab_widget.deleteLater()
+            self._edge_tab_widget = None
+        self.edge_button.setChecked(False)
+        self.ontab_thrsh()
+
+    def _insert_edge_detection_tab(self) -> None:
+        if self._edge_tab_widget is not None:
+            return
+        scroll, grid = self._build_scrollable_grid_tab()
+
+        edge_card = CardFrame("Canny Edge Detection")
+        edge_form = QFormLayout()
+        edge_form.setSpacing(10)
+        self.canny_low_spin = QSpinBox()
+        self.canny_low_spin.setRange(0, 1000)
+        self.canny_low_spin.setValue(60)
+        self.canny_low_spin.editingFinished.connect(self.compute_edges)
+
+        self.canny_high_spin = QSpinBox()
+        self.canny_high_spin.setRange(0, 1000)
+        self.canny_high_spin.setValue(100)
+        self.canny_high_spin.editingFinished.connect(self.compute_edges)
+
+        self.canny_len_spin = QSpinBox()
+        self.canny_len_spin.setRange(5, 10000)
+        self.canny_len_spin.setValue(100)
+        self.canny_len_spin.editingFinished.connect(self.compute_edges)
+
+        self.canny_smooth_spin = QSpinBox()
+        self.canny_smooth_spin.setRange(5, 500)
+        self.canny_smooth_spin.setValue(20)
+        self.canny_smooth_spin.editingFinished.connect(self.compute_edges)
+
+        edge_form.addRow("Low threshold:", self.canny_low_spin)
+        edge_form.addRow("High threshold:", self.canny_high_spin)
+        edge_form.addRow("Minimum length (px):", self.canny_len_spin)
+        edge_form.addRow("Smoothing window (px):", self.canny_smooth_spin)
+        edge_card.body_layout.addLayout(edge_form)
+        edge_card.body_layout.addStretch(1)
+        grid.addWidget(edge_card, 0, 0)
+
+        layer_card = CardFrame("Analysis Layer")
+        layer_form = QFormLayout()
+        layer_form.setSpacing(10)
+        self.layer_dist_spin = QSpinBox()
+        self.layer_dist_spin.setRange(0, 500)
+        self.layer_dist_spin.setValue(0)
+        self.layer_width_spin = QSpinBox()
+        self.layer_width_spin.setRange(1, 500)
+        self.layer_width_spin.setValue(10)
+        layer_form.addRow("Distance from contour (px):", self.layer_dist_spin)
+        layer_form.addRow("Layer width (px):", self.layer_width_spin)
+        layer_card.body_layout.addLayout(layer_form)
+        layer_card.body_layout.addStretch(1)
+        grid.addWidget(layer_card, 0, 1)
+        grid.setRowStretch(1, 1)
+
+        self._edge_tab_widget = scroll
+        insert_pos = max(0, self.tabs.count() - 1)
+        self.tabs.insertTab(insert_pos, scroll, "Edge Detection")
+
+    def compute_edges(self) -> None:
+        if not hasattr(self, "stack") or not hasattr(self, "edge_method"):
+            return
+        min_len = int(self.canny_len_spin.value())
+        win_len = int(self.canny_smooth_spin.value())
+        if self.edge_method == "compute":
+            field = self.stack.intensity.copy()
+            field[field <= float(self.ilow_input.text())] = 0
+            peak = float(np.amax(field))
+            field_u8 = (
+                (field / peak * 255).astype(np.uint8)
+                if peak > 0
+                else np.zeros_like(field, dtype=np.uint8)
+            )
+            blurred = cv2.GaussianBlur(field_u8, (5, 5), 0)
+            edges = cv2.Canny(
+                image=blurred,
+                threshold1=float(self.canny_low_spin.value()),
+                threshold2=float(self.canny_high_spin.value()),
+            )
+            raw_contours, _ = cv2.findContours(
+                edges, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE
+            )
+            self.edge_contours = smooth_contours(raw_contours, min_len, win_len)
+            self.ontab_thrsh()
+        elif self.edge_method == "download" and getattr(self, "edge_mask", None) is not None:
+            raw_contours, _ = cv2.findContours(
+                self.edge_mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE
+            )
+            self.edge_contours = smooth_contours(raw_contours, min_len, win_len)
+            self.ontab_thrsh()
+
+    # ------------------------------------------------------------------
+    # Secondary Dialogs
+    # ------------------------------------------------------------------
+
+    def roimanager_callback(self) -> None:
+        rois = self.datastack.rois if hasattr(self, "datastack") else []
+        save_file = self.datastack.file if hasattr(self, "datastack") else None
+        img_size = (
+            (self.datastack.width, self.datastack.height)
+            if hasattr(self, "datastack")
+            else (256, 256)
+        )
+        if self.roi_manager is None:
+            self.roi_manager = ROIManager(
+                rois=rois,
+                icons=self.icons,
+                default_save_file=save_file,
+                initial_dir=self.initial_dir(),
+                image_size=img_size,
+                default_ilow_provider=self.ilow_input.text,
+                parent=self,
+            )
+            self.roi_manager.rois_changed.connect(self._on_rois_changed)
+            self.roi_manager.finished.connect(self._on_roi_manager_closed)
+            self.roi_manager.show()
+        else:
+            self.roi_manager.set_context(
+                rois=rois,
+                default_save_file=save_file,
+                initial_dir=self.initial_dir(),
+                image_size=img_size,
+            )
+            self.roi_manager.raise_()
+            self.roi_manager.activateWindow()
+
+    def _on_rois_changed(self) -> None:
+        self.ontab_intensity()
+        self.ontab_thrsh()
+        self._refresh_status_hud()
+
+    def _on_roi_manager_closed(self) -> None:
+        if self.roi_manager is not None:
+            if hasattr(self, "datastack"):
+                self.roi_manager.sync_to_rois()
+                self.ontab_intensity()
+                self.ontab_thrsh()
+            self.roi_manager = None
+
+    def crop_figures_callback(self) -> None:
+        if self.crop_window is None:
+            self.crop_window = CropManagerDialog(self, parent=self)
+            self.crop_window.finished.connect(lambda _r: setattr(self, "crop_window", None))
+            self.crop_window.show()
+        else:
+            self.crop_window.sync_to_image_size(
+                reset_values=(self.crop_limits is None)
+            )
+            self.crop_window.raise_()
+            self.crop_window.activateWindow()
+
+    def calibration_procedure_callback(self) -> None:
+        if self.calib_window is None:
+            self.calib_window = CalibrationDialog(self, parent=self)
+            self.calib_window.finished.connect(
+                lambda _r: setattr(self, "calib_window", None)
+            )
+            self.calib_window.show()
+        else:
+            self.calib_window.raise_()
+            self.calib_window.activateWindow()
+
+    def open_4polar_matrix_dialog(self) -> None:
+        method = self.method_combo.currentText()
+        if not method.startswith("4POLAR"):
+            return
+        dlg = CalibrationMatrixDialog(self, method, parent=self)
+        dlg.exec()
+
+    # ------------------------------------------------------------------
+    # Live Figure Updates
+    # ------------------------------------------------------------------
+
+    def _all_output_figures(self) -> List[Any]:
+        figs = [plt.figure(num) for num in plt.get_fignums()]
+        if self.docked_figures_widget is not None:
+            figs.extend(self.docked_figures_widget.figures)
+        return figs
+
+    @staticmethod
+    def _figure_title(fig: Any) -> str:
+        docked_title = getattr(fig, "docked_title", None)
+        if docked_title:
+            return str(docked_title)
+        mgr = getattr(getattr(fig, "canvas", None), "manager", None)
+        return mgr.get_window_title() if mgr is not None else ""
+
+    def _is_target_figure(self, fig: Any) -> bool:
+        title = self._figure_title(fig)
+        return (
+            hasattr(self, "datastack") and self.datastack.stem in title
+        ) or self.open_mode == "Open figure"
+
+    def add_axes_on_all_figures(self) -> None:
+        show_axes = self.add_axes_checkbox.isChecked()
+        for fig in self._all_output_figures():
+            fig_type = getattr(fig, "type", None)
+            if not self._is_target_figure(fig):
+                continue
+            if fig_type in ("Composite", "Sticks", "Intensity"):
+                fig.axes[0].axis(show_axes)
+                fig.canvas.draw_idle()
+            elif fig_type == "Histogram":
+                fig.axes[0].tick_params(labelcolor="k" if show_axes else "w")
+                fig.canvas.draw_idle()
+
+    def colorbar_on_all_figures(self) -> None:
+        show_cb = self.colorbar_checkbox.isChecked()
+        for fig in self._all_output_figures():
+            fig_type = getattr(fig, "type", None)
+            if fig_type not in ("Composite", "Sticks", "Intensity"):
+                continue
+            if not self._is_target_figure(fig):
+                continue
+            if show_cb:
+                if len(fig.axes) < 2:
+                    has_contours = hasattr(self, "edge_contours")
+                    if fig_type == "Composite" and len(fig.axes[0].images) >= 2:
+                        cax = make_axes_locatable(fig.axes[0]).append_axes(
+                            "right", size="7%", pad="2%"
+                        )
+                        fig.colorbar(fig.axes[0].images[1], cax=cax)
+                    elif (
+                        fig_type == "Sticks"
+                        or (fig_type == "Intensity" and has_contours)
+                    ) and fig.axes[0].collections:
+                        cax = make_axes_locatable(fig.axes[0]).append_axes(
+                            "right", size="7%", pad="2%"
+                        )
+                        fig.colorbar(fig.axes[0].collections[0], cax=cax)
+            elif len(fig.axes) >= 2:
+                fig.axes[1].remove()
+            fig.canvas.draw_idle()
+
+    def _refresh_variable_swatches(self) -> None:
+        cb_flag = self.colorblind_checkbox.isChecked()
+        for swatch, pair in getattr(self, "variable_swatches", ()):
+            swatch.set_colormap(pair[1] if cb_flag else pair[0])
+
+    def colorblind_on_all_figures(self) -> None:
+        cb_flag = self.colorblind_checkbox.isChecked()
+        self._refresh_variable_swatches()
+        for fig in self._all_output_figures():
+            title = self._figure_title(fig)
+            fig_type = getattr(fig, "type", None)
+            if hasattr(self, "datastack") and self.datastack.stem in title:
+                var = self.datastack.get_var(getattr(fig, "var", "") or "")
+                cmap = var.get_colormap(cb_flag) if var is not None else None
+                if (
+                    fig_type == "Composite"
+                    and cmap is not None
+                    and len(fig.axes[0].images) >= 2
+                ):
+                    fig.axes[0].images[1].set_cmap(cmap)
+                elif (
+                    fig_type == "Sticks"
+                    or (fig_type == "Intensity" and hasattr(self, "edge_contours"))
+                ) and fig.axes[0].collections:
+                    coll = fig.axes[0].collections[0]
+                    target_cmap = (
+                        cmap
+                        if cmap is not None
+                        else (resolve_colormap(COLORWHEEL_TOKEN) if cb_flag else "hsv")
+                    )
+                    coll.set_cmap(target_cmap)
+                    for ax_ in fig.canvas.figure.get_axes():
+                        if hasattr(ax_, "_colorbar"):
+                            ax_._colorbar.update_normal(coll)
+                elif fig_type == "Histogram" and cmap is not None:
+                    ax = fig.axes[0]
+                    vmin, vmax = (
+                        np.rad2deg(ax.get_xlim())
+                        if ax.name == "polar"
+                        else ax.get_xlim()
+                    )
+                    vmin_, vmax_ = (
+                        (0.0, 180.0)
+                        if var is not None and var.name.startswith("Rho")
+                        else (vmin, vmax)
+                    )
+                    norm = mpl.colors.Normalize(vmin=vmin_, vmax=vmax_)
+                    patches = ax.patches
+                    bins = np.linspace(vmin, vmax, len(patches) + 1)
+                    centers = (bins[:-1] + bins[1:]) / 2
+                    for color, patch in zip(cmap(norm(centers)), patches):
+                        patch.set_facecolor(color)
+            if title.startswith("Disk Cone") and len(fig.axes) >= 2:
+                fig.axes[0].images[0].set_cmap(
+                    resolve_colormap(COLORWHEEL_TOKEN) if cb_flag else "hsv"
+                )
+                fig.axes[1].images[0].set_cmap("viridis" if cb_flag else "jet")
+            fig.canvas.draw_idle()
+
+    def update_histogram_bins(self) -> None:
+        if hasattr(self, "datastack"):
+            update_histogram_bins_on_figures(
+                self.datastack,
+                nbins=int(self.histo_nbins_spin.value()),
+                colorblind=self.colorblind_checkbox.isChecked(),
+                figures=self._all_output_figures(),
+            )
+
+    def pixelsperstick_spinbox_callback(self) -> None:
+        if not hasattr(self, "datastack"):
+            return
+        opts = self._current_plot_options()
+        for fig in self._all_output_figures():
+            title = self._figure_title(fig)
+            if (
+                getattr(fig, "type", None) != "Sticks"
+                or self.datastack.stem not in title
+            ):
+                continue
+            var = self.datastack.get_var(getattr(fig, "var", "") or "")
+            if var is None:
+                continue
+            ax = fig.axes[0]
+            for coll in list(ax.collections):
+                coll.remove()
+            sticks = build_sticks_collection(
+                var,
+                self.datastack,
+                step_x=opts.step_x,
+                step_y=opts.step_y,
+                rotation=opts.figure_rotation,
+                colorblind=opts.colorblind,
+            )
+            _, vmin, vmax = self.get_variable(var.indx)
+            sticks.set_clim([vmin, vmax])
+            ax.add_collection(sticks)
+            fig.canvas.draw_idle()
+
+    # ------------------------------------------------------------------
+    # Method, Calibration, File & Option Callbacks
+    # ------------------------------------------------------------------
+
+    def method_dropdown_callback(self, method: str) -> None:
+        self.define_variable_table(method)
+        self.CD = Calibration(method, interactive=False)
+        labels = self.CD.list(method)
+        self.calib_combo.blockSignals(True)
+        self.calib_combo.clear()
+        self.calib_combo.addItems(labels)
+        self.calib_combo.setCurrentIndex(0)
+        self.calib_combo.blockSignals(False)
+        self._update_calib_name_display()
+        self._update_calibration_card(method)
+        self._update_status_bar()
+
+        if method.startswith("4POLAR"):
+            self.contrastThreshold = DEFAULT_SIFT_CONTRAST_THRESHOLD
+            self.sigma = DEFAULT_SIFT_SIGMA
+            choice = prompt_action(
+                self,
+                message=(
+                    "Perform: Select a beads file (*.tif)\n\n"
+                    "Load: Select a registration file (*.pyreg)\n\n"
+                    "Registration requires a TIFF file whose name includes "
+                    "'whitelight' (case-insensitive) in the same folder "
+                    "as the beads file."
+                ),
+                button_labels=("Perform", "Load", "Cancel"),
+                title="4POLAR Registration",
+                pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=36),
+                primary_label="Perform",
+            )
+            if choice == "Perform":
+                self.perform_registration()
+            elif choice == "Load":
+                self.load_registration_dialog()
+        self._update_status_bar()
+
+    def _update_calibration_card(self, method: str) -> None:
+        """Show the calibration card only for 1PF / 4POLAR and tailor its controls."""
+        is_1pf = method == "1PF"
+        is_4polar = method.startswith("4POLAR")
+        has_calib = is_1pf or is_4polar
+
+        self.calib_card.setVisible(has_calib)
+        self.calib_combo.setEnabled(has_calib)
+        if is_1pf:
+            self.calib_combo.setToolTip("Select 1PF disk cone by wavelength & date")
+        elif is_4polar:
+            self.calib_combo.setToolTip("Select 4POLAR calibration matrix")
+
+        self.view_disk_btn.setVisible(is_1pf)
+        self.view_disk_btn.setEnabled(is_1pf)
+        self.wizard_btn.setVisible(is_1pf)
+        self.wizard_btn.setEnabled(is_1pf)
+        self.edit_calib_matrix_btn.setVisible(is_4polar)
+        self.edit_calib_matrix_btn.setEnabled(is_4polar)
+
+        self.polar_combo.setEnabled(is_4polar)
+        if hasattr(self.polar4_form, "setRowVisible"):
+            self.polar4_form.setRowVisible(0, is_4polar)
+        else:
+            self.polar4_label.setVisible(is_4polar)
+            self.polar_combo.setVisible(is_4polar)
+
+    def _update_calib_name_display(self) -> None:
+        """Update the calibration name readout and include the full disk name in its tooltip."""
+        name = (self.CD.name if hasattr(self, "CD") else "").strip()
+        self.calib_name_box.setText(name)
+        self.calib_name_box.setCursorPosition(0)
+        if name:
+            self.calib_name_box.setToolTip(f"Active calibration dataset:\n{name}")
+        else:
+            self.calib_name_box.setToolTip("Active calibration dataset name")
+
+    def _on_calib_activated(self, _index: int) -> None:
+        label = self.calib_combo.currentText()
+        self.CD = Calibration(self.method_combo.currentText(), label=label)
+        self.offset_angle_spin.setValue(float(self.CD.offset_default))
+        self._update_calib_name_display()
+
+    def diskcone_display(self) -> None:
+        if self.method_combo.currentText() == "1PF" and hasattr(self, "CD"):
+            self.CD.display(colorblind=self.colorblind_checkbox.isChecked())
+
+    def _reset_before_open(self) -> None:
+        if self.roi_manager is not None:
+            self.roi_manager.clear_rois()
+        self.filelist = []
+        self._remove_edge_detection()
+
+    def _set_open_combo_mode(self, mode: str) -> None:
+        idx = self.open_combo.findData(mode)
+        if idx >= 0:
+            self.open_combo.blockSignals(True)
+            self.open_combo.setCurrentIndex(idx)
+            self.open_combo.blockSignals(False)
+
+    def _on_open_combo_activated(self, index: int) -> None:
+        mode = self.open_combo.itemData(index)
+        if isinstance(mode, str):
+            self.open_file_action(mode)
+
+    def _open_single_tiff(self, file: Path) -> None:
+        self.open_mode = "Open file"
+        self._reset_before_open()
+        self.last_opened_dir = file.parent
+        self._set_open_combo_mode("Open file")
+        self.option_combo.setEnabled(True)
+        self.option_combo.setCurrentText("Thresholding")
+        self.open_file(file)
+        if hasattr(self, "stack"):
+            self.ilow_input.setText(
+                self.stack.display.format(np.amin(self.stack.intensity))
+            )
+            self.ontab_thrsh(update=False)
+        self._record_recent_path(file)
+
+    def _open_tiff_batch(
+        self,
+        files: List[Path],
+        source_label: str,
+        folder: Path,
+        *,
+        record_folder: bool = True,
+    ) -> None:
+        self.open_mode = "Open folder"
+        self._reset_before_open()
+        self.last_opened_dir = folder
+        self._set_open_combo_mode("Open folder")
+        self.filelist = list(files)
+        self.open_file(self.filelist[0])
+        self.option_combo.setEnabled(True)
+        self.option_combo.setCurrentText("Thresholding")
+        self._update_status_bar(
+            f"{source_label} ({len(self.filelist)} stacks) — showing {self.filelist[0].name}"
+        )
+        if hasattr(self, "stack"):
+            self.ilow_input.setText(
+                self.stack.display.format(np.amin(self.stack.intensity))
+            )
+            self.ontab_thrsh(update=False)
+        if record_folder:
+            self._record_recent_path(folder)
+
+    def _open_pyfig_file(self, file: Path) -> None:
+        self.open_mode = "Open figure"
+        self.last_opened_dir = file.parent
+        self._set_open_combo_mode("Open figure")
+        fig = load_pyfig(file)
+        fig.canvas.manager.set_window_title(
+            f"{getattr(fig, 'var', '')} {getattr(fig, 'type', '')}"
+        )
+        fig.show()
+        if self.crop_window is not None:
+            self.crop_window.sync_to_image_size(reset_values=True)
+        self._record_recent_path(file)
+
+    def open_file_action(self, mode: str) -> None:
+        if mode == "Open file":
+            selected, _ = QFileDialog.getOpenFileName(
+                self,
+                "Select a TIFF Stack",
+                str(self.initial_dir()),
+                "TIFF files (*.tif *.tiff)",
+            )
+            if not selected:
+                return
+            self._open_single_tiff(Path(selected))
+
+        elif mode == "Open folder":
+            selected = QFileDialog.getExistingDirectory(
+                self, "Select a Folder of TIFF Stacks", str(self.initial_dir())
+            )
+            if not selected:
+                return
+            folder = Path(selected)
+            tiffs = list_tiff_files(folder)
+            if tiffs:
+                self._open_tiff_batch(tiffs, f"Folder: {folder.name}", folder)
+            else:
+                prompt_action(
+                    self,
+                    "The selected folder does not contain .tif or .tiff files.",
+                    ("OK",),
+                    pixmap=self.icons.pixmap("download_folder", size=32),
+                )
+
+        elif mode == "Open figure":
+            selected, _ = QFileDialog.getOpenFileName(
+                self,
+                "Open Saved PyPOLAR Figure",
+                str(self.initial_dir()),
+                "PyPOLAR figure (*.pyfig)",
+            )
+            if not selected:
+                return
+            self._open_pyfig_file(Path(selected))
+
+    # ------------------------------------------------------------------
+    # Drag-and-drop handling
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _extract_local_paths(mime_data: Any) -> List[Path]:
+        if mime_data is None or not mime_data.hasUrls():
+            return []
+        return [
+            Path(url.toLocalFile())
+            for url in mime_data.urls()
+            if url.isLocalFile() and url.toLocalFile()
+        ]
+
+    def _show_drop_overlay(self) -> None:
+        margin = 10
+        rect = self.tabs.rect().adjusted(margin, margin, -margin, -margin)
+        self._drop_overlay.setGeometry(rect)
+        self._drop_overlay.raise_()
+        self._drop_overlay.show()
+
+    def dragEnterEvent(self, event: Any) -> None:
+        paths = self._extract_local_paths(event.mimeData())
+        payload = classify_dropped_paths(paths)
+        if payload.kind != "unsupported":
+            event.acceptProposedAction()
+            self._show_drop_overlay()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event: Any) -> None:
+        if self._extract_local_paths(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event: Any) -> None:
+        self._drop_overlay.hide()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: Any) -> None:
+        self._drop_overlay.hide()
+        paths = self._extract_local_paths(event.mimeData())
+        if paths:
+            event.acceptProposedAction()
+            self.handle_dropped_paths(paths)
+        else:
+            event.ignore()
+
+    def handle_dropped_paths(self, paths: List[Path]) -> None:
+        """Open dropped TIFF file(s), folders, saved figures, ROI files, or registrations."""
+        payload = classify_dropped_paths(paths)
+        if payload.kind == "tiff_file" and payload.source is not None:
+            self._open_single_tiff(payload.source)
+        elif payload.kind == "tiff_folder" and payload.source is not None:
+            self._open_tiff_batch(
+                payload.paths, f"Folder: {payload.source.name}", payload.source
+            )
+        elif payload.kind == "tiff_files" and payload.source is not None:
+            self._open_tiff_batch(
+                payload.paths, "Dropped selection", payload.source
+            )
+        elif payload.kind == "empty_folder":
+            prompt_action(
+                self,
+                "The dropped folder does not contain .tif or .tiff files.",
+                ("OK",),
+                pixmap=self.icons.pixmap("download_folder", size=32),
+            )
+        elif payload.kind == "pyfig" and payload.source is not None:
+            self._open_pyfig_file(payload.source)
+        elif payload.kind == "roi_file" and payload.source is not None:
+            if not hasattr(self, "datastack"):
+                prompt_action(
+                    self,
+                    "Load a TIFF stack first before dropping an ROI file.",
+                    ("OK",),
+                    pixmap=self.icons.pixmap("roi", color=ORANGE[0], size=32),
+                )
+                return
+            loaded = load_rois_from_file(payload.source)
+            self.datastack.rois = loaded
+            if self.roi_manager is not None:
+                self.roi_manager.set_rois(self.datastack.rois)
+            self.ontab_intensity()
+            self.ontab_thrsh()
+            self._update_status_bar(
+                f"Loaded {len(loaded)} ROI(s) from {payload.source.name}"
+            )
+        elif payload.kind == "pyreg" and payload.source is not None:
+            self.registration = load_registration(payload.source)
+            self._update_status_bar(
+                f"Loaded 4POLAR registration from {payload.source.name}"
+            )
+        else:
+            prompt_action(
+                self,
+                "Unsupported file type.\n"
+                "Drop a .tif/.tiff stack, a folder of TIFFs, a .pyfig figure, "
+                "an ROI file (.pyroi/.roi/.zip), or a .pyreg registration.",
+                ("OK",),
+                pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
+            )
+
+    def _on_option_activated(self, _index: int) -> None:
+        option = self.option_combo.currentText()
+        if option.startswith("Mask"):
+            selected = QFileDialog.getExistingDirectory(
+                self,
+                "Select Directory Containing Masks (.png)",
+                str(self.initial_dir()),
+            )
+            if not selected:
+                return
+            self.maskfolder = Path(selected)
+            if hasattr(self, "datastack"):
+                self.datastack.rois = []
+                self._seg_mask = self.get_mask(self.datastack)
+        elif option.startswith("ROI"):
+            selected = QFileDialog.getExistingDirectory(
+                self,
+                "Select Directory Containing ROIs (.pyroi, .roi, .zip)",
+                str(self.initial_dir()),
+            )
+            if not selected:
+                return
+            self.roifolder = Path(selected)
+            if hasattr(self, "datastack"):
+                self._seg_mask = np.ones((self.datastack.height, self.datastack.width))
+        elif option.startswith("Thresholding"):
+            if hasattr(self, "datastack"):
+                self.datastack.rois = []
+                self._seg_mask = np.ones((self.datastack.height, self.datastack.width))
+
+        if hasattr(self, "datastack"):
+            self.update_file_data()
+        if hasattr(self, "stack"):
+            self.ilow_input.setText(
+                self.stack.display.format(np.amin(self.stack.intensity))
+            )
+            self.ontab_thrsh()
+
+    # ------------------------------------------------------------------
+    # 4POLAR Registration
+    # ------------------------------------------------------------------
+
+    def _show_registration_failure_dialog(
+        self, message: str, *, title: str = "Registration Failed"
+    ) -> None:
+        """Display a modal dialog explaining why 4POLAR registration failed."""
+        self.registration = {}
+        self._update_status_bar("4POLAR registration failed")
+        prompt_action(
+            self,
+            message,
+            ("OK",),
+            title=title,
+            pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=34),
+            primary_label="OK",
+        )
+
+    def perform_registration(self) -> None:
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select a Beads File",
+            str(self.initial_dir()),
+            "TIFF files (*.tif *.tiff)",
+        )
+        if not selected:
+            return
+        selected_path = Path(selected)
+        try:
+            beadstack = self.define_stack(selected_path)
+        except Exception as exc:
+            logger.warning("Failed to load beads file %s: %s", selected_path, exc)
+            self._show_registration_failure_dialog(
+                f"Could not open the selected beads file '{selected_path.name}'.\n\n"
+                f"Reason(s):\n• {exc}\n\n"
+                "Suggestions:\n• Verify that the selected file is a readable TIFF stack."
+            )
+            return
+
+        self.beads_name = beadstack.stem
+        self.filename_label.setText("")
+        whitelight_path = find_whitelight_file(
+            beadstack.folder, exclude=beadstack.file
+        )
+        if whitelight_path is None:
+            self._show_registration_failure_dialog(
+                "Registration could not start because no whitelight image was found.\n\n"
+                "Reason(s):\n"
+                f"• No .tif or .tiff file containing 'whitelight' (case-insensitive) "
+                f"was found in '{beadstack.folder}'.\n\n"
+                "Suggestions:\n"
+                "• Place the whitelight TIFF image in the same folder as the beads file.\n"
+                "• Include 'whitelight' anywhere in its filename (e.g. Whitelight.tif)."
+            )
+            return
+        try:
+            ims, radius, centers = extract_bead_quadrants(beadstack, whitelight_path)
+        except Exception as exc:
+            logger.warning(
+                "4POLAR quadrant extraction failed (%s, %s): %s",
+                beadstack.file,
+                whitelight_path,
+                exc,
+            )
+            self._show_registration_failure_dialog(format_registration_error(exc))
+            return
+        beadstack.radius = radius  # type: ignore[attr-defined]
+        beadstack.centers = centers  # type: ignore[attr-defined]
+        self._run_alignment(ims, beadstack)
+
+    def _run_alignment(
+        self,
+        ims: List[np.ndarray],
+        beadstack: Stack,
+        *,
+        refine: bool = False,
+        precomputed: Optional[AlignmentResult] = None,
+        summary_note: Optional[str] = None,
+    ) -> None:
+        disabled: Tuple[str, ...] = ()
+        prev_metrics: Optional[Tuple[float, float]] = None
+        overlay_images: Optional[List[np.ndarray]] = None
+        manders_vals: Optional[List[float]] = None
+        pearson_vals: Optional[List[float]] = None
+        try:
+            result = (
+                precomputed
+                if precomputed is not None
+                else compute_quadrant_alignment(
+                    ims,
+                    beads_stem=beadstack.stem,
+                    radius=beadstack.radius,  # type: ignore[attr-defined]
+                    centers=beadstack.centers,  # type: ignore[attr-defined]
+                    contrast_threshold=self.contrastThreshold,
+                    sigma=self.sigma,
+                    refine=refine,
+                )
+            )
+            self.contrastThreshold = result.contrast_threshold
+            self.sigma = result.sigma
+            overlay_images = list(result.overlay_images)
+            manders_vals = list(result.manders)
+            pearson_vals = list(result.pearson)
+            self.registration = result.registration
+            min_m = float(np.amin(result.manders))
+            min_p = float(np.amin(result.pearson))
+            prev_metrics = (min_m, min_p)
+            base_msg = (
+                f"Min Manders: {min_m:.3f}   |   Min Pearson: {min_p:.3f}   "
+                f"(contrastThreshold = {self.contrastThreshold:.3f}, sigma = {self.sigma:.2f})"
+            )
+            message = (
+                f"{summary_note}\n{base_msg}\nAre you satisfied with this registration?"
+                if summary_note
+                else f"{base_msg}\nAre you satisfied with this registration?"
+            )
+        except Exception as exc:
+            logger.warning("4POLAR registration failed: %s", exc)
+            message = format_registration_error(exc)
+            disabled = ("Validate", "Save")
+
+        if self._reg_quality_dialog is not None:
+            self._reg_quality_dialog.blockSignals(True)
+            self._reg_quality_dialog.close()
+            self._reg_quality_dialog = None
+
+        dlg = RegistrationQualityDialog(
+            beads_stem=beadstack.stem,
+            message=message,
+            overlay_images=overlay_images,
+            manders=manders_vals,
+            pearson=pearson_vals,
+            contrast_threshold=self.contrastThreshold,
+            sigma=self.sigma,
+            disabled_labels=disabled,
+            primary_label="Optimize" if disabled else "Validate",
+            parent=self,
+        )
+        self._reg_quality_dialog = dlg
+        dlg.finished.connect(
+            lambda _res, d=dlg: self._handle_registration_quality_choice(
+                d, ims, beadstack, prev_metrics
+            )
+        )
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _handle_registration_quality_choice(
+        self,
+        dlg: RegistrationQualityDialog,
+        ims: List[np.ndarray],
+        beadstack: Stack,
+        prev_metrics: Optional[Tuple[float, float]],
+    ) -> None:
+        if self._reg_quality_dialog is dlg:
+            self._reg_quality_dialog = None
+        choice = dlg.selected_label
+        dlg.deleteLater()
+        if choice == "Validate":
+            pass
+        elif choice == "Save":
+            save_registration(self.registration, beadstack.file)
+            self.registration_path = str(beadstack.file.with_suffix(".pyreg"))
+        elif choice == "Optimize":
+            self._start_registration_optimization(ims, beadstack, prev_metrics)
+        elif choice == "Change":
+            self.registration = {}
+            params_dlg = RegistrationParamsDialog(
+                self.contrastThreshold, self.sigma, parent=self
+            )
+            if params_dlg.exec():
+                ct, sg, do_refine = params_dlg.values()
+                self.contrastThreshold, self.sigma = ct, sg
+                self._run_alignment(ims, beadstack, refine=do_refine)
+            else:
+                self.method_combo.setCurrentText("1PF")
+        else:
+            self.registration = {}
+            self.method_combo.setCurrentText("1PF")
+
+    def _start_registration_optimization(
+        self,
+        ims: List[np.ndarray],
+        beadstack: Stack,
+        prev_metrics: Optional[Tuple[float, float]],
+    ) -> None:
+        self._reg_context = (ims, beadstack, prev_metrics)
+        self._reg_worker = RegistrationOptimizeWorker(
+            ims,
+            beads_stem=beadstack.stem,
+            radius=beadstack.radius,  # type: ignore[attr-defined]
+            centers=beadstack.centers,  # type: ignore[attr-defined]
+            refine_homographies=True,
+            parent=self,
+        )
+        self._reg_worker.progress.connect(self._on_analysis_progress)
+        self._reg_worker.finished_ok.connect(self._on_registration_optimized)
+        self._reg_worker.failed.connect(self._on_registration_opt_failed)
+
+        self.batch_progress.setRange(0, 100)
+        self.batch_progress.setValue(0)
+        self.batch_progress.setVisible(True)
+        self.cancel_batch_button.setEnabled(True)
+        self.cancel_batch_button.setVisible(True)
+        self._update_status_bar("Optimizing 4POLAR registration for Manders & Pearson...")
+        self._reg_worker.start()
+
+    def _on_registration_optimized(self, result: AlignmentResult) -> None:
+        self._reg_worker = None
+        self.batch_progress.setVisible(False)
+        self.cancel_batch_button.setVisible(False)
+        ims, beadstack, prev_metrics = self._reg_context
+        new_m = float(np.amin(result.manders))
+        new_p = float(np.amin(result.pearson))
+        if prev_metrics is not None:
+            note = (
+                f"Optimization complete!\n"
+                f"Manders: {prev_metrics[0]:.3f} \u2192 {new_m:.3f}   |   "
+                f"Pearson: {prev_metrics[1]:.3f} \u2192 {new_p:.3f}"
+            )
+        else:
+            note = "Optimization complete!"
+        self._update_status_bar(
+            f"4POLAR registration optimized (Manders={new_m:.3f}, Pearson={new_p:.3f})"
+        )
+        self._run_alignment(
+            ims, beadstack, precomputed=result, summary_note=note
+        )
+
+    def _on_registration_opt_failed(self, error_msg: str) -> None:
+        self._reg_worker = None
+        self.batch_progress.setVisible(False)
+        self.cancel_batch_button.setVisible(False)
+        self._update_status_bar(f"4POLAR optimization failed: {error_msg}")
+        ims, beadstack, _ = self._reg_context
+        prompt_action(
+            self,
+            f"Automatic optimization failed:\n{error_msg}",
+            ("OK",),
+            title="Optimization Failed",
+            pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
+        )
+        self._run_alignment(ims, beadstack)
+
+    def load_registration_dialog(self) -> None:
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select a Registration File (*.pyreg)",
+            str(self.initial_dir()),
+            "PYREG files (*.pyreg)",
+        )
+        if selected:
+            try:
+                self.registration = load_registration(Path(selected))
+                self.registration_path = selected
+            except Exception as exc:
+                logger.warning("Failed to load registration %s: %s", selected, exc)
+                self._show_registration_failure_dialog(
+                    f"Could not load registration file '{Path(selected).name}'.\n\n"
+                    f"Reason(s):\n• {exc}",
+                    title="Registration Load Failed",
+                )
+
+    def polar_dropdown_callback(self, order: str) -> None:
+        self._refresh_status_hud()
+        if hasattr(self, "stack_unsliced") and self.registration:
+            self.stack = slice_4polar_stack(
+                self.stack_unsliced, self.registration, self.dict_polar[order]
+            )
+            self.compute_intensity(self.stack)
+            self.datastack = self.define_datastack(self.stack)
+            self.crop_limits = None
+            if self.crop_window is not None:
+                self.crop_window.sync_to_image_size(reset_values=True)
+            if self.option_combo.currentText() == "Mask":
+                self._seg_mask = self.get_mask(self.datastack)
+            self.ontab_intensity(update=False)
+            self.ontab_thrsh(update=False)
+            self._refresh_threshold_histogram()
+
+    # ------------------------------------------------------------------
+    # Stack Loading, Controls & Tab Rendering
+    # ------------------------------------------------------------------
+
+    def define_stack(
+        self, file: Path, default_dark: Optional[float] = None
+    ) -> Stack:
+        stack = load_tiff_stack(file, default_dark=default_dark)
+        if default_dark is None:
+            self.set_dark(stack)
+        return stack
+
+    def define_datastack(self, stack: Stack) -> DataStack:
+        ds = DataStack(stack)
+        ds.method = self.method_combo.currentText()
+        return ds
+
+    def open_file(self, file: Path, update_ilow: bool = True) -> None:
+        self.stack = self.define_stack(file)
+        if self.method_combo.currentText().startswith("4POLAR"):
+            if self.registration:
+                self.stack_unsliced = copy.deepcopy(self.stack)
+                self.stack = slice_4polar_stack(
+                    self.stack_unsliced,
+                    self.registration,
+                    self.dict_polar[self.polar_combo.currentText()],
+                )
+            else:
+                prompt_action(
+                    self,
+                    "No 4POLAR registration loaded. Reverting to 1PF.",
+                    ("OK",),
+                    pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=34),
+                )
+                self.method_combo.setCurrentText("1PF")
+
+        if self.stack.nangle >= 2:
+            self.stack_slider.setRange(0, self.stack.nangle)
+            self.stack_slider.setEnabled(True)
+        else:
+            self.stack_slider.setEnabled(False)
+
+        self.filename_label.setText(self.stack.stem)
+        self.tabs.setCurrentIndex(0)
+        self.compute_intensity(self.stack)
+        if update_ilow:
+            self.ilow_input.setText(
+                self.stack.display.format(np.amin(self.stack.intensity))
+            )
+            self.ilow_slider.blockSignals(True)
+            self.ilow_slider.setValue(0)
+            self.ilow_slider.blockSignals(False)
+            self.auto_thrsh_combo.blockSignals(True)
+            self.auto_thrsh_combo.setCurrentText("None")
+            self.auto_thrsh_combo.blockSignals(False)
+
+        self.datastack = self.define_datastack(self.stack)
+        self._seg_mask = np.ones((self.datastack.height, self.datastack.width))
+        self._cancel_direct_drag()
+        self._clear_roi_hover_handle(redraw=False)
+        self.crop_limits = None
+        if self.crop_window is not None:
+            self.crop_window.sync_to_image_size(reset_values=True)
+        if self.roi_manager is not None:
+            self.roi_manager.set_context(
+                self.datastack.rois,
+                default_save_file=self.datastack.file,
+                initial_dir=self.stack.folder,
+                image_size=(self.datastack.width, self.datastack.height),
+            )
+        self.ontab_intensity(update=False)
+        self.ontab_thrsh(update=False)
+        self._refresh_threshold_histogram()
+        self._update_status_bar()
+
+    def update_file_data(self) -> None:
+        self._seg_mask = self.get_mask(self.datastack)
+        if self.option_combo.currentText() == "ROI":
+            roi_dir = self.roifolder if self.roifolder is not None else self.datastack.folder
+            self.datastack.rois = self.get_rois(roi_dir, self.datastack)
+            if self.roi_manager is not None:
+                self.roi_manager.set_rois(self.datastack.rois)
+        else:
+            self.datastack.rois = []
+        self.ontab_intensity(update=False)
+        self.ontab_thrsh(update=False)
+        self._refresh_threshold_histogram()
+
+    def get_mask(self, datastack: DataStack, display: bool = True) -> np.ndarray:
+        mask = np.ones((datastack.height, datastack.width))
+        if self.option_combo.currentText() == "Mask":
+            mask_dir = self.maskfolder if self.maskfolder is not None else datastack.folder
+            loaded = load_mask_file(mask_dir, datastack)
+            if loaded is not None:
+                mask = loaded
+            elif display:
+                prompt_action(
+                    self,
+                    f"The mask for '{datastack.stem}' could not be found.\n"
+                    "Continuing without mask...",
+                    ("OK",),
+                    pixmap=self.icons.pixmap("layers_clear", size=32),
+                )
+            self._seg_mask = mask
+        return mask
+
+    def get_rois(
+        self, roifolder: Path, datastack: DataStack, display: bool = True
+    ) -> List[Dict[str, Any]]:
+        loaded = load_rois_for_stack(roifolder, datastack.name)
+        if loaded is not None:
+            return loaded
+        if display:
+            prompt_action(
+                self,
+                f"ROIs for '{datastack.stem}' could not be found.\n"
+                "Continuing without ROIs...",
+                ("OK",),
+                pixmap=self.icons.pixmap("roi", size=32),
+            )
+        return []
+
+    def contrast_intensity_slider_callback(self, _value: int) -> None:
+        self.ontab_intensity()
+
+    def contrast_intensity_button_callback(self) -> None:
+        self.contrast_intensity_slider.setValue(
+            50 if self.contrast_intensity_slider.value() <= 50 else 100
+        )
+
+    def contrast_thrsh_slider_callback(self, _value: int) -> None:
+        self.ontab_thrsh()
+
+    def contrast_thrsh_button_callback(self) -> None:
+        self.contrast_thrsh_slider.setValue(
+            50 if self.contrast_thrsh_slider.value() <= 50 else 100
+        )
+
+    def change_colormap(self) -> None:
+        self.thrsh_colormap = "gray" if self.thrsh_colormap == "hot" else "hot"
+        self.ontab_thrsh()
+
+    def no_background(self, checked: bool) -> None:
+        if not hasattr(self, "stack"):
+            self.no_background_button.setChecked(False)
+            return
+        self.thrsh_fig.patch.set_facecolor(
+            "#000000" if checked else get_palette(self.theme_mode).plot_bg
+        )
+        self.thrsh_canvas_widget.canvas.draw()
+
+    def dark_switch_callback(self, checked: bool) -> None:
+        if hasattr(self, "stack"):
+            self.dark_input.setEnabled(checked)
+            self.dark_input.setText(self.stack.display.format(self.calculated_dark))
+            if not checked:
+                self.intensity_callback()
+        else:
+            self.dark_input.setEnabled(checked)
+
+    def offset_angle_switch_callback(self, checked: bool) -> None:
+        self.offset_angle_spin.setEnabled(checked)
+
+    def change_polarization_direction(self) -> None:
+        self.polar_dir_value = (
+            "clockwise"
+            if self.polar_dir_value == "counterclockwise"
+            else "counterclockwise"
+        )
+        label = (
+            "Direction: Clockwise"
+            if self.polar_dir_value == "clockwise"
+            else "Direction: Counter-clockwise"
+        )
+        self.polarization_button.setText(label)
+        self.polarization_button.setIcon(
+            self.icons.get(
+                self.polar_dir_value, size=18, pad_right=max(0, ICON_TEXT_GAP_PX - 2)
+            )
+        )
+        self._refresh_status_hud()
+
+    def stack_slider_callback(self, value: int) -> None:
+        if self.method_combo.currentText().startswith("4POLAR"):
+            labels = ("T", "0\u00B0", "45\u00B0", "90\u00B0", "135\u00B0")
+            self.stack_slider_label.setText(labels[min(value, len(labels) - 1)])
+        else:
+            self.stack_slider_label.setText("T" if value == 0 else str(value))
+        self.ontab_intensity()
+
+    def _active_threshold_mask(self) -> Optional[np.ndarray]:
+        if self.option_combo.currentText() == "Mask" and self._seg_mask is not None:
+            return self._seg_mask
+        return None
+
+    def _current_ilow_float(self) -> float:
+        try:
+            return float(self.ilow_input.text())
+        except ValueError:
+            return (
+                float(np.amin(self.datastack.intensity))
+                if hasattr(self, "datastack")
+                else 0.0
+            )
+
+    def _update_kept_pixels_badge(self, ilow_val: float) -> None:
+        if not hasattr(self, "datastack"):
+            self.kept_pixels_label.setText("\u2014")
+            return
+        frac = compute_retained_fraction(
+            self.datastack.intensity, ilow_val, mask=self._active_threshold_mask()
+        )
+        self.kept_pixels_label.setText(f"{frac * 100.0:.1f}% px")
+
+    def _refresh_threshold_histogram(self) -> None:
+        if not hasattr(self, "datastack"):
+            self.thrsh_histogram.set_histogram(None, 0.0)
+            self.kept_pixels_label.setText("\u2014")
+            return
+        hist = compute_intensity_histogram(
+            self.datastack.intensity,
+            nbins=128,
+            log_scale=self.hist_log_check.isChecked(),
+            mask=self._active_threshold_mask(),
+        )
+        ilow_val = self._current_ilow_float()
+        self.thrsh_histogram.set_histogram(hist, ilow_val)
+        self._update_kept_pixels_badge(ilow_val)
+
+    def _apply_ilow_value(
+        self,
+        ilow_val: float,
+        *,
+        update_slider: bool = True,
+        update_input: bool = True,
+        update_histogram: bool = True,
+    ) -> None:
+        if not hasattr(self, "datastack"):
+            return
+        min_v = float(self.datastack.intensity.min())
+        max_v = float(self.datastack.intensity.max())
+        clamped = float(np.clip(ilow_val, min_v, max_v))
+        if update_input:
+            self.ilow_input.setText(self.stack.display.format(clamped))
+        if update_slider:
+            span = max_v - min_v
+            frac = (clamped - min_v) / span if span > 0 else 0.0
+            self.ilow_slider.blockSignals(True)
+            self.ilow_slider.setValue(int(round(frac * 1000)))
+            self.ilow_slider.blockSignals(False)
+        if update_histogram:
+            self.thrsh_histogram.set_threshold(clamped)
+        self._update_kept_pixels_badge(clamped)
+        if hasattr(self, "edge_contours"):
+            self.compute_edges()
+        self.ontab_thrsh()
+
+    def set_histogram_panel_expanded(self, expanded: bool) -> None:
+        """Expand or collapse the intensity histogram & auto-thresholding drawer."""
+        self.thrsh_hist_panel.setVisible(bool(expanded))
+        if expanded:
+            self.hist_toggle_btn.setIcon(self.icons.get("spin_down", size=12))
+            self.hist_toggle_btn.setToolTip(
+                "Hide intensity histogram and automatic thresholding"
+            )
+        else:
+            self.hist_toggle_btn.setIcon(self.icons.get("spin_up", size=12))
+            self.hist_toggle_btn.setToolTip(
+                "Show intensity histogram and automatic thresholding"
+            )
+
+    def toggle_histogram_panel(self) -> None:
+        """Toggle visibility of the intensity histogram & auto-thresholding drawer."""
+        self.set_histogram_panel_expanded(not self.thrsh_hist_panel.isVisible())
+
+    def _reset_auto_threshold_combo_to_none(self) -> None:
+        if self.auto_thrsh_combo.currentText() != "None":
+            self.auto_thrsh_combo.blockSignals(True)
+            self.auto_thrsh_combo.setCurrentText("None")
+            self.auto_thrsh_combo.blockSignals(False)
+
+    def _on_histogram_threshold_changed(self, value: float) -> None:
+        self._reset_auto_threshold_combo_to_none()
+        self._apply_ilow_value(
+            value, update_slider=True, update_input=True, update_histogram=False
+        )
+
+    def _on_auto_threshold_selected(self, _index: int = 0) -> None:
+        method = self.auto_thrsh_combo.currentText()
+        if method == "None":
+            if hasattr(self, "datastack"):
+                min_v = float(self.datastack.intensity.min())
+                self._apply_ilow_value(min_v)
+                self._update_status_bar("Auto-threshold: None (manual)")
+            return
+        self.apply_auto_threshold()
+
+    def apply_auto_threshold(self) -> None:
+        if not hasattr(self, "datastack"):
+            return
+        method = self.auto_thrsh_combo.currentText()
+        if method == "None":
+            return
+        thrsh = compute_auto_threshold(
+            self.datastack.intensity,
+            method=method,
+            mask=self._active_threshold_mask(),
+        )
+        self._apply_ilow_value(thrsh)
+        self._update_status_bar(
+            f"Auto-threshold ({method}): Ilow = {self.stack.display.format(thrsh)}"
+        )
+
+    def ilow_slider_callback(self, value: int) -> None:
+        if not hasattr(self, "datastack"):
+            return
+        self._reset_auto_threshold_combo_to_none()
+        frac = value / 1000.0
+        ilow_val = (
+            frac * float(np.ptp(self.datastack.intensity))
+            + float(self.datastack.intensity.min())
+        )
+        self._apply_ilow_value(
+            ilow_val, update_slider=False, update_input=True, update_histogram=True
+        )
+
+    def ilow2slider_callback(self) -> None:
+        if not hasattr(self, "datastack"):
+            return
+        try:
+            ilow_val = float(self.ilow_input.text())
+        except ValueError:
+            return
+        self._reset_auto_threshold_combo_to_none()
+        self._apply_ilow_value(
+            ilow_val, update_slider=True, update_input=False, update_histogram=True
+        )
+
+    def transparency_slider_callback(self, value: int) -> None:
+        self.transparency_value_label.setText(f"{value}%")
+        self.ontab_thrsh()
+
+    def intensity_callback(self) -> None:
+        self._refresh_status_hud()
+        if not hasattr(self, "stack"):
+            return
+        try:
+            dark_val = float(self.dark_input.text())
+        except ValueError:
+            dark_val = self.calculated_dark
+        if (
+            self.method_combo.currentText() == "1PF"
+            and dark_val < MIN_1PF_DARK_VALUE
+        ):
+            self.dark_input.setText(self.stack.display.format(self.calculated_dark))
+        self.compute_intensity(self.stack)
+        if hasattr(self, "datastack"):
+            self.datastack.intensity = self.stack.intensity
+            frac = self.ilow_slider.value() / 1000.0
+            ilow_val = (
+                frac * float(np.ptp(self.datastack.intensity))
+                + float(self.datastack.intensity.min())
+            )
+            self.ilow_input.setText(self.stack.display.format(ilow_val))
+        self.ontab_intensity(update=False)
+        self.ontab_thrsh(update=False)
+        self._refresh_threshold_histogram()
+        self._update_status_bar()
+
+    def rotation_callback(self) -> None:
+        self.ontab_intensity(update=False)
+
+    def rotation1_callback(self) -> None:
+        self.reference_angle_spin.setValue(0.0)
+        self.ontab_intensity(update=False)
+
+    def compute_intensity(self, stack: Stack) -> None:
+        try:
+            dark = float(self.dark_input.text())
+        except ValueError:
+            dark = 0.0
+        stack.intensity = stack.get_intensity(
+            dark=dark, bin_size=(self.bin_w_spin.value(), self.bin_h_spin.value())
+        )
+
+    def set_dark(self, stack: Stack) -> None:
+        dark = stack.compute_dark()
+        self.calculated_dark = dark
+        self.calculated_dark_label.setText(
+            f"Calculated dark value = {stack.display.format(dark)}"
+        )
+        if not self.dark_switch.isChecked():
+            self.dark_input.setText(stack.display.format(dark))
+
+    def _couple_workspace_canvases(self) -> None:
+        """Synchronize zoom and pan between Intensity and Thresholding / Mask canvases."""
+        if not (hasattr(self, "intensity_axis") and hasattr(self, "thrsh_axis")):
+            return
+        group_key = ("workspace_main",)
+        self._workspace_zoom_links.register(group_key, self.intensity_axis)
+        self._workspace_zoom_links.register(group_key, self.thrsh_axis)
+
+    def _clear_patches(self, ax: plt.Axes, canvas: Any) -> None:
+        if ax is self._roi_hover_ax:
+            self._clear_roi_hover_handle(redraw=False)
+        if ax.patches or ax.texts:
+            for patch in list(ax.patches):
+                patch.remove()
+            for txt in list(ax.texts):
+                txt.remove()
+            canvas.draw_idle()
+
+    def ontab_intensity(self, update: bool = True) -> None:
+        if not (hasattr(self, "stack") or hasattr(self, "datastack")):
+            return
+        intensity = (
+            self.stack.intensity
+            if hasattr(self, "stack")
+            else self.datastack.intensity
+        )
+        idx = self.stack_slider.value()
+        if idx == 0:
+            field = intensity
+            vmin, vmax = float(np.amin(intensity)), float(np.amax(intensity))
+        elif hasattr(self, "stack") and idx <= self.stack.nangle:
+            field = self.stack.values[idx - 1]
+            vmin, vmax = (
+                float(np.amin(self.stack.values)),
+                float(np.amax(self.stack.values)),
+            )
+        else:
+            return
+
+        contrast = max(0.01, self.contrast_intensity_slider.value() / 100.0)
+        field_im = adjust(field, contrast, vmin, vmax)
+        fig_rot = float(self.figure_rotation_spin.value())
+        if fig_rot != 0:
+            field_im = rotate(
+                field_im, fig_rot, reshape=False, mode="constant", cval=vmin
+            )
+
+        height, width = field_im.shape[:2]
+        same_shape = (
+            hasattr(self, "intensity_im")
+            and getattr(self.intensity_im.get_array(), "shape", None) == field_im.shape
+        )
+        if update and same_shape:
+            self.intensity_im.set_data(field_im)
+            self.intensity_axis.set_autoscale_on(False)
+        else:
+            self._workspace_zoom_links.set_enabled(False)
+            try:
+                self.intensity_axis.clear()
+                self.intensity_axis.set_axis_off()
+                self.intensity_im = self.intensity_axis.imshow(
+                    field_im, cmap="gray", interpolation="nearest"
+                )
+                fit_axes_to_image(self.intensity_axis, width, height)
+                self.intensity_canvas_widget.toolbar.update()
+                self.intensity_canvas_widget.toolbar.push_current()
+            finally:
+                self._workspace_zoom_links.set_enabled(True)
+                self._couple_workspace_canvases()
+        self.intensity_im.set_clim(vmin, vmax)
+        canvas = self.intensity_canvas_widget.canvas
+        self._clear_patches(self.intensity_axis, canvas)
+        if hasattr(self, "datastack"):
+            add_roi_patches(
+                self.datastack, self.intensity_axis, canvas, rotation_deg=fig_rot
+            )
+        canvas.draw_idle()
+
+    def ontab_thrsh(self, update: bool = True) -> None:
+        if not hasattr(self, "stack"):
+            return
+        field = self.stack.intensity.copy()
+        if (
+            self.option_combo.currentText() == "Mask"
+            and self._seg_mask is not None
+            and self._seg_mask.shape == field.shape
+        ):
+            field *= self._seg_mask
+        vmin = float(np.amin(self.stack.intensity))
+        vmax = float(np.amax(self.stack.intensity))
+        contrast = max(0.01, self.contrast_thrsh_slider.value() / 100.0)
+        field_im = adjust(self.stack.intensity, contrast, vmin, vmax)
+
+        alphadata = np.ones(field.shape)
+        try:
+            thrsh = float(self.ilow_input.text())
+        except ValueError:
+            thrsh = vmin
+        alpha_bg = max(0.001, self.transparency_slider.value() / 100.0)
+        alphadata[field <= thrsh] *= alpha_bg
+
+        height, width = field_im.shape[:2]
+        same_shape = (
+            hasattr(self, "thrsh_im")
+            and getattr(self.thrsh_im.get_array(), "shape", None) == field_im.shape
+        )
+        if update and same_shape:
+            plt.setp(self.thrsh_im, alpha=alphadata, cmap=self.thrsh_colormap)
+            self.thrsh_im.set_data(field_im)
+            self.thrsh_axis.set_autoscale_on(False)
+        else:
+            self._workspace_zoom_links.set_enabled(False)
+            try:
+                self.thrsh_axis.clear()
+                self.thrsh_axis.set_axis_off()
+                self.thrsh_im = self.thrsh_axis.imshow(
+                    field_im,
+                    cmap=self.thrsh_colormap,
+                    alpha=alphadata,
+                    interpolation="nearest",
+                )
+                fit_axes_to_image(self.thrsh_axis, width, height)
+                self.thrsh_canvas_widget.toolbar.update()
+                self.thrsh_canvas_widget.toolbar.push_current()
+            finally:
+                self._workspace_zoom_links.set_enabled(True)
+                self._couple_workspace_canvases()
+        self.thrsh_im.set_clim(vmin, vmax)
+
+        canvas = self.thrsh_canvas_widget.canvas
+        self._clear_patches(self.thrsh_axis, canvas)
+        if hasattr(self, "plot_edges"):
+            for edge in self.plot_edges:
+                edge.pop(0).remove()
+            delattr(self, "plot_edges")
+        if hasattr(self, "datastack"):
+            add_roi_patches(
+                self.datastack,
+                self.thrsh_axis,
+                canvas,
+                apply_rotation=False,
+            )
+        if hasattr(self, "edge_contours"):
+            self.plot_edges = [
+                self.thrsh_axis.plot(
+                    contour[:, 0], contour[:, 1], "-", color=BLUE[0], lw=1
+                )
+                for contour in self.edge_contours
+            ]
+        canvas.draw_idle()
+
+    # ------------------------------------------------------------------
+    # Interactive Canvas Tools (Add ROI, Angle Ruler, Crosshair)
+    # ------------------------------------------------------------------
+
+    def _disconnect_canvas_cids(self, canvas: Any) -> None:
+        for attr in ("_cid1", "_cid2", "_cid3", "_cid_key", "_cid_scroll"):
+            cid = getattr(self, attr, None)
+            if cid is not None:
+                canvas.mpl_disconnect(cid)
+                setattr(self, attr, None)
+
+    def _clear_roi_drawing_artists(self, canvas: Any) -> None:
+        if hasattr(self, "_hroi"):
+            while self._hroi.lines:
+                self._hroi.lines.pop().remove()
+        if self._roi_preview_line is not None:
+            self._roi_preview_line.remove()
+            self._roi_preview_line = None
+        canvas.draw_idle()
+
+    def _cancel_roi_drawing(self) -> None:
+        if not self._adding_roi:
+            return
+        canvas = self.thrsh_canvas_widget.canvas
+        self._adding_roi = False
+        self._roi_draw_angle = 0.0
+        self._roi_last_cursor = None
+        self._disconnect_canvas_cids(canvas)
+        self._clear_roi_drawing_artists(canvas)
+        self.add_roi_button.setChecked(False)
+        self._update_status_bar()
+
+    def _populate_roi_shape_submenu(
+        self, parent_menu: QMenu, *, persist: bool = True
+    ) -> QMenu:
+        """Add an exclusive ``ROI Shape`` submenu synced across sidebar and menubar."""
+        shape_menu = parent_menu.addMenu("ROI Shape")
+        group = QActionGroup(shape_menu)
+        group.setExclusive(True)
+        for shape in ("Polygon / Freeform", "Rectangle", "Ellipse"):
+            act = shape_menu.addAction(shape)
+            act.setCheckable(True)
+            act.setChecked(shape == self.roi_shape)
+            act.triggered.connect(
+                lambda _checked=False, s=shape: self.set_roi_shape(s)
+            )
+            group.addAction(act)
+            if persist:
+                self._roi_shape_actions.setdefault(shape, []).append(act)
+        return shape_menu
+
+    def _update_add_roi_tooltip(self) -> None:
+        if not hasattr(self, "add_roi_button"):
+            return
+        self.add_roi_button.setToolTip(
+            f"Draw a region of interest on Thresholding / Mask (Shape: {self.roi_shape}):\n"
+            "\u2022 Polygon: left-click vertices, Backspace to undo, double-click to finish\n"
+            "\u2022 Freeform: right-drag contour\n"
+            "\u2022 Rectangle / Ellipse: left-drag to draw; scroll wheel or [ / ] to rotate\n"
+            "\u2022 Tip: Hover an ROI center to move it, or its top-right corner to rotate it\n"
+            "\u2022 Esc: cancel"
+        )
+
+    def set_roi_shape(self, shape: str) -> None:
+        """Select active ROI drawing shape and synchronize all shape menus."""
+        if shape not in ("Polygon / Freeform", "Rectangle", "Ellipse"):
+            shape = "Polygon / Freeform"
+        self.roi_shape = shape
+        for s_name, actions in self._roi_shape_actions.items():
+            for act in actions:
+                act.blockSignals(True)
+                act.setChecked(s_name == shape)
+                act.blockSignals(False)
+        self._update_add_roi_tooltip()
+        self._on_roi_shape_changed(shape)
+
+    def _on_roi_shape_changed(self, _shape: str) -> None:
+        if self._adding_roi:
+            canvas = self.thrsh_canvas_widget.canvas
+            self._roi_draw_angle = 0.0
+            self._clear_roi_drawing_artists(canvas)
+            self._hroi = ROI()
+            self._update_roi_drawing_status()
+
+    def _update_roi_drawing_status(self) -> None:
+        shape = self.roi_shape
+        if shape == "Polygon / Freeform":
+            n_pts = len(self._hroi.x) if hasattr(self, "_hroi") else 0
+            self._update_status_bar(
+                f"Drawing Polygon ({n_pts} vertex/vertices) — "
+                "Left-click to add, Backspace to undo, Double-click to finish, Esc to cancel"
+            )
+        else:
+            self._update_status_bar(
+                f"Drawing {shape} ROI (angle: {self._roi_draw_angle:.0f}\u00B0) — "
+                "Left-drag to size, scroll wheel or [ / ] to rotate, release to confirm, Esc to cancel"
+            )
+
+    def _redraw_shape_preview(self) -> None:
+        shape = self.roi_shape
+        if (
+            shape not in ("Rectangle", "Ellipse")
+            or not hasattr(self, "_hroi")
+            or not self._hroi.start_point
+            or self._roi_last_cursor is None
+            or self._roi_preview_line is None
+        ):
+            return
+        x, y = self._roi_last_cursor
+        verts = (
+            make_rectangle_vertices(
+                self._hroi.start_point, (x, y), angle_deg=self._roi_draw_angle
+            )
+            if shape == "Rectangle"
+            else make_ellipse_vertices(
+                self._hroi.start_point, (x, y), angle_deg=self._roi_draw_angle
+            )
+        )
+        closed_x = np.append(verts[0], verts[0, 0])
+        closed_y = np.append(verts[1], verts[1, 0])
+        self._roi_preview_line.set_data(closed_x, closed_y)
+        self._update_roi_drawing_status()
+        self.thrsh_canvas_widget.canvas.draw_idle()
+
+    def _nudge_draw_angle(self, delta_deg: float) -> None:
+        shape = self.roi_shape
+        if not self._adding_roi or shape not in ("Rectangle", "Ellipse"):
+            return
+        self._roi_draw_angle = (self._roi_draw_angle + delta_deg) % 360.0
+        self._redraw_shape_preview()
+
+    def add_roi_callback(self) -> None:
+        if not hasattr(self, "stack"):
+            self.add_roi_button.setChecked(False)
+            return
+        self._cancel_direct_drag()
+        self._clear_roi_hover_handle(redraw=True)
+        if self._adding_roi:
+            self._cancel_roi_drawing()
+            return
+
+        canvas = self.thrsh_canvas_widget.canvas
+        self._adding_roi = True
+        self._roi_draw_angle = 0.0
+        self._roi_last_cursor = None
+        self.add_roi_button.setChecked(True)
+        self.thrsh_canvas_widget.toolbar.reset_mode()
+        self.tabs.setCurrentIndex(1)
+        self._hroi = ROI()
+        self._cid1 = canvas.mpl_connect(
+            "motion_notify_event",
+            lambda event: self._add_roi_motion(event, self._hroi),
+        )
+        self._cid2 = canvas.mpl_connect(
+            "button_press_event",
+            lambda event: self._add_roi_press(event, self._hroi),
+        )
+        self._cid3 = canvas.mpl_connect(
+            "button_release_event",
+            lambda event: self._add_roi_release(event, self._hroi),
+        )
+        self._cid_key = canvas.mpl_connect(
+            "key_press_event", self._on_roi_canvas_key_press
+        )
+        self._cid_scroll = canvas.mpl_connect(
+            "scroll_event", self._on_roi_draw_scroll
+        )
+        self._update_roi_drawing_status()
+
+    def _on_roi_draw_scroll(self, event: Any) -> None:
+        if not self._adding_roi or event.inaxes != self.thrsh_axis:
+            return
+        step = 1.0 if (event.key and "shift" in event.key.lower()) else 5.0
+        direction = 1.0 if getattr(event, "step", 1) > 0 else -1.0
+        self._nudge_draw_angle(direction * step)
+
+    def _on_roi_canvas_key_press(self, event: Any) -> None:
+        if not self._adding_roi:
+            return
+        key = (event.key or "").lower()
+        if key in ("backspace", "delete"):
+            self._undo_last_roi_vertex()
+        elif key == "escape":
+            self._cancel_roi_drawing()
+        elif key in ("[", "q", "shift+[", "shift+q"):
+            self._nudge_draw_angle(1.0 if "shift" in key else 5.0)
+        elif key in ("]", "e", "shift+]", "shift+e"):
+            self._nudge_draw_angle(-1.0 if "shift" in key else -5.0)
+
+    def _undo_last_roi_vertex(self) -> None:
+        if (
+            not self._adding_roi
+            or self.roi_shape != "Polygon / Freeform"
+            or not hasattr(self, "_hroi")
+            or not self._hroi.x
+        ):
+            return
+        roi = self._hroi
+        canvas = self.thrsh_canvas_widget.canvas
+        roi.x.pop()
+        roi.y.pop()
+        if roi.lines:
+            roi.lines.pop().remove()
+
+        if roi.x:
+            roi.previous_point = [roi.x[-1], roi.y[-1]]
+            if self._roi_preview_line is not None:
+                cx, cy = self._roi_last_cursor or (roi.x[-1], roi.y[-1])
+                self._roi_preview_line.set_data([roi.x[-1], cx], [roi.y[-1], cy])
+        else:
+            roi.start_point = []
+            roi.previous_point = []
+            if self._roi_preview_line is not None:
+                self._roi_preview_line.remove()
+                self._roi_preview_line = None
+        self._update_roi_drawing_status()
+        canvas.draw_idle()
+
+    def _finalize_roi(
+        self,
+        vertices: np.ndarray,
+        label_pos: Tuple[float, float],
+        *,
+        shape: str = "Polygon",
+        angle: float = 0.0,
+    ) -> None:
+        canvas = self.thrsh_canvas_widget.canvas
+        self._disconnect_canvas_cids(canvas)
+        self._adding_roi = False
+        self._roi_last_cursor = None
+        self.add_roi_button.setChecked(False)
+
+        choice = prompt_action(
+            self,
+            message="Add this region of interest?",
+            button_labels=("Yes", "No"),
+            title="Add ROI",
+            pixmap=self.icons.pixmap("roi", color=ORANGE[0], size=32),
+            primary_label="Yes",
+        )
+        self._clear_roi_drawing_artists(canvas)
+        if choice == "Yes":
+            indx = (
+                self.datastack.rois[-1]["indx"] + 1
+                if self.datastack.rois
+                else 1
+            )
+            new_roi = {
+                "indx": indx,
+                "label": label_pos,
+                "vertices": vertices,
+                "shape": shape,
+                "angle": angle,
+                "ILow": self.ilow_input.text(),
+                "label 1": "",
+                "label 2": "",
+                "label 3": "",
+                "select": True,
+            }
+            self.datastack.rois.append(new_roi)
+            self.ontab_intensity()
+            self.ontab_thrsh()
+            if self.roi_manager is not None:
+                self.roi_manager.append_roi(new_roi)
+        self._update_status_bar()
+
+    def _add_roi_motion(self, event: MouseEvent, roi: ROI) -> None:
+        self.thrsh_canvas_widget.toolbar.reset_mode()
+        if event.inaxes != self.thrsh_axis:
+            return
+        x, y = float(event.xdata), float(event.ydata)
+        self._roi_last_cursor = (x, y)
+        canvas = self.thrsh_canvas_widget.canvas
+        shape = self.roi_shape
+
+        if shape in ("Rectangle", "Ellipse"):
+            if not roi.start_point or self._roi_preview_line is None:
+                return
+            self._redraw_shape_preview()
+            return
+
+        # Polygon / Freeform mode
+        if not roi.x:
+            return
+        if event.button in (None, 1) and self._roi_preview_line is not None:
+            self._roi_preview_line.set_data(
+                [roi.previous_point[0], x], [roi.previous_point[1], y]
+            )
+            canvas.draw_idle()
+        elif event.button == 3:
+            line = plt.Line2D(
+                [roi.previous_point[0], x], [roi.previous_point[1], y], color="w"
+            )
+            roi.lines.append(line)
+            roi.previous_point = [x, y]
+            roi.x.append(x)
+            roi.y.append(y)
+            self.thrsh_axis.add_line(line)
+            if self._roi_preview_line is not None:
+                self._roi_preview_line.set_data([x, x], [y, y])
+            canvas.draw_idle()
+
+    def _add_roi_press(self, event: MouseEvent, roi: ROI) -> None:
+        if event.inaxes != self.thrsh_axis:
+            return
+        x, y = float(event.xdata), float(event.ydata)
+        canvas = self.thrsh_canvas_widget.canvas
+        shape = self.roi_shape
+
+        if shape in ("Rectangle", "Ellipse"):
+            if event.button != 1:
+                return
+            self._roi_draw_angle = 0.0
+            roi.start_point = [x, y]
+            self._roi_last_cursor = (x, y)
+            if self._roi_preview_line is not None:
+                self._roi_preview_line.remove()
+            self._roi_preview_line = plt.Line2D(
+                [x, x], [y, y], lw=1.8, color="w", linestyle="-"
+            )
+            self.thrsh_axis.add_line(self._roi_preview_line)
+            self._update_roi_drawing_status()
+            canvas.draw_idle()
+            return
+
+        # Polygon / Freeform mode
+        if event.button not in (1, 3):
+            return
+        if not event.dblclick:
+            if not roi.x:
+                marker = plt.Line2D([x], [y], marker="o", color="w")
+                roi.lines = [marker]
+                roi.start_point = [x, y]
+                roi.previous_point = [x, y]
+                roi.x, roi.y = [x], [y]
+                self.thrsh_axis.add_line(marker)
+                self._roi_preview_line = plt.Line2D(
+                    [x, x], [y, y], color=ORANGE[0], linestyle="--", lw=1.5
+                )
+                self.thrsh_axis.add_line(self._roi_preview_line)
+            else:
+                seg = plt.Line2D(
+                    [roi.previous_point[0], x],
+                    [roi.previous_point[1], y],
+                    marker="o",
+                    color="w",
+                )
+                roi.lines.append(seg)
+                roi.previous_point = [x, y]
+                roi.x.append(x)
+                roi.y.append(y)
+                self.thrsh_axis.add_line(seg)
+                if self._roi_preview_line is not None:
+                    self._roi_preview_line.set_data([x, x], [y, y])
+            self._update_roi_drawing_status()
+            canvas.draw_idle()
+        elif len(roi.x) >= 3:
+            if self._roi_preview_line is not None:
+                self._roi_preview_line.remove()
+                self._roi_preview_line = None
+            closing = plt.Line2D(
+                [roi.previous_point[0], roi.start_point[0]],
+                [roi.previous_point[1], roi.start_point[1]],
+                marker="o",
+                color="w",
+            )
+            roi.lines.append(closing)
+            self.thrsh_axis.add_line(closing)
+            canvas.draw()
+            vertices = np.asarray([roi.x, roi.y], dtype=float)
+            self._finalize_roi(vertices, (roi.x[0], roi.y[0]), shape="Polygon")
+
+    def _add_roi_release(self, event: MouseEvent, roi: ROI) -> None:
+        shape = self.roi_shape
+        if (
+            shape not in ("Rectangle", "Ellipse")
+            or event.button != 1
+            or not roi.start_point
+            or event.inaxes != self.thrsh_axis
+        ):
+            return
+        x, y = float(event.xdata), float(event.ydata)
+        dx = abs(x - roi.start_point[0])
+        dy = abs(y - roi.start_point[1])
+        if dx < 2.0 or dy < 2.0:
+            roi.start_point = []
+            if self._roi_preview_line is not None:
+                self._roi_preview_line.remove()
+                self._roi_preview_line = None
+            self.thrsh_canvas_widget.canvas.draw_idle()
+            return
+
+        draw_angle = self._roi_draw_angle
+        if shape == "Rectangle":
+            verts = make_rectangle_vertices(
+                roi.start_point, (x, y), angle_deg=draw_angle
+            )
+            label_pos = (float(verts[0, 0]), float(verts[1, 0]))
+        else:
+            verts = make_ellipse_vertices(
+                roi.start_point, (x, y), angle_deg=draw_angle
+            )
+            label_pos = (
+                0.5 * (roi.start_point[0] + x),
+                0.5 * (roi.start_point[1] + y),
+            )
+        self._roi_draw_angle = 0.0
+        self.thrsh_canvas_widget.canvas.draw()
+        self._finalize_roi(verts, label_pos, shape=shape, angle=draw_angle)
+
+    # ------------------------------------------------------------------
+    # ImageJ-style ROI Options & Interactive Move / Rotate
+    # ------------------------------------------------------------------
+
+    def _target_rois_for_options(
+        self, specific_roi: Optional[Dict[str, Any]] = None
+    ) -> List[Dict[str, Any]]:
+        if isinstance(specific_roi, dict):
+            return [specific_roi]
+        if not hasattr(self, "datastack") or not self.datastack.rois:
+            return []
+        selected = [r for r in self.datastack.rois if r.get("select", True)]
+        return selected if selected else list(self.datastack.rois)
+
+    def _refresh_after_roi_option(self, *, sync_table: bool = False) -> None:
+        self.ontab_intensity()
+        self.ontab_thrsh()
+        if sync_table and self.roi_manager is not None and hasattr(self, "datastack"):
+            self.roi_manager.set_rois(self.datastack.rois)
+
+    def roi_specify_callback(self) -> None:
+        if not hasattr(self, "datastack"):
+            return
+        dlg = SpecifyROIDialog(
+            self.datastack.width,
+            self.datastack.height,
+            default_shape=self.roi_shape,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        verts, label_pos, angle = dlg.build_roi_geometry()
+        indx = (
+            self.datastack.rois[-1]["indx"] + 1
+            if self.datastack.rois
+            else 1
+        )
+        new_roi = {
+            "indx": indx,
+            "label": label_pos,
+            "vertices": verts,
+            "shape": "Ellipse" if dlg.oval_check.isChecked() else "Rectangle",
+            "angle": angle,
+            "ILow": self.ilow_input.text(),
+            "label 1": "",
+            "label 2": "",
+            "label 3": "",
+            "select": True,
+        }
+        self.datastack.rois.append(new_roi)
+        self.tabs.setCurrentIndex(1)
+        self._refresh_after_roi_option(sync_table=True)
+        self._update_status_bar(f"Created ROI #{indx} via Specify")
+
+    def roi_rotate_dialog_callback(
+        self, specific_roi: Optional[Dict[str, Any]] = None
+    ) -> None:
+        targets = self._target_rois_for_options(specific_roi)
+        if not targets:
+            return
+        if self.tabs.currentIndex() not in (0, 1):
+            self.tabs.setCurrentIndex(1)
+        dlg = RotateROIDialog(
+            targets,
+            image_size=(self.datastack.width, self.datastack.height),
+            on_preview=self._refresh_after_roi_option,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._update_status_bar(
+                f"Rotated {len(targets)} ROI(s) by {dlg.angle_spin.value():+.1f}\u00B0"
+            )
+
+    def roi_translate_dialog_callback(
+        self, specific_roi: Optional[Dict[str, Any]] = None
+    ) -> None:
+        targets = self._target_rois_for_options(specific_roi)
+        if not targets:
+            return
+        if self.tabs.currentIndex() not in (0, 1):
+            self.tabs.setCurrentIndex(1)
+        dlg = TranslateROIDialog(
+            targets, on_preview=self._refresh_after_roi_option, parent=self
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._update_status_bar(
+                f"Translated {len(targets)} ROI(s) by "
+                f"({dlg.dx_spin.value():+.1f}, {dlg.dy_spin.value():+.1f}) px"
+            )
+
+    def roi_scale_dialog_callback(
+        self, specific_roi: Optional[Dict[str, Any]] = None
+    ) -> None:
+        targets = self._target_rois_for_options(specific_roi)
+        if not targets:
+            return
+        if self.tabs.currentIndex() not in (0, 1):
+            self.tabs.setCurrentIndex(1)
+        dlg = ScaleROIDialog(
+            targets, on_preview=self._refresh_after_roi_option, parent=self
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._update_status_bar(
+                f"Scaled {len(targets)} ROI(s) by "
+                f"({dlg.sx_spin.value():.2f}\u00D7, {dlg.sy_spin.value():.2f}\u00D7)"
+            )
+
+    def roi_enlarge_dialog_callback(
+        self, specific_roi: Optional[Dict[str, Any]] = None
+    ) -> None:
+        targets = self._target_rois_for_options(specific_roi)
+        if not targets:
+            return
+        if self.tabs.currentIndex() not in (0, 1):
+            self.tabs.setCurrentIndex(1)
+        dlg = EnlargeROIDialog(
+            targets, on_preview=self._refresh_after_roi_option, parent=self
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._update_status_bar(
+                f"Enlarged {len(targets)} ROI(s) by {dlg.pixels_spin.value():+.1f} px"
+            )
+
+    def roi_fit_rectangle_callback(
+        self, specific_roi: Optional[Dict[str, Any]] = None
+    ) -> None:
+        targets = self._target_rois_for_options(specific_roi)
+        if not targets:
+            return
+        for roi in targets:
+            fit_rectangle_roi(roi)
+        self._refresh_after_roi_option()
+        self._update_status_bar(f"Fitted bounding rectangle to {len(targets)} ROI(s)")
+
+    def roi_fit_ellipse_callback(
+        self, specific_roi: Optional[Dict[str, Any]] = None
+    ) -> None:
+        targets = self._target_rois_for_options(specific_roi)
+        if not targets:
+            return
+        for roi in targets:
+            fit_ellipse_roi(roi)
+        self._refresh_after_roi_option()
+        self._update_status_bar(f"Fitted ellipse to {len(targets)} ROI(s)")
+
+    def roi_convex_hull_callback(
+        self, specific_roi: Optional[Dict[str, Any]] = None
+    ) -> None:
+        targets = self._target_rois_for_options(specific_roi)
+        if not targets:
+            return
+        for roi in targets:
+            convex_hull_roi(roi)
+        self._refresh_after_roi_option()
+        self._update_status_bar(f"Computed convex hull for {len(targets)} ROI(s)")
+
+    def roi_duplicate_callback(
+        self, specific_roi: Optional[Dict[str, Any]] = None
+    ) -> None:
+        targets = self._target_rois_for_options(specific_roi)
+        if not targets:
+            return
+        next_idx = self.datastack.rois[-1]["indx"] + 1
+        for roi in targets:
+            self.datastack.rois.append(duplicate_roi(roi, next_idx))
+            next_idx += 1
+        self._refresh_after_roi_option(sync_table=True)
+        self._update_status_bar(f"Duplicated {len(targets)} ROI(s)")
+
+    def roi_set_all_selected(self, selected: bool) -> None:
+        if not hasattr(self, "datastack") or not self.datastack.rois:
+            return
+        for roi in self.datastack.rois:
+            roi["select"] = selected
+        self._refresh_after_roi_option(sync_table=True)
+
+    def roi_delete_single_callback(self, target_roi: Dict[str, Any]) -> None:
+        if not hasattr(self, "datastack"):
+            return
+        if target_roi in self.datastack.rois:
+            self.datastack.rois.remove(target_roi)
+            for new_idx, roi in enumerate(self.datastack.rois, start=1):
+                roi["indx"] = new_idx
+            self._refresh_after_roi_option(sync_table=True)
+            self._update_status_bar("Deleted ROI")
+
+    def roi_delete_all_callback(self) -> None:
+        if not hasattr(self, "datastack") or not self.datastack.rois:
+            return
+        choice = prompt_action(
+            self,
+            message=f"Delete all {len(self.datastack.rois)} ROI(s)?",
+            button_labels=("Delete", "Cancel"),
+            title="Delete All ROIs",
+            pixmap=self.icons.pixmap("delete", color=ORANGE[0], size=32),
+            primary_label="Cancel",
+        )
+        if choice == "Delete":
+            self.datastack.rois.clear()
+            self._refresh_after_roi_option(sync_table=True)
+            self._update_status_bar("Cleared all ROIs")
+
+    def roi_export_imagej_callback(
+        self, specific_roi: Optional[Dict[str, Any]] = None
+    ) -> None:
+        targets = self._target_rois_for_options(specific_roi)
+        if not targets or not hasattr(self, "datastack"):
+            return
+        default_suffix = ".roi" if len(targets) == 1 else ".zip"
+        default_path = str(self.datastack.file.with_suffix(default_suffix))
+        selected, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export ROIs for ImageJ / Fiji",
+            default_path,
+            "ImageJ ROI Set (*.zip);;ImageJ Single ROI (*.roi)",
+        )
+        if not selected:
+            return
+        out_path = save_rois_imagej(targets, Path(selected))
+        if out_path is not None:
+            self._update_status_bar(
+                f"Exported {len(targets)} ROI(s) for ImageJ to {out_path.name}"
+            )
+
+    def _bind_roi_canvas_events(
+        self, canvas_widget: PyPOLARCanvasWidget, ax: plt.Axes
+    ) -> None:
+        """Connect always-on ROI hover, move, rotate, and context-menu events to ``canvas_widget``."""
+        canvas = canvas_widget.canvas
+        canvas.mpl_connect(
+            "button_press_event",
+            lambda ev, cw=canvas_widget, a=ax: self._on_roi_canvas_press(ev, cw, a),
+        )
+        canvas.mpl_connect(
+            "motion_notify_event",
+            lambda ev, cw=canvas_widget, a=ax: self._on_roi_canvas_motion(ev, cw, a),
+        )
+        canvas.mpl_connect(
+            "button_release_event",
+            lambda ev, cw=canvas_widget, a=ax: self._on_roi_canvas_release(ev, cw, a),
+        )
+        canvas.mpl_connect(
+            "axes_leave_event",
+            lambda ev, a=ax: self._on_roi_axes_leave(ev, a),
+        )
+
+    def _canvas_fig_rotation(self, ax: plt.Axes) -> float:
+        """Return display rotation (deg) applied on ``ax`` (only Intensity tab rotates visually)."""
+        if ax is getattr(self, "intensity_axis", None):
+            return float(self.figure_rotation_spin.value())
+        return 0.0
+
+    def _canvas_to_roi_xy(
+        self, ax: plt.Axes, x: float, y: float
+    ) -> Tuple[float, float]:
+        """Map displayed canvas coordinates ``(x, y)`` into unrotated ROI coordinates."""
+        fig_rot = self._canvas_fig_rotation(ax)
+        if fig_rot == 0.0 or not hasattr(self, "datastack"):
+            return x, y
+        center = (self.datastack.width / 2.0, self.datastack.height / 2.0)
+        pt = rotate_points(np.array([x, y], dtype=float), -fig_rot, center)
+        return float(pt[0]), float(pt[1])
+
+    def _roi_to_canvas_verts(self, ax: plt.Axes, verts: np.ndarray) -> np.ndarray:
+        """Map unrotated ``(2, N)`` ROI vertices into displayed coordinates on ``ax``."""
+        fig_rot = self._canvas_fig_rotation(ax)
+        if fig_rot == 0.0 or not hasattr(self, "datastack"):
+            return verts
+        center = (self.datastack.width / 2.0, self.datastack.height / 2.0)
+        return rotate_points(verts.T, fig_rot, center).T
+
+    def _roi_to_canvas_xy(
+        self, ax: plt.Axes, x: float, y: float
+    ) -> Tuple[float, float]:
+        """Map a single unrotated ROI point ``(x, y)`` into displayed coordinates on ``ax``."""
+        fig_rot = self._canvas_fig_rotation(ax)
+        if fig_rot == 0.0 or not hasattr(self, "datastack"):
+            return x, y
+        center = (self.datastack.width / 2.0, self.datastack.height / 2.0)
+        pt = rotate_points(np.array([x, y], dtype=float), fig_rot, center)
+        return float(pt[0]), float(pt[1])
+
+    def _display_rois_for_ax(self, ax: plt.Axes) -> List[Dict[str, Any]]:
+        """Return ROI views with vertices in displayed coordinates on ``ax``."""
+        fig_rot = self._canvas_fig_rotation(ax)
+        if fig_rot == 0.0 or not hasattr(self, "datastack"):
+            return self.datastack.rois
+        center = (self.datastack.width / 2.0, self.datastack.height / 2.0)
+        return [
+            {
+                "select": r.get("select", True),
+                "shape": infer_roi_shape(r),
+                "angle": (float(r.get("angle", 0.0)) + fig_rot) % 360.0,
+                "vertices": rotate_points(
+                    np.asarray(r["vertices"], dtype=float).T, fig_rot, center
+                ).T,
+            }
+            for r in self.datastack.rois
+        ]
+
+    def _roi_handle_hit_radius(self, ax: plt.Axes) -> float:
+        """Return a ~14 screen-pixel hit radius converted to data coordinates on ``ax``."""
+        x0, x1 = ax.get_xlim()
+        y0, y1 = ax.get_ylim()
+        try:
+            bbox = ax.get_window_extent()
+            px_w = max(1.0, float(bbox.width))
+            px_h = max(1.0, float(bbox.height))
+            data_per_px = max(abs(x1 - x0) / px_w, abs(y1 - y0) / px_h)
+            return max(1.0, 14.0 * data_per_px)
+        except Exception:
+            span = min(abs(x1 - x0), abs(y1 - y0))
+            return max(4.0, 0.03 * span)
+
+    def _can_interact_with_rois(
+        self, canvas_widget: PyPOLARCanvasWidget, ax: plt.Axes
+    ) -> bool:
+        if (
+            self._adding_roi
+            or not hasattr(self, "datastack")
+            or (ax is getattr(self, "intensity_axis", None) and self._computing_angle)
+            or self._cid1 is not None
+        ):
+            return False
+        return str(getattr(canvas_widget.toolbar.mode, "name", "NONE")) == "NONE"
+
+    @staticmethod
+    def _resize_cursor_for_handle(
+        local: Tuple[int, int], angle_deg: float
+    ) -> Qt.CursorShape:
+        """Pick an appropriate directional Qt resize cursor for a rotated box handle."""
+        sx, sy = local
+        vec = rotate_points(np.array([float(sx), float(sy)]), angle_deg, (0.0, 0.0))
+        ang = float(np.rad2deg(np.arctan2(vec[1], vec[0]))) % 180.0
+        if ang < 22.5 or ang >= 157.5:
+            return Qt.CursorShape.SizeHorCursor
+        if ang < 67.5:
+            return Qt.CursorShape.SizeFDiagCursor
+        if ang < 112.5:
+            return Qt.CursorShape.SizeVerCursor
+        return Qt.CursorShape.SizeBDiagCursor
+
+    def _clear_roi_hover_handle(self, *, redraw: bool = True) -> None:
+        had_handle = bool(self._roi_hover_artists or self._roi_hover_key is not None)
+        while self._roi_hover_artists:
+            artist = self._roi_hover_artists.pop()
+            try:
+                artist.remove()
+            except ValueError:
+                pass
+        canvas = self._roi_hover_canvas
+        self._roi_hover_key = None
+        self._roi_hover_ax = None
+        self._roi_hover_canvas = None
+        if had_handle and canvas is not None:
+            canvas.unsetCursor()
+            if redraw:
+                canvas.draw_idle()
+
+    def _show_roi_hover_handle(
+        self,
+        ax: plt.Axes,
+        canvas: Any,
+        handle: Dict[str, Any],
+    ) -> None:
+        roi_idx = int(handle["roi_idx"])
+        kind = str(handle["kind"])
+        sub_key = handle.get("local") or handle.get("vertex_idx")
+        hover_key = (roi_idx, kind, sub_key)
+        if self._roi_hover_key == hover_key and self._roi_hover_ax is ax:
+            return
+        self._clear_roi_hover_handle(redraw=True)
+        if not hasattr(self, "datastack") or not (0 <= roi_idx < len(self.datastack.rois)):
+            return
+        roi = self.datastack.rois[roi_idx]
+        disp_verts = self._roi_to_canvas_verts(
+            ax, np.asarray(roi["vertices"], dtype=float)
+        )
+        cx, cy = roi_center(disp_verts)
+        hx, hy = handle["pos"]
+        artists: List[Any] = []
+
+        if kind == "center":
+            dot = plt.Line2D(
+                [cx],
+                [cy],
+                marker="o",
+                markersize=7,
+                markerfacecolor=ORANGE[0],
+                markeredgecolor="white",
+                markeredgewidth=1.3,
+                linestyle="none",
+                zorder=7,
+            )
+            ax.add_line(dot)
+            artists.append(dot)
+            canvas.setCursor(Qt.CursorShape.SizeAllCursor)
+            self._update_status_bar(
+                f"ROI #{roi['indx']} — Drag center dot to move"
+            )
+        elif kind == "rotate":
+            tx, ty = roi_top_right_corner(disp_verts)
+            arm = plt.Line2D(
+                [cx, tx],
+                [cy, ty],
+                color=ORANGE[0],
+                lw=1.1,
+                linestyle="--",
+                alpha=0.75,
+                zorder=6,
+            )
+            pivot = plt.Line2D(
+                [cx],
+                [cy],
+                marker="+",
+                markersize=7,
+                color="white",
+                markeredgewidth=1.3,
+                linestyle="none",
+                alpha=0.85,
+                zorder=6,
+            )
+            knob = plt.Line2D(
+                [tx],
+                [ty],
+                marker="D",
+                markersize=7,
+                markerfacecolor=ORANGE[0],
+                markeredgecolor="white",
+                markeredgewidth=1.3,
+                linestyle="none",
+                zorder=7,
+            )
+            for artist in (arm, pivot, knob):
+                ax.add_line(artist)
+                artists.append(artist)
+            canvas.setCursor(Qt.CursorShape.OpenHandCursor)
+            self._update_status_bar(
+                f"ROI #{roi['indx']} — Drag top-right corner to rotate (hold Shift for 15\u00B0 steps)"
+            )
+        elif kind == "resize":
+            if handle.get("shape") == "Ellipse":
+                (bcx, bcy), bw, bh, bang = roi_oriented_box(
+                    {
+                        "vertices": disp_verts,
+                        "shape": "Ellipse",
+                        "angle": (
+                            float(roi.get("angle", 0.0)) + self._canvas_fig_rotation(ax)
+                        )
+                        % 360.0,
+                    }
+                )
+                box = make_rectangle_vertices(
+                    (bcx - 0.5 * bw, bcy - 0.5 * bh),
+                    (bcx + 0.5 * bw, bcy + 0.5 * bh),
+                    angle_deg=bang,
+                )
+                box_line = plt.Line2D(
+                    np.append(box[0], box[0, 0]),
+                    np.append(box[1], box[1, 0]),
+                    color=ORANGE[0],
+                    lw=1.0,
+                    linestyle=":",
+                    alpha=0.65,
+                    zorder=6,
+                )
+                ax.add_line(box_line)
+                artists.append(box_line)
+            sq = plt.Line2D(
+                [hx],
+                [hy],
+                marker="s",
+                markersize=7,
+                markerfacecolor="white",
+                markeredgecolor=ORANGE[0],
+                markeredgewidth=1.6,
+                linestyle="none",
+                zorder=7,
+            )
+            ax.add_line(sq)
+            artists.append(sq)
+            canvas.setCursor(
+                self._resize_cursor_for_handle(
+                    handle["local"], float(handle.get("angle", 0.0))
+                )
+            )
+            self._update_status_bar(
+                f"ROI #{roi['indx']} — Drag handle to resize (hold Shift to keep aspect ratio)"
+            )
+        else:  # "vertex"
+            v_idx = int(handle["vertex_idx"])
+            sq = plt.Line2D(
+                [hx],
+                [hy],
+                marker="s",
+                markersize=7,
+                markerfacecolor="white",
+                markeredgecolor=ORANGE[0],
+                markeredgewidth=1.6,
+                linestyle="none",
+                zorder=7,
+            )
+            ax.add_line(sq)
+            artists.append(sq)
+            canvas.setCursor(Qt.CursorShape.CrossCursor)
+            self._update_status_bar(
+                f"ROI #{roi['indx']} — Drag vertex #{v_idx + 1} to reshape polygon"
+            )
+
+        self._roi_hover_artists = artists
+        self._roi_hover_key = hover_key
+        self._roi_hover_ax = ax
+        self._roi_hover_canvas = canvas
+        canvas.draw_idle()
+
+    def _on_tab_changed(self, _index: int) -> None:
+        self._cancel_direct_drag()
+        self._clear_roi_hover_handle(redraw=True)
+
+    def _on_roi_axes_leave(self, _event: Any, ax: plt.Axes) -> None:
+        if self._direct_drag_idx is None and self._roi_hover_ax is ax:
+            self._clear_roi_hover_handle(redraw=True)
+            self._update_status_bar()
+
+    def _clear_direct_drag_artists(self) -> None:
+        while self._direct_drag_artists:
+            artist = self._direct_drag_artists.pop()
+            try:
+                artist.remove()
+            except ValueError:
+                pass
+
+    def _cancel_direct_drag(self) -> None:
+        if self._direct_drag_idx is None:
+            return
+        canvas = self._direct_drag_canvas
+        self._direct_drag_idx = None
+        self._direct_drag_mode = None
+        self._direct_drag_ax = None
+        self._direct_drag_canvas = None
+        self._direct_drag_orig_verts = None
+        self._direct_drag_orig_label = None
+        self._direct_drag_orig_roi = None
+        self._direct_drag_center = None
+        self._direct_drag_corner = None
+        self._direct_drag_local = None
+        self._direct_drag_vertex_idx = None
+        self._direct_drag_delta_xy = (0.0, 0.0)
+        self._direct_drag_delta_deg = 0.0
+        self._direct_drag_result_verts = None
+        self._direct_drag_result_label = None
+        self._direct_drag_result_angle = None
+        self._clear_direct_drag_artists()
+        if canvas is not None:
+            canvas.unsetCursor()
+            canvas.draw_idle()
+        self._update_status_bar()
+
+    def _on_roi_canvas_press(
+        self, event: MouseEvent, canvas_widget: PyPOLARCanvasWidget, ax: plt.Axes
+    ) -> None:
+        """Handle direct ROI move/rotate/resize/vertex editing (left-click) and ROI Options (right-click)."""
+        if (
+            event.inaxes != ax
+            or event.xdata is None
+            or event.ydata is None
+            or not self._can_interact_with_rois(canvas_widget, ax)
+        ):
+            return
+
+        x_disp, y_disp = float(event.xdata), float(event.ydata)
+        if event.button == 3:
+            self._clear_roi_hover_handle(redraw=True)
+            x_roi, y_roi = self._canvas_to_roi_xy(ax, x_disp, y_disp)
+            self._show_roi_context_menu(x_roi, y_roi)
+            return
+
+        if event.button != 1 or not self.datastack.rois:
+            return
+
+        disp_rois = self._display_rois_for_ax(ax)
+        hit = find_roi_interactive_handle(
+            disp_rois, (x_disp, y_disp), radius=self._roi_handle_hit_radius(ax)
+        )
+        if hit is None:
+            return
+        idx = int(hit["roi_idx"])
+        handle_kind = str(hit["kind"])
+        roi = self.datastack.rois[idx]
+        orig_verts = np.asarray(roi["vertices"], dtype=float).copy()
+        disp_verts = self._roi_to_canvas_verts(ax, orig_verts)
+        disp_center = roi_center(disp_verts)
+        disp_corner = roi_top_right_corner(disp_verts)
+        roi_ctr = roi_center(orig_verts)
+        x_roi, y_roi = self._canvas_to_roi_xy(ax, x_disp, y_disp)
+
+        self._clear_roi_hover_handle(redraw=False)
+        self._direct_drag_idx = idx
+        self._direct_drag_mode = handle_kind
+        self._direct_drag_ax = ax
+        self._direct_drag_canvas = canvas_widget.canvas
+        self._direct_drag_orig_verts = orig_verts
+        self._direct_drag_orig_label = (float(roi["label"][0]), float(roi["label"][1]))
+        self._direct_drag_orig_roi = {
+            "vertices": orig_verts.copy(),
+            "label": self._direct_drag_orig_label,
+            "shape": infer_roi_shape(roi),
+            "angle": float(roi.get("angle", 0.0)),
+        }
+        self._direct_drag_center = roi_ctr
+        self._direct_drag_corner = self._canvas_to_roi_xy(
+            ax, disp_corner[0], disp_corner[1]
+        )
+        self._direct_drag_local = hit.get("local")
+        self._direct_drag_vertex_idx = hit.get("vertex_idx")
+        self._direct_drag_start_xy = (x_roi, y_roi)
+        self._direct_drag_start_angle = float(
+            np.rad2deg(np.arctan2(-(y_roi - roi_ctr[1]), x_roi - roi_ctr[0]))
+        )
+        self._direct_drag_delta_xy = (0.0, 0.0)
+        self._direct_drag_delta_deg = 0.0
+        self._direct_drag_result_verts = None
+        self._direct_drag_result_label = None
+        self._direct_drag_result_angle = None
+
+        self._clear_direct_drag_artists()
+        closed_x = np.append(disp_verts[0], disp_verts[0, 0])
+        closed_y = np.append(disp_verts[1], disp_verts[1, 0])
+        outline = plt.Line2D(closed_x, closed_y, color=ORANGE[0], lw=2.2, zorder=6)
+        if handle_kind == "center":
+            handle_artist = plt.Line2D(
+                [disp_center[0]],
+                [disp_center[1]],
+                marker="o",
+                markersize=7,
+                markerfacecolor=ORANGE[0],
+                markeredgecolor="white",
+                markeredgewidth=1.4,
+                linestyle="none",
+                zorder=7,
+            )
+            ax.add_line(outline)
+            ax.add_line(handle_artist)
+            self._direct_drag_artists = [outline, handle_artist]
+            self._update_status_bar(
+                f"Moving ROI #{roi['indx']} — drag to reposition, release to apply, Esc to cancel"
+            )
+        elif handle_kind == "rotate":
+            arm = plt.Line2D(
+                [disp_center[0], disp_corner[0]],
+                [disp_center[1], disp_corner[1]],
+                color=ORANGE[0],
+                lw=1.2,
+                linestyle="--",
+                alpha=0.85,
+                zorder=6,
+            )
+            pivot = plt.Line2D(
+                [disp_center[0]],
+                [disp_center[1]],
+                marker="+",
+                markersize=9,
+                color=ORANGE[0],
+                markeredgewidth=1.8,
+                linestyle="none",
+                zorder=7,
+            )
+            knob = plt.Line2D(
+                [disp_corner[0]],
+                [disp_corner[1]],
+                marker="D",
+                markersize=7,
+                markerfacecolor=ORANGE[0],
+                markeredgecolor="white",
+                markeredgewidth=1.4,
+                linestyle="none",
+                zorder=7,
+            )
+            ax.add_line(outline)
+            ax.add_line(arm)
+            ax.add_line(pivot)
+            ax.add_line(knob)
+            self._direct_drag_artists = [outline, arm, pivot, knob]
+            self._update_status_bar(
+                f"Rotating ROI #{roi['indx']}: 0.0\u00B0 — release to apply, Shift for 15\u00B0 snap, Esc to cancel"
+            )
+        else:  # "resize" or "vertex"
+            hx, hy = hit["pos"]
+            sq = plt.Line2D(
+                [hx],
+                [hy],
+                marker="s",
+                markersize=7,
+                markerfacecolor="white",
+                markeredgecolor=ORANGE[0],
+                markeredgewidth=1.6,
+                linestyle="none",
+                zorder=7,
+            )
+            ax.add_line(outline)
+            ax.add_line(sq)
+            self._direct_drag_artists = [outline, sq]
+            if handle_kind == "resize":
+                self._update_status_bar(
+                    f"Resizing ROI #{roi['indx']} — release to apply, Shift to keep aspect ratio, Esc to cancel"
+                )
+            else:
+                v_num = int(hit["vertex_idx"]) + 1
+                self._update_status_bar(
+                    f"Editing ROI #{roi['indx']} vertex #{v_num} — release to apply, Esc to cancel"
+                )
+        canvas_widget.canvas.setCursor(Qt.CursorShape.ClosedHandCursor)
+        canvas_widget.canvas.draw_idle()
+
+    def _on_roi_canvas_motion(
+        self, event: MouseEvent, canvas_widget: PyPOLARCanvasWidget, ax: plt.Axes
+    ) -> None:
+        """Update live drag preview or dynamically show hover-only ROI handles."""
+        canvas = canvas_widget.canvas
+        if self._direct_drag_idx is not None:
+            if (
+                self._direct_drag_ax is not ax
+                or self._direct_drag_orig_verts is None
+                or self._direct_drag_orig_label is None
+                or self._direct_drag_center is None
+            ):
+                return
+            if event.xdata is not None and event.ydata is not None:
+                x_disp, y_disp = float(event.xdata), float(event.ydata)
+            elif event.x is not None and event.y is not None:
+                inv = ax.transData.inverted().transform((event.x, event.y))
+                x_disp, y_disp = float(inv[0]), float(inv[1])
+            else:
+                return
+            x_roi, y_roi = self._canvas_to_roi_xy(ax, x_disp, y_disp)
+            roi_num = self.datastack.rois[self._direct_drag_idx]["indx"]
+            shift_held = bool(event.key and "shift" in event.key.lower())
+
+            if self._direct_drag_mode == "center":
+                dx = x_roi - self._direct_drag_start_xy[0]
+                dy = y_roi - self._direct_drag_start_xy[1]
+                self._direct_drag_delta_xy = (dx, dy)
+                moved = self._direct_drag_orig_verts.copy()
+                moved[0] += dx
+                moved[1] += dy
+                disp_moved = self._roi_to_canvas_verts(ax, moved)
+                closed_x = np.append(disp_moved[0], disp_moved[0, 0])
+                closed_y = np.append(disp_moved[1], disp_moved[1, 0])
+                self._direct_drag_artists[0].set_data(closed_x, closed_y)
+                dcx, dcy = self._roi_to_canvas_xy(
+                    ax,
+                    self._direct_drag_center[0] + dx,
+                    self._direct_drag_center[1] + dy,
+                )
+                self._direct_drag_artists[1].set_data([dcx], [dcy])
+                self._update_status_bar(
+                    f"Moving ROI #{roi_num}: ({dx:+.1f}, {dy:+.1f}) px — release to place, Esc to cancel"
+                )
+            elif self._direct_drag_mode == "rotate":
+                cx, cy = self._direct_drag_center
+                cur_angle = float(np.rad2deg(np.arctan2(-(y_roi - cy), x_roi - cx)))
+                delta_deg = cur_angle - self._direct_drag_start_angle
+                if shift_held:
+                    delta_deg = round(delta_deg / 15.0) * 15.0
+                self._direct_drag_delta_deg = delta_deg
+                rot_verts, _ = rotate_roi_vertices(
+                    self._direct_drag_orig_verts,
+                    self._direct_drag_orig_label,
+                    delta_deg,
+                    center=self._direct_drag_center,
+                )
+                disp_rot = self._roi_to_canvas_verts(ax, rot_verts)
+                closed_x = np.append(disp_rot[0], disp_rot[0, 0])
+                closed_y = np.append(disp_rot[1], disp_rot[1, 0])
+                self._direct_drag_artists[0].set_data(closed_x, closed_y)
+                if self._direct_drag_corner is not None:
+                    rot_corner, _ = rotate_roi_vertices(
+                        np.array([[self._direct_drag_corner[0]], [self._direct_drag_corner[1]]]),
+                        self._direct_drag_corner,
+                        delta_deg,
+                        center=self._direct_drag_center,
+                    )
+                    dcx, dcy = self._roi_to_canvas_xy(ax, cx, cy)
+                    drx, dry = self._roi_to_canvas_xy(
+                        ax, float(rot_corner[0, 0]), float(rot_corner[1, 0])
+                    )
+                    self._direct_drag_artists[1].set_data([dcx, drx], [dcy, dry])
+                    self._direct_drag_artists[3].set_data([drx], [dry])
+                self._update_status_bar(
+                    f"Rotating ROI #{roi_num}: {delta_deg:+.1f}\u00B0 — release to apply, Shift for 15\u00B0 snap, Esc to cancel"
+                )
+            elif (
+                self._direct_drag_mode == "resize"
+                and self._direct_drag_orig_roi is not None
+                and self._direct_drag_local is not None
+            ):
+                new_verts, new_label, ang = resize_box_roi_vertices(
+                    self._direct_drag_orig_roi,
+                    self._direct_drag_local,
+                    (x_roi, y_roi),
+                    keep_aspect=shift_held,
+                )
+                self._direct_drag_result_verts = new_verts
+                self._direct_drag_result_label = new_label
+                self._direct_drag_result_angle = ang
+                disp_new = self._roi_to_canvas_verts(ax, new_verts)
+                closed_x = np.append(disp_new[0], disp_new[0, 0])
+                closed_y = np.append(disp_new[1], disp_new[1, 0])
+                self._direct_drag_artists[0].set_data(closed_x, closed_y)
+                self._direct_drag_artists[1].set_data([x_disp], [y_disp])
+                _, nw, nh, _ = roi_oriented_box(
+                    {
+                        "vertices": new_verts,
+                        "shape": self._direct_drag_orig_roi["shape"],
+                        "angle": ang,
+                    }
+                )
+                self._update_status_bar(
+                    f"Resizing ROI #{roi_num}: {nw:.1f} \u00D7 {nh:.1f} px — release to apply, Shift to keep aspect, Esc to cancel"
+                )
+            elif (
+                self._direct_drag_mode == "vertex"
+                and self._direct_drag_vertex_idx is not None
+            ):
+                v_idx = self._direct_drag_vertex_idx
+                edited = self._direct_drag_orig_verts.copy()
+                edited[0, v_idx] = x_roi
+                edited[1, v_idx] = y_roi
+                self._direct_drag_result_verts = edited
+                disp_edit = self._roi_to_canvas_verts(ax, edited)
+                closed_x = np.append(disp_edit[0], disp_edit[0, 0])
+                closed_y = np.append(disp_edit[1], disp_edit[1, 0])
+                self._direct_drag_artists[0].set_data(closed_x, closed_y)
+                self._direct_drag_artists[1].set_data([x_disp], [y_disp])
+                self._update_status_bar(
+                    f"Editing ROI #{roi_num} vertex #{v_idx + 1}: ({x_roi:.1f}, {y_roi:.1f}) — release to apply, Esc to cancel"
+                )
+            canvas.draw_idle()
+            return
+
+        # Dynamic hover-only handles when idle on either Intensity or Thresholding / Mask
+        if (
+            not self._can_interact_with_rois(canvas_widget, ax)
+            or not self.datastack.rois
+            or event.inaxes != ax
+            or event.xdata is None
+            or event.ydata is None
+        ):
+            if self._roi_hover_ax is ax:
+                self._clear_roi_hover_handle(redraw=True)
+                self._update_status_bar()
+            return
+
+        disp_rois = self._display_rois_for_ax(ax)
+        hit = find_roi_interactive_handle(
+            disp_rois,
+            (float(event.xdata), float(event.ydata)),
+            radius=self._roi_handle_hit_radius(ax),
+        )
+        if hit is not None:
+            self._show_roi_hover_handle(ax, canvas, hit)
+        elif self._roi_hover_ax is ax:
+            self._clear_roi_hover_handle(redraw=True)
+            self._update_status_bar()
+
+    def _on_roi_canvas_release(
+        self, event: MouseEvent, canvas_widget: PyPOLARCanvasWidget, ax: plt.Axes
+    ) -> None:
+        """Commit direct ROI move, rotate, resize, or vertex edit on mouse release."""
+        if self._direct_drag_idx is None or self._direct_drag_ax is not ax or event.button != 1:
+            return
+        idx = self._direct_drag_idx
+        mode = self._direct_drag_mode
+        dx, dy = self._direct_drag_delta_xy
+        delta_deg = self._direct_drag_delta_deg
+        res_verts = self._direct_drag_result_verts
+        res_label = self._direct_drag_result_label
+        res_angle = self._direct_drag_result_angle
+        v_idx = self._direct_drag_vertex_idx
+
+        self._direct_drag_idx = None
+        self._direct_drag_mode = None
+        self._direct_drag_ax = None
+        self._direct_drag_canvas = None
+        self._direct_drag_orig_verts = None
+        self._direct_drag_orig_label = None
+        self._direct_drag_orig_roi = None
+        self._direct_drag_center = None
+        self._direct_drag_corner = None
+        self._direct_drag_local = None
+        self._direct_drag_vertex_idx = None
+        self._direct_drag_delta_xy = (0.0, 0.0)
+        self._direct_drag_delta_deg = 0.0
+        self._direct_drag_result_verts = None
+        self._direct_drag_result_label = None
+        self._direct_drag_result_angle = None
+        self._clear_direct_drag_artists()
+        canvas_widget.canvas.unsetCursor()
+
+        if hasattr(self, "datastack") and 0 <= idx < len(self.datastack.rois):
+            roi = self.datastack.rois[idx]
+            if mode == "center" and (abs(dx) >= 0.1 or abs(dy) >= 0.1):
+                translate_roi(roi, dx, dy)
+                self._update_status_bar(
+                    f"Moved ROI #{roi['indx']} by ({dx:+.1f}, {dy:+.1f}) px"
+                )
+            elif mode == "rotate" and abs(delta_deg) >= 0.1:
+                rotate_roi(roi, delta_deg)
+                self._update_status_bar(
+                    f"Rotated ROI #{roi['indx']} by {delta_deg:+.1f}\u00B0"
+                )
+            elif mode == "resize" and res_verts is not None:
+                roi["vertices"] = res_verts
+                if res_label is not None:
+                    roi["label"] = res_label
+                if res_angle is not None:
+                    roi["angle"] = res_angle
+                self._update_status_bar(f"Resized ROI #{roi['indx']}")
+            elif mode == "vertex" and res_verts is not None and v_idx is not None:
+                move_polygon_vertex(
+                    roi, v_idx, (float(res_verts[0, v_idx]), float(res_verts[1, v_idx]))
+                )
+                self._update_status_bar(
+                    f"Updated vertex #{v_idx + 1} of ROI #{roi['indx']}"
+                )
+            else:
+                self._update_status_bar()
+        self.ontab_intensity()
+        self.ontab_thrsh()
+
+    def _show_roi_context_menu(self, x: float, y: float) -> None:
+        """Show an ImageJ-style right-click ROI Options menu on either image canvas."""
+        idx = find_roi_at_point(self.datastack.rois, (x, y))
+        menu = QMenu(self)
+        if idx is not None:
+            roi = self.datastack.rois[idx]
+            header_act = menu.addAction(f"ROI #{roi['indx']} Options")
+            header_act.setEnabled(False)
+            menu.addSeparator()
+            menu.addAction(
+                "Rotate...",
+                lambda _c=False, r=roi: self.roi_rotate_dialog_callback(r),
+            )
+            menu.addAction(
+                "Translate...",
+                lambda _c=False, r=roi: self.roi_translate_dialog_callback(r),
+            )
+            menu.addAction(
+                "Scale...",
+                lambda _c=False, r=roi: self.roi_scale_dialog_callback(r),
+            )
+            menu.addAction(
+                "Enlarge / Shrink...",
+                lambda _c=False, r=roi: self.roi_enlarge_dialog_callback(r),
+            )
+            menu.addSeparator()
+            menu.addAction(
+                "Fit Rectangle",
+                lambda _c=False, r=roi: self.roi_fit_rectangle_callback(r),
+            )
+            menu.addAction(
+                "Fit Ellipse",
+                lambda _c=False, r=roi: self.roi_fit_ellipse_callback(r),
+            )
+            menu.addAction(
+                "Convex Hull",
+                lambda _c=False, r=roi: self.roi_convex_hull_callback(r),
+            )
+            menu.addSeparator()
+            menu.addAction(
+                "Duplicate",
+                lambda _c=False, r=roi: self.roi_duplicate_callback(r),
+            )
+            menu.addAction(
+                "Export ImageJ (.roi)...",
+                lambda _c=False, r=roi: self.roi_export_imagej_callback(r),
+            )
+            menu.addAction(
+                f"Delete ROI #{roi['indx']}",
+                lambda _c=False, r=roi: self.roi_delete_single_callback(r),
+            )
+        else:
+            menu.addAction("Add ROI", self.add_roi_callback)
+            self._populate_roi_shape_submenu(menu, persist=False)
+            menu.addAction("Specify...", self.roi_specify_callback)
+            menu.addSeparator()
+            menu.addAction("ROI Manager", self.roimanager_callback)
+        menu.exec(QCursor.pos())
+
+    def compute_angle(self) -> None:
+        if not hasattr(self, "stack"):
+            self.compute_angle_button.setChecked(False)
+            return
+        if self._computing_angle:
+            self._deactivate_angle_tool()
+            return
+        self._computing_angle = True
+        self.compute_angle_button.setChecked(True)
+        self.intensity_canvas_widget.toolbar.reset_mode()
+        self.tabs.setCurrentIndex(0)
+        self.active_angle_roi = ROI()
+        canvas = self.intensity_canvas_widget.canvas
+        self._cid1 = canvas.mpl_connect(
+            "motion_notify_event",
+            lambda event: self._angle_motion(event, self.active_angle_roi),
+        )
+        self._cid2 = canvas.mpl_connect(
+            "button_press_event",
+            lambda event: self._angle_press(event, self.active_angle_roi),
+        )
+
+    def _deactivate_angle_tool(self) -> None:
+        self._computing_angle = False
+        self.compute_angle_button.setChecked(False)
+        canvas = self.intensity_canvas_widget.canvas
+        self._disconnect_canvas_cids(canvas)
+        if hasattr(self, "active_angle_roi"):
+            while self.active_angle_roi.lines:
+                self.active_angle_roi.lines.pop().remove()
+            canvas.draw_idle()
+
+    def _angle_motion(self, event: MouseEvent, roi: ROI) -> None:
+        self.intensity_canvas_widget.toolbar.reset_mode()
+        if (
+            event.inaxes == self.intensity_axis
+            and event.button in (None, 1)
+            and roi.lines
+        ):
+            roi.lines[-1].set_data(
+                [roi.previous_point[0], event.xdata],
+                [roi.previous_point[1], event.ydata],
+            )
+            self.intensity_canvas_widget.canvas.draw_idle()
+
+    def _angle_press(self, event: MouseEvent, roi: ROI) -> None:
+        if (
+            event.inaxes != self.intensity_axis
+            or event.button != 1
+            or event.xdata is None
+            or event.ydata is None
+        ):
+            return
+        x, y = float(event.xdata), float(event.ydata)
+        canvas = self.intensity_canvas_widget.canvas
+        if not roi.lines:
+            line = plt.Line2D([x, x], [y, y], lw=3, color=ORANGE[0])
+            roi.lines = [line]
+            roi.start_point = [x, y]
+            roi.previous_point = roi.start_point
+            self.intensity_axis.add_line(line)
+            canvas.draw_idle()
+            return
+
+        line = plt.Line2D(
+            [roi.previous_point[0], x], [roi.previous_point[1], y], lw=3, color="w"
+        )
+        roi.lines.append(line)
+        roi.previous_point = [x, y]
+        self.intensity_axis.add_line(line)
+        canvas.draw()
+
+        dx = roi.previous_point[0] - roi.start_point[0]
+        dy = roi.previous_point[1] - roi.start_point[1]
+        slope = np.mod(2 * (180.0 - np.rad2deg(np.arctan2(dy, dx))), 360.0) / 2.0
+        dist = float(np.hypot(dx, dy))
+        message = f"Angle: {slope:.1f}\u00B0\nDistance: {int(dist)} pixels"
+        px_size = self.pixel_size_spin.value()
+        if px_size != 0:
+            message += f"\nDistance: {int(dist) * px_size / 1000:.1f} \u00B5m"
+        prompt_action(
+            self,
+            message=message,
+            button_labels=("OK",),
+            title="Line Measurement",
+            pixmap=self.icons.pixmap("square", color=ORANGE[0], size=32),
+        )
+        self._deactivate_angle_tool()
+
+    def click_callback(self, ax: plt.Axes, canvas: Any, mode: str) -> None:
+        if not hasattr(self, "datastack"):
+            return
+        if mode == "click background":
+            self.tabs.setCurrentIndex(0)
+        xlim, ylim = ax.get_xlim(), ax.get_ylim()
+        hlines = [
+            plt.Line2D(
+                [(xlim[0] + xlim[1]) / 2, (xlim[0] + xlim[1]) / 2],
+                ylim,
+                lw=1,
+                color="w",
+            ),
+            plt.Line2D(
+                xlim,
+                [(ylim[0] + ylim[1]) / 2, (ylim[0] + ylim[1]) / 2],
+                lw=1,
+                color="w",
+            ),
+        ]
+        for line in hlines:
+            ax.add_line(line)
+        self._cid1 = canvas.mpl_connect(
+            "motion_notify_event",
+            lambda event: self._crosshair_motion(event, hlines, ax, canvas),
+        )
+        handler = (
+            self._click_background_press
+            if mode == "click background"
+            else self._individual_fit_press
+        )
+        self._cid2 = canvas.mpl_connect(
+            "button_press_event",
+            lambda event: handler(event, hlines, ax, canvas),
+        )
+
+    def _crosshair_motion(
+        self,
+        event: MouseEvent,
+        hlines: List[mpl.lines.Line2D],
+        ax: plt.Axes,
+        canvas: Any,
+    ) -> None:
+        if (
+            event.inaxes == ax
+            and event.button is None
+            and event.xdata is not None
+            and event.ydata is not None
+        ):
+            hlines[0].set_data([event.xdata, event.xdata], ax.get_ylim())
+            hlines[1].set_data(ax.get_xlim(), [event.ydata, event.ydata])
+            canvas.draw_idle()
+
+    def _click_background_press(
+        self,
+        event: MouseEvent,
+        hlines: List[mpl.lines.Line2D],
+        ax: plt.Axes,
+        canvas: Any,
+    ) -> None:
+        if (
+            event.inaxes != ax
+            or event.button != 1
+            or event.xdata is None
+            or event.ydata is None
+        ):
+            return
+        half_w = self.noise_w_spin.value() // 2
+        half_h = self.noise_h_spin.value() // 2
+        cx, cy = int(round(event.xdata)), int(round(event.ydata))
+        x1, x2 = max(0, cx - half_w), min(self.datastack.width, cx + half_w)
+        y1, y2 = max(0, cy - half_h), min(self.datastack.height, cy + half_h)
+        patch = self.datastack.intensity[y1:y2, x1:x2]
+        if patch.size > 0:
+            self.removed_intensity = int(
+                np.mean(patch) / self.stack.nangle * self.noise_factor_spin.value()
+            )
+            self.intensity_removal_label.setText(
+                f"Removed intensity value = {self.removed_intensity}"
+            )
+        self._disconnect_canvas_cids(canvas)
+        for line in hlines:
+            line.remove()
+        canvas.draw_idle()
+
+    def show_individual_fit_callback(self) -> None:
+        if (
+            self.method_combo.currentText().startswith("4POLAR")
+            or not hasattr(self, "datastack")
+        ):
+            return
+        target_fig = None
+        for fig in self._all_output_figures():
+            title = self._figure_title(fig)
+            if (
+                getattr(fig, "var", None) == "Rho"
+                and getattr(fig, "type", None) == "Composite"
+                and self.datastack.stem in title
+                and fig.axes
+            ):
+                target_fig = fig
+                break
+        if target_fig is not None:
+            mgr = getattr(getattr(target_fig, "canvas", None), "manager", None)
+            if mgr is not None and getattr(mgr, "window", None) is not None:
+                plt.figure(target_fig.number)
+                mgr.window.raise_()
+                mgr.window.activateWindow()
+            elif self.docked_figures_widget is not None:
+                self.tabs.setCurrentWidget(self.docked_figures_widget)
+            self.click_callback(
+                target_fig.axes[0], target_fig.canvas, "individual fit"
+            )
+        else:
+            prompt_action(
+                self,
+                "Open a Rho Composite figure first to plot individual fits.",
+                ("OK",),
+                pixmap=self.icons.pixmap("query_stats", color=ORANGE[0], size=32),
+            )
+
+    def _individual_fit_press(
+        self,
+        event: MouseEvent,
+        hlines: List[mpl.lines.Line2D],
+        ax: plt.Axes,
+        canvas: Any,
+    ) -> None:
+        if event.inaxes != ax:
+            return
+        if event.button == 1 and event.xdata is not None and event.ydata is not None:
+            x, y = float(event.xdata), float(event.ydata)
+            fig_rot = float(self.figure_rotation_spin.value())
+            if fig_rot != 0:
+                theta = np.deg2rad(fig_rot)
+                x0, y0 = self.datastack.width / 2.0, self.datastack.height / 2.0
+                x, y = (
+                    x0 + (x - x0) * np.cos(theta) - (y - y0) * np.sin(theta),
+                    y0 + (x - x0) * np.sin(theta) + (y - y0) * np.cos(theta),
+                )
+            ix, iy = int(round(x)), int(round(y))
+            if (
+                0 <= iy < self.datastack.height
+                and 0 <= ix < self.datastack.width
+                and np.isfinite(self.datastack.vars[0].values[iy, ix])
+            ):
+                plot_individual_fit(
+                    self.datastack,
+                    ix,
+                    iy,
+                    polar_dir=self.polar_dir_value,
+                    offset_angle=float(self.offset_angle_spin.value()),
+                    figure_rotation=fig_rot,
+                )
+        self._disconnect_canvas_cids(canvas)
+        for line in hlines:
+            line.remove()
+        canvas.draw_idle()
+
+    # ------------------------------------------------------------------
+    # Mask Export, Data Merging, Analysis & Output
+    # ------------------------------------------------------------------
+
+    def export_mask(self) -> None:
+        if not hasattr(self, "datastack"):
+            return
+        choice = prompt_action(
+            self,
+            message=(
+                "Select output mask type:\n\n"
+                "• ROI: export ROIs as segmentation mask\n"
+                "• Intensity: export intensity-thresholded mask\n"
+                "• ROI \u00D7 Intensity: export thresholded ROIs\n\n"
+                "(Exports one mask per ROI when 'per ROI' is checked)"
+            ),
+            button_labels=("ROI", "Intensity", "ROI \u00D7 Intensity", "Cancel"),
+            title="Export Mask",
+            pixmap=self.icons.pixmap("open_in_new", color=ORANGE[0], size=34),
+            primary_label="ROI \u00D7 Intensity",
+        )
+        if not choice or choice == "Cancel":
+            return
+
+        ilow_val = float(self.ilow_input.text())
+        per_roi = self.per_roi_check.isChecked()
+        roi_map, _ = compute_roi_map(
+            self.datastack, self.get_mask(self.datastack), ilow_val, per_roi
+        )
+        file = self.datastack.file
+        int_mask = self.datastack.intensity >= ilow_val
+
+        if choice == "ROI":
+            if per_roi:
+                for roi in self.datastack.rois:
+                    m = get_slice_roi(roi_map, roi["indx"])
+                    save_mask_png(
+                        (255 * m).astype(np.uint8),
+                        file.with_name(f"{file.stem}_roi{roi['indx']}"),
+                    )
+            else:
+                m = get_slice_roi(roi_map, None)
+                save_mask_png(
+                    (255 * m).astype(np.uint8), file.with_name(f"{file.stem}_roi")
+                )
+        elif choice == "Intensity":
+            save_mask_png(
+                (255 * int_mask).astype(np.uint8),
+                file.with_name(f"{file.stem}_intensity"),
+            )
+        elif choice == "ROI \u00D7 Intensity":
+            if per_roi:
+                for roi in self.datastack.rois:
+                    m = get_slice_roi(roi_map, roi["indx"]) & int_mask
+                    save_mask_png(
+                        (255 * m).astype(np.uint8),
+                        file.with_name(f"{file.stem}_roi{roi['indx']}_intensity"),
+                    )
+            else:
+                m = get_slice_roi(roi_map, None) & int_mask
+                save_mask_png(
+                    (255 * m).astype(np.uint8),
+                    file.with_name(f"{file.stem}_roi_intensity"),
+                )
+
+    def merge_histos(self) -> None:
+        selected = QFileDialog.getExistingDirectory(
+            self, "Select Directory to Merge", str(self.initial_dir())
+        )
+        if not selected or not Path(selected).exists():
+            return
+        folder = Path(selected)
+        merged_data: Dict[str, np.ndarray] = {}
+        active_vars: List[str] = []
+
+        if self.extension_checks[1].isChecked():
+            mat_data, mat_vars = merge_mat_files(
+                folder, self.method_combo.currentText()
+            )
+            merged_data.update(mat_data)
+            for v in mat_vars:
+                if v not in active_vars:
+                    active_vars.append(v)
+
+        if self.extension_checks[0].isChecked():
+            csv_data, csv_vars = merge_csv_files(folder)
+            merged_data.update(csv_data)
+            for v in csv_vars:
+                if v not in active_vars:
+                    active_vars.append(v)
+
+        if self.show_checks[2].isChecked() or self.save_checks[2].isChecked():
+            opts = self._current_plot_options()
+            for var_name in active_vars:
+                if var_name not in merged_data:
+                    continue
+                var_obj = Variable(var_name, values=merged_data[var_name])
+                display, vmin, vmax = self.get_variable(var_obj.indx)
+                if not display:
+                    continue
+                for htype in var_obj.type_histo:
+                    fig = plt.figure(figsize=opts.figsize)
+                    try:
+                        fig.type = "Histogram"  # type: ignore[attr-defined]
+                        fig.var = var_obj.name  # type: ignore[attr-defined]
+                        if fig.canvas.manager is not None:
+                            fig.canvas.manager.set_window_title(
+                                f"{var_obj.name} Concatenated Histogram"
+                            )
+                        var_obj.histo(
+                            htype=htype,
+                            vmin=vmin,
+                            vmax=vmax,
+                            colorblind=opts.colorblind,
+                            rotation=opts.figure_rotation,
+                            nbins=opts.nbins,
+                        )
+                        if self.save_checks[2].isChecked():
+                            suffix = "(0-90)" if htype == "polar3" else ""
+                            fig.savefig(
+                                folder
+                                / f"{folder.stem}_ConcatHisto{suffix}{var_obj.name}{opts.figure_extension}",
+                                bbox_inches="tight",
+                            )
+                    finally:
+                        if not self.show_checks[2].isChecked():
+                            plt.close(fig)
+
+        if not active_vars:
+            prompt_action(
+                self,
+                "No compatible .mat or .csv data files were found in the selected folder.\n"
+                "Make sure Data (.csv) or Data (.mat) is checked under Export.",
+                ("OK",),
+                pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
+            )
+
+    def per_roi_callback(self) -> None:
+        if not hasattr(self, "datastack") or len(self.datastack.rois) < 2:
+            return
+        redraw = False
+        for fig_num in plt.get_fignums():
+            fig = plt.figure(fig_num)
+            title = self._figure_title(fig)
+            if (
+                getattr(fig, "type", None) == "Histogram"
+                and self.datastack.stem in title
+            ):
+                plt.close(fig)
+                redraw = True
+        if self.docked_figures_widget is not None:
+            for fig in list(self.docked_figures_widget.figures):
+                title = self._figure_title(fig)
+                if (
+                    getattr(fig, "type", None) == "Histogram"
+                    and self.datastack.stem in title
+                ):
+                    self.docked_figures_widget.remove_figure(fig)
+                    redraw = True
+        if redraw:
+            roi_map, _ = compute_roi_map(
+                self.datastack,
+                self.get_mask(self.datastack),
+                float(self.ilow_input.text()),
+                self.per_roi_check.isChecked(),
+            )
+            self.save_checks[2].setChecked(False)
+            opts = self._current_plot_options()
+            for var in self.datastack.vars:
+                self._plot_histos_for_var(var, self.datastack, roi_map, opts)
+
+    def _build_batch_config(self, *, is_folder_batch: bool) -> BatchJobConfig:
+        params = self.current_analysis_params()
+        has_edges = hasattr(self, "edge_contours")
+        calibration = (
+            self.CD
+            if params.method in ("1PF", "4POLAR 2D", "4POLAR 3D")
+            else None
+        )
+        return BatchJobConfig(
+            params=params,
+            analysis_option=self.option_combo.currentText(),
+            manual_dark=self.dark_switch.isChecked(),
+            per_roi=self.per_roi_check.isChecked(),
+            calibration=calibration,
+            registration=self.registration if self.registration else None,
+            polar_order_indices=self.dict_polar.get(self.polar_combo.currentText()),
+            mask_folder=getattr(self, "maskfolder", None),
+            roi_folder=getattr(self, "roifolder", None),
+            edge_method=getattr(self, "edge_method", None) if has_edges else None,
+            edge_mask=getattr(self, "edge_mask", None) if has_edges else None,
+            canny_low=float(self.canny_low_spin.value()) if has_edges else 60.0,
+            canny_high=float(self.canny_high_spin.value()) if has_edges else 100.0,
+            canny_min_length=int(self.canny_len_spin.value()) if has_edges else 100,
+            canny_window=int(self.canny_smooth_spin.value()) if has_edges else 20,
+            layer_distance=int(self.layer_dist_spin.value()) if has_edges else 0,
+            layer_width=int(self.layer_width_spin.value()) if has_edges else 10,
+            save_csv=self.extension_checks[0].isChecked(),
+            save_mat=self.extension_checks[1].isChecked(),
+            save_excel=self.extension_checks[2].isChecked(),
+            save_gif=self.extension_checks[3].isChecked(),
+            is_folder_batch=is_folder_batch,
+            gif_contrast=max(0.01, self.contrast_intensity_slider.value() / 100.0),
+            crop_limits=self.crop_limits,
+        )
+
+    def _set_analysis_running_ui(self, running: bool, total: int = 1) -> None:
+        if running:
+            self.analysis_button.setProperty("variant", "danger")
+            self.analysis_button.setIcon(
+                self.icons.get(
+                    "close",
+                    color="#E3786C",
+                    size=18,
+                    pad_right=max(0, ICON_TEXT_GAP_PX - 2),
+                )
+            )
+            self.analysis_button.setText("Cancel Analysis")
+            self.batch_progress.setRange(0, max(1, total))
+            self.batch_progress.setValue(0)
+            self.batch_progress.setVisible(True)
+            self.cancel_batch_button.setEnabled(True)
+            self.cancel_batch_button.setVisible(True)
+        else:
+            self.analysis_button.setProperty("variant", "primary")
+            self.analysis_button.setIcon(
+                self.icons.get(
+                    "play",
+                    color="#FFFFFF",
+                    size=18,
+                    pad_right=max(0, ICON_TEXT_GAP_PX - 2),
+                )
+            )
+            self.analysis_button.setText("Run Analysis")
+            self.analysis_button.setEnabled(True)
+            self.batch_progress.setVisible(False)
+            self.cancel_batch_button.setVisible(False)
+        self.analysis_button.style().unpolish(self.analysis_button)
+        self.analysis_button.style().polish(self.analysis_button)
+
+    def cancel_analysis(self) -> None:
+        """Request cooperative cancellation of the active background analysis or optimization job."""
+        if self._analysis_worker is not None and self._analysis_worker.isRunning():
+            self._analysis_worker.cancel()
+            self.cancel_batch_button.setEnabled(False)
+            self.analysis_button.setEnabled(False)
+            self.analysis_button.setText("Cancelling...")
+            self._update_status_bar("Cancelling analysis after current stack...")
+        elif self._reg_worker is not None and self._reg_worker.isRunning():
+            self._reg_worker.cancel()
+            self.cancel_batch_button.setEnabled(False)
+            self._update_status_bar("Stopping registration optimization...")
+
+    def analysis_callback(self) -> None:
+        if self._analysis_worker is not None and self._analysis_worker.isRunning():
+            self.cancel_analysis()
+            return
+        if not hasattr(self, "stack"):
+            return
+
+        is_folder = self.open_mode == "Open folder" and bool(self.filelist)
+        if not is_folder and self.open_mode != "Open file":
+            return
+
+        self._batch_errors = []
+        self._batch_is_folder = is_folder
+        self.tabs.setCurrentIndex(0)
+
+        config = self._build_batch_config(is_folder_batch=is_folder)
+        if is_folder:
+            files = list(self.filelist)
+            self._analysis_worker = BatchAnalysisWorker(
+                files, config, parent=self
+            )
+        else:
+            files = [self.stack.file]
+            stack_copy, rois_copy, mask_copy, contours_copy = clone_preloaded_inputs(
+                self.stack,
+                self.datastack.rois,
+                self.get_mask(self.datastack),
+                getattr(self, "edge_contours", None),
+            )
+            if not rois_copy:
+                self.per_roi_check.setChecked(False)
+            self._analysis_worker = BatchAnalysisWorker(
+                files,
+                config,
+                preloaded_stack=stack_copy,
+                preloaded_rois=rois_copy,
+                preloaded_mask=mask_copy,
+                preloaded_contours=contours_copy,
+                parent=self,
+            )
+
+        self._analysis_worker.progress.connect(self._on_analysis_progress)
+        self._analysis_worker.stack_processed.connect(self._on_stack_processed)
+        self._analysis_worker.stack_failed.connect(self._on_stack_failed)
+        self._analysis_worker.finished_batch.connect(self._on_analysis_finished)
+
+        self._set_analysis_running_ui(True, total=len(files))
+        self._analysis_worker.start()
+
+    def _on_analysis_progress(
+        self, current: int, total: int, message: str
+    ) -> None:
+        self.batch_progress.setRange(0, max(1, total))
+        self.batch_progress.setValue(current)
+        self._update_status_bar(message)
+
+    def _on_stack_processed(self, result: ProcessedStackResult) -> None:
+        self.datastack = result.datastack
+        if self.crop_window is not None:
+            self.crop_window.sync_to_image_size(
+                reset_values=(self.crop_limits is None)
+            )
+        if self.dock_results_checkbox.isChecked():
+            self._sync_results_tab(True)
+            if self.summary_table_widget is not None:
+                summary_params = result.params or self.current_analysis_params()
+                headers, rows = build_summary_rows(
+                    result.datastack,
+                    result.roi_map,
+                    summary_params,
+                    per_roi=result.per_roi,
+                )
+                self.summary_table_widget.append_results(headers, rows)
+        self._plot_all_outputs(
+            result.datastack,
+            result.roi_map,
+            edge_contours=result.edge_contours,
+        )
+
+    def _on_stack_failed(self, filename: str, error_msg: str) -> None:
+        self._batch_errors.append(f"{filename}: {error_msg}")
+        self._update_status_bar(f"Error analyzing {filename}: {error_msg}")
+
+    def _on_analysis_finished(
+        self, completed: int, total: int, cancelled: bool
+    ) -> None:
+        self._analysis_worker = None
+        self._set_analysis_running_ui(False)
+
+        if self._batch_is_folder and self.filelist:
+            self.open_file(self.filelist[0])
+            self.initialize()
+
+        if cancelled:
+            msg = f"Analysis cancelled ({completed} of {total} stacks completed)."
+            self._update_status_bar(msg)
+            prompt_action(
+                self,
+                message=msg,
+                button_labels=("OK",),
+                title="Analysis Cancelled",
+                pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
+            )
+            return
+
+        if self._batch_errors:
+            err_preview = "\n".join(self._batch_errors[:5])
+            prompt_action(
+                self,
+                message=(
+                    f"Completed {completed}/{total} stacks with errors:\n\n{err_preview}"
+                ),
+                button_labels=("OK",),
+                title="Analysis Completed with Errors",
+                pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
+            )
+        elif self._batch_is_folder:
+            self._update_status_bar(f"Completed batch analysis of {total} stacks.")
+            prompt_action(
+                self,
+                message=f"Finished analyzing all {total} stacks.",
+                button_labels=("OK",),
+                title="Batch Complete",
+                pixmap=self.icons.pixmap("check_circle", color=ORANGE[0], size=34),
+            )
+        else:
+            self._update_status_bar(f"Analysis complete for {self.datastack.name}.")
+
+    def analyze_stack(
+        self, datastack: DataStack, for_calib: bool = False
+    ) -> Optional[List[List[Any]]]:
+        if not datastack.rois:
+            self.per_roi_check.setChecked(False)
+        params = self.current_analysis_params()
+        roi_map, mask = compute_roi_map(
+            datastack,
+            self.get_mask(datastack),
+            params.ilow,
+            self.per_roi_check.isChecked(),
+        )
+        datastack.dark = params.dark
+        datastack.method = params.method
+
+        field = np.maximum(
+            self.stack.values.astype(float) - (params.dark + params.removed_intensity),
+            0.0,
+        )
+        if params.method == "CARS":
+            field = np.sqrt(field)
+        elif params.method.startswith("4POLAR"):
+            field[[1, 2]] = field[[2, 1]]
+
+        calibration = (
+            self.CD
+            if params.method in ("1PF", "4POLAR 2D", "4POLAR 3D")
+            else None
+        )
+        field = bin_field(field, (params.bin_width, params.bin_height))
+
+        edge_contours_map: Optional[np.ndarray] = None
+        if hasattr(self, "edge_contours"):
+            edge_contours_map, datastack.xct, datastack.yct = (
+                compute_contour_orientation_map(
+                    self.edge_contours,
+                    (self.stack.height, self.stack.width),
+                    distance=int(self.layer_dist_spin.value()),
+                    layer_width=int(self.layer_width_spin.value()),
+                )
+            )
+
+        global_mask = np.any(mask, axis=0) if mask.ndim == 3 else mask
+        datastack = compute_fields(
+            field,
+            datastack,
+            global_mask,
+            method=params.method,
+            polar_dir=params.polar_dir,
+            offset_angle=params.offset_angle,
+            calibration=calibration,
+            edge_contours=edge_contours_map,
+            reference_angle=params.reference_angle,
+            rotation=params.stick_rotation,
+            for_calib=for_calib,
+        )
+
+        if for_calib:
+            if self.per_roi_check.isChecked():
+                return [
+                    compute_statistics_row(
+                        datastack, roi_map, params, roi=roi, simplify=True
+                    )[0]
+                    for roi in datastack.rois
+                    if roi.get("select")
+                ]
+            return [
+                compute_statistics_row(
+                    datastack, roi_map, params, roi=None, simplify=True
+                )[0]
+            ]
+
+        self._plot_all_outputs(datastack, roi_map)
+        self._save_all_outputs(datastack, roi_map, params)
+        return None
+
+    def _plot_histos_for_var(
+        self,
+        var: Variable,
+        datastack: DataStack,
+        roi_map: np.ndarray,
+        options: PlotOptions,
+    ) -> None:
+        display, vmin, vmax = self.get_variable(var.indx)
+        if not display:
+            return
+        show_ui = self.show_checks[2].isChecked()
+        save_disk = self.save_checks[2].isChecked()
+        docked = self.dock_figures_checkbox.isChecked()
+        created: List[Tuple[Any, str]] = []
+        if self.per_roi_check.isChecked():
+            for roi in datastack.rois:
+                if roi.get("select"):
+                    created.extend(
+                        plot_histogram(
+                            var,
+                            datastack,
+                            roi_map,
+                            vmin,
+                            vmax,
+                            options,
+                            show_ui=show_ui,
+                            save_to_disk=save_disk,
+                            roi=roi,
+                            docked=docked,
+                        )
+                    )
+        else:
+            created.extend(
+                plot_histogram(
+                    var,
+                    datastack,
+                    roi_map,
+                    vmin,
+                    vmax,
+                    options,
+                    show_ui=show_ui,
+                    save_to_disk=save_disk,
+                    roi=None,
+                    docked=docked,
+                )
+            )
+        if created and self.docked_figures_widget is not None:
+            for fig, title in created:
+                self.docked_figures_widget.add_figure(fig, title)
+
+    def _plot_all_outputs(
+        self,
+        datastack: DataStack,
+        roi_map: np.ndarray,
+        *,
+        edge_contours: Optional[List[np.ndarray]] = None,
+    ) -> None:
+        opts = self._current_plot_options()
+        docked = self.dock_figures_checkbox.isChecked()
+        if docked:
+            self._sync_figures_tab(True)
+        contours_to_plot = (
+            edge_contours
+            if edge_contours is not None
+            else getattr(self, "edge_contours", None)
+        )
+        added_docked = 0
+        res_int = plot_intensity(
+            datastack,
+            opts,
+            show_ui=self.show_checks[3].isChecked(),
+            save_to_disk=self.save_checks[3].isChecked(),
+            edge_contours=contours_to_plot,
+            docked=docked,
+            link_manager=self.figure_links,
+        )
+        if res_int is not None and self.docked_figures_widget is not None:
+            self.docked_figures_widget.add_figure(*res_int)
+            added_docked += 1
+        for var in datastack.vars:
+            display, vmin, vmax = self.get_variable(var.indx)
+            if not display:
+                continue
+            res_comp = plot_composite(
+                var,
+                datastack,
+                vmin,
+                vmax,
+                opts,
+                show_ui=self.show_checks[0].isChecked(),
+                save_to_disk=self.save_checks[0].isChecked(),
+                docked=docked,
+                link_manager=self.figure_links,
+            )
+            if res_comp is not None and self.docked_figures_widget is not None:
+                self.docked_figures_widget.add_figure(*res_comp)
+                added_docked += 1
+            res_sticks = plot_sticks(
+                var,
+                datastack,
+                vmin,
+                vmax,
+                opts,
+                show_ui=self.show_checks[1].isChecked(),
+                save_to_disk=self.save_checks[1].isChecked(),
+                docked=docked,
+                link_manager=self.figure_links,
+            )
+            if res_sticks is not None and self.docked_figures_widget is not None:
+                self.docked_figures_widget.add_figure(*res_sticks)
+                added_docked += 1
+            self._plot_histos_for_var(var, datastack, roi_map, opts)
+        if (
+            added_docked
+            and not self._batch_is_folder
+            and self.docked_figures_widget is not None
+        ):
+            self.tabs.setCurrentWidget(self.docked_figures_widget)
+
+    def _save_all_outputs(
+        self,
+        datastack: DataStack,
+        roi_map: np.ndarray,
+        params: AnalysisParams,
+    ) -> None:
+        has_edges = hasattr(self, "edge_contours")
+        save_csv_flag = self.extension_checks[0].isChecked()
+        save_mat_flag = self.extension_checks[1].isChecked()
+        per_roi = self.per_roi_check.isChecked()
+
+        if per_roi:
+            for roi in datastack.rois:
+                if roi.get("select"):
+                    if save_mat_flag:
+                        save_stack_mat(
+                            datastack,
+                            roi_map,
+                            params.method,
+                            has_edge_contours=has_edges,
+                            roi=roi,
+                        )
+                    if save_csv_flag:
+                        save_stack_csv(
+                            datastack,
+                            roi_map,
+                            params.method,
+                            has_edge_contours=has_edges,
+                            roi=roi,
+                        )
+        else:
+            if save_mat_flag:
+                save_stack_mat(
+                    datastack,
+                    roi_map,
+                    params.method,
+                    has_edge_contours=has_edges,
+                    roi=None,
+                )
+            if save_csv_flag:
+                save_stack_csv(
+                    datastack,
+                    roi_map,
+                    params.method,
+                    has_edge_contours=has_edges,
+                    roi=None,
+                )
+
+        if self.extension_checks[2].isChecked():
+            suffix = "_Stats_c.xlsx" if has_edges else "_Stats.xlsx"
+            if self.filelist:
+                excel_file = self.stack.folder / f"{self.stack.folder.stem}{suffix}"
+                title = self.stack.folder.stem
+            else:
+                excel_file = self.stack.file.with_name(f"{self.stack.stem}{suffix}")
+                title = self.stack.stem
+            append_stats_excel(
+                excel_file,
+                title,
+                datastack,
+                roi_map,
+                params,
+                per_roi=per_roi,
+            )
+
+        if self.extension_checks[3].isChecked():
+            save_stack_gif(
+                self.stack,
+                contrast=max(0.01, self.contrast_intensity_slider.value() / 100.0),
+                rotation=float(self.figure_rotation_spin.value()),
+                xylim=self.crop_limits,
+            )
+
+    def _focus_is_editable_input(self) -> bool:
+        focused = QApplication.focusWidget()
+        return isinstance(
+            focused, (QLineEdit, QSpinBox, QDoubleSpinBox, QPlainTextEdit)
+        )
+
+    def step_stack_slice(self, delta: int) -> None:
+        """Step the stack slice slider forward or backward by ``delta``."""
+        if not self.stack_slider.isEnabled():
+            return
+        new_val = max(
+            self.stack_slider.minimum(),
+            min(self.stack_slider.maximum(), self.stack_slider.value() + delta),
+        )
+        if new_val != self.stack_slider.value():
+            self.stack_slider.setValue(new_val)
+
+    def keyPressEvent(self, event: Any) -> None:
+        key = event.key()
+        if self._adding_roi:
+            if key in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
+                self._undo_last_roi_vertex()
+                event.accept()
+                return
+            if key == Qt.Key.Key_Escape:
+                self._cancel_roi_drawing()
+                event.accept()
+                return
+            if key in (Qt.Key.Key_BracketLeft, Qt.Key.Key_Q):
+                step = 1.0 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 5.0
+                self._nudge_draw_angle(step)
+                event.accept()
+                return
+            if key in (Qt.Key.Key_BracketRight, Qt.Key.Key_E):
+                step = 1.0 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 5.0
+                self._nudge_draw_angle(-step)
+                event.accept()
+                return
+        if self._direct_drag_idx is not None and key == Qt.Key.Key_Escape:
+            self._cancel_direct_drag()
+            event.accept()
+            return
+        if self._computing_angle and key == Qt.Key.Key_Escape:
+            self._deactivate_angle_tool()
+            event.accept()
+            return
+        if not self._focus_is_editable_input():
+            if key == Qt.Key.Key_Left:
+                self.step_stack_slice(-1)
+                event.accept()
+                return
+            if key == Qt.Key.Key_Right:
+                self.step_stack_slice(1)
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "_drop_overlay") and self._drop_overlay.isVisible():
+            self._show_drop_overlay()
+
+    def closeEvent(self, event: Any) -> None:
+        if self._reg_quality_dialog is not None:
+            self._reg_quality_dialog.blockSignals(True)
+            self._reg_quality_dialog.close()
+            self._reg_quality_dialog = None
+        if self._colorbar_dialog is not None:
+            self._colorbar_dialog.close_colorbar_windows()
+            self._colorbar_dialog.close()
+            self._colorbar_dialog = None
+        if self._analysis_worker is not None and self._analysis_worker.isRunning():
+            self._analysis_worker.cancel()
+            self._analysis_worker.wait(3000)
+        if self._reg_worker is not None and self._reg_worker.isRunning():
+            self._reg_worker.cancel()
+            self._reg_worker.wait(3000)
+        self._save_settings()
+        plt.close("all")
+        super().closeEvent(event)
+
+
+def main() -> None:
+    """Launch the PyPOLAR PySide6 desktop application."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    configure_windows_app_id()
+    _configure_matplotlib()
+
+    if QApplication.instance() is None:
+        QApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setApplicationName("PyPOLAR")
+    app.setApplicationVersion(__version__)
+    font_family = load_bundled_fonts()
+    apply_theme(app, font_family=font_family)
+
+    window = Polarimetry()
+    window._font_family = font_family
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

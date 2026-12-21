@@ -1,0 +1,362 @@
+"""Headless command-line batch runner for PyPOLAR (zero Qt/GUI dependency)."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import sys
+from pathlib import Path
+from typing import Any, List, Optional, Sequence, Tuple
+
+from pypolar.config import POLARIMETRY_METHODS, __version__, __version_date__
+from pypolar.core.analysis import build_summary_rows
+from pypolar.core.batch import BatchJobConfig, ProcessedStackResult, run_batch_sequence
+from pypolar.core.calibration import Calibration
+from pypolar.core.presets import AnalysisPreset, load_preset, save_preset
+from pypolar.core.registration import build_4polar_order_map
+from pypolar.core.thresholding import AUTO_THRESHOLD_METHODS
+from pypolar.io.readers import list_tiff_files, load_registration
+
+
+def parse_ilow_spec(raw: str) -> Tuple[Optional[float], Optional[str]]:
+    """Parse ``--ilow`` value: numeric threshold or ``auto:<method>`` (e.g. ``auto:otsu``)."""
+    text = raw.strip()
+    if text.lower().startswith("auto:"):
+        method_name = text.split(":", 1)[1].strip()
+        for valid in AUTO_THRESHOLD_METHODS:
+            if valid.lower() == method_name.lower():
+                return None, valid
+        choices = ", ".join(AUTO_THRESHOLD_METHODS)
+        raise ValueError(
+            f"Unknown auto-threshold method {method_name!r}. Valid options: {choices}"
+        )
+    try:
+        return float(text), None
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid --ilow value {raw!r}: expected a number or 'auto:<method>'."
+        ) from exc
+
+
+def resolve_batch_files(inputs: Sequence[str]) -> List[Path]:
+    """Expand file and directory paths into a deduplicated, sorted list of TIFF stacks."""
+    seen: set = set()
+    files: List[Path] = []
+    for raw in inputs:
+        p = Path(raw).expanduser()
+        if p.is_dir():
+            candidates = list_tiff_files(p)
+        elif p.is_file():
+            candidates = [p]
+        else:
+            raise FileNotFoundError(f"Input path not found: {p}")
+        for cand in candidates:
+            resolved = cand.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                files.append(cand)
+    return files
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construct the command-line argument parser for headless PyPOLAR batch runs."""
+    parser = argparse.ArgumentParser(
+        prog="pypolar",
+        description=(
+            "PyPOLAR — polarization-resolved microscopy analysis.\n"
+            "Run without arguments to launch the desktop GUI, or pass --batch for headless processing."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"PyPOLAR {__version__} ({__version_date__})",
+    )
+    parser.add_argument(
+        "--batch",
+        nargs="+",
+        metavar="PATH",
+        help="One or more TIFF files or folders of TIFF stacks to analyze headlessly.",
+    )
+    parser.add_argument(
+        "--parameters",
+        "--preset",
+        dest="parameters",
+        metavar="FILE.json",
+        help="Load a JSON analysis parameters file saved from PyPOLAR.",
+    )
+    parser.add_argument(
+        "--dump-parameters",
+        "--dump-preset",
+        dest="dump_parameters",
+        metavar="FILE.json",
+        help="Write a template (or CLI-modified) JSON analysis parameters file and exit.",
+    )
+    parser.add_argument(
+        "--method",
+        choices=list(POLARIMETRY_METHODS),
+        help="Override polarimetry method.",
+    )
+    parser.add_argument(
+        "--ilow",
+        help="Intensity threshold: numeric value (e.g. 120) or auto:<method> (e.g. auto:otsu, auto:p90).",
+    )
+    parser.add_argument(
+        "--dark",
+        type=float,
+        help="Manual dark level (if omitted, dark is estimated automatically per stack unless parameters specify manual_dark).",
+    )
+    parser.add_argument(
+        "--bin",
+        nargs=2,
+        type=int,
+        metavar=("W", "H"),
+        help="Spatial binning width and height in pixels.",
+    )
+    parser.add_argument(
+        "--calibration",
+        metavar="PATH_OR_LABEL",
+        help="Calibration file path (.mat / .txt) or built-in label.",
+    )
+    parser.add_argument(
+        "--registration",
+        metavar="FILE.pyreg",
+        help="4POLAR registration (.pyreg) file path.",
+    )
+    parser.add_argument(
+        "--polar-order",
+        help="4POLAR quadrant polarization order string (e.g. '0, 90, 45, 135').",
+    )
+    parser.add_argument(
+        "--roi-folder",
+        metavar="DIR",
+        help="Folder containing matching .pyroi / .roi / .zip ROI files.",
+    )
+    parser.add_argument(
+        "--mask-folder",
+        metavar="DIR",
+        help="Folder containing matching .png segmentation masks.",
+    )
+    parser.add_argument(
+        "--per-roi",
+        action="store_true",
+        help="Compute statistics and exports separately for each selected ROI.",
+    )
+    parser.add_argument("--csv", action="store_true", help="Export pixel-wise .csv files.")
+    parser.add_argument("--mat", action="store_true", help="Export pixel-wise .mat files.")
+    parser.add_argument("--excel", action="store_true", help="Export summary .xlsx workbook.")
+    parser.add_argument("--gif", action="store_true", help="Export raw stack .gif movie.")
+    parser.add_argument(
+        "--summary-csv",
+        metavar="FILE.csv",
+        help="Write combined per-stack / per-ROI summary statistics to a CSV file.",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress progress output.",
+    )
+    return parser
+
+
+def _build_preset_from_args(args: argparse.Namespace) -> AnalysisPreset:
+    preset = load_preset(Path(args.parameters)) if args.parameters else AnalysisPreset()
+    if args.method:
+        preset.method = args.method
+    if args.dark is not None:
+        preset.dark = float(args.dark)
+        preset.manual_dark = True
+    if args.bin is not None:
+        preset.bin_width = max(1, int(args.bin[0]))
+        preset.bin_height = max(1, int(args.bin[1]))
+    if args.ilow is not None:
+        num_val, auto_method = parse_ilow_spec(args.ilow)
+        if auto_method is not None:
+            preset.auto_threshold_method = auto_method
+        elif num_val is not None:
+            preset.ilow = num_val
+            preset.auto_threshold_method = ""
+    if args.calibration:
+        cand = Path(args.calibration).expanduser()
+        if cand.exists():
+            preset.calibration_path = str(cand)
+        else:
+            preset.calibration_label = args.calibration
+    if args.registration:
+        preset.registration_path = str(Path(args.registration).expanduser())
+    if args.polar_order:
+        preset.polar_order = args.polar_order
+    if args.roi_folder:
+        preset.analysis_option = "ROI"
+    elif args.mask_folder:
+        preset.analysis_option = "Mask"
+    if args.per_roi:
+        preset.per_roi = True
+    if args.csv:
+        preset.export_csv = True
+    if args.mat:
+        preset.export_mat = True
+    if args.excel:
+        preset.export_excel = True
+    if args.gif:
+        preset.export_gif = True
+    return preset
+
+
+def run_cli(argv: Optional[Sequence[str]] = None) -> int:
+    """Execute PyPOLAR in headless CLI mode and return a process exit code."""
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    try:
+        preset = _build_preset_from_args(args)
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.dump_parameters:
+        out_path = save_preset(preset, Path(args.dump_parameters))
+        if not args.quiet:
+            print(f"Wrote analysis parameters to {out_path}")
+        if not args.batch:
+            return 0
+
+    if not args.batch:
+        parser.print_help()
+        return 0
+
+    try:
+        files = resolve_batch_files(args.batch)
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if not files:
+        print("Error: No .tif/.tiff stacks found in the provided --batch path(s).", file=sys.stderr)
+        return 1
+
+    # Resolve calibration & registration
+    calibration = None
+    if preset.method in ("1PF", "4POLAR 2D", "4POLAR 3D"):
+        if preset.calibration_path and Path(preset.calibration_path).exists():
+            calibration = Calibration(
+                preset.method,
+                file_path=Path(preset.calibration_path),
+                interactive=False,
+            )
+        else:
+            calibration = Calibration(
+                preset.method,
+                label=preset.calibration_label,
+                interactive=False,
+            )
+
+    registration = None
+    polar_indices = None
+    if preset.method.startswith("4POLAR"):
+        if not preset.registration_path or not Path(preset.registration_path).exists():
+            print(
+                "Error: 4POLAR analysis requires a valid --registration (.pyreg) file.",
+                file=sys.stderr,
+            )
+            return 2
+        registration = load_registration(Path(preset.registration_path))
+        order_map = build_4polar_order_map()
+        order_key = preset.polar_order or next(iter(order_map.keys()))
+        if order_key not in order_map:
+            print(f"Error: Invalid 4POLAR polar order: {order_key!r}", file=sys.stderr)
+            return 2
+        polar_indices = order_map[order_key]
+
+    roi_folder = Path(args.roi_folder).expanduser() if args.roi_folder else None
+    mask_folder = Path(args.mask_folder).expanduser() if args.mask_folder else None
+    if roi_folder is None and preset.analysis_option == "ROI":
+        roi_folder = files[0].parent
+    if mask_folder is None and preset.analysis_option == "Mask":
+        mask_folder = files[0].parent
+
+    params = preset.to_analysis_params(
+        calibration_name=calibration.name if calibration is not None else ""
+    )
+    config = BatchJobConfig(
+        params=params,
+        analysis_option=preset.analysis_option,
+        manual_dark=preset.manual_dark,
+        auto_threshold_method=preset.auto_threshold_method or None,
+        per_roi=preset.per_roi,
+        calibration=calibration,
+        registration=registration,
+        polar_order_indices=polar_indices,
+        mask_folder=mask_folder,
+        roi_folder=roi_folder,
+        edge_method="compute" if preset.edge_detection else None,
+        canny_low=preset.canny_low,
+        canny_high=preset.canny_high,
+        canny_min_length=preset.canny_min_length,
+        canny_window=preset.canny_window,
+        layer_distance=preset.layer_distance,
+        layer_width=preset.layer_width,
+        save_csv=preset.export_csv,
+        save_mat=preset.export_mat,
+        save_excel=preset.export_excel,
+        save_gif=preset.export_gif,
+        is_folder_batch=len(files) > 1,
+    )
+
+    summary_headers: List[str] = []
+    summary_rows: List[List[Any]] = []
+
+    def _on_result(idx: int, total: int, result: ProcessedStackResult) -> None:
+        nonlocal summary_headers
+        eff_params = result.params or params
+        headers, rows = build_summary_rows(
+            result.datastack, result.roi_map, eff_params, per_roi=result.per_roi
+        )
+        if not summary_headers:
+            summary_headers = headers
+        summary_rows.extend(rows)
+        if not args.quiet:
+            print(
+                f"[{idx}/{total}] {result.datastack.name} "
+                f"({len(rows)} row(s), ILow={eff_params.ilow:.1f}, dark={eff_params.dark:.1f})"
+            )
+
+    completed, _cancelled = run_batch_sequence(files, config, on_result=_on_result)
+
+    if args.summary_csv and summary_headers:
+        out_csv = Path(args.summary_csv).expanduser()
+        out_csv.parent.mkdir(parents=True, exist_ok=True)
+        with out_csv.open("w", encoding="utf-8", newline="") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(summary_headers)
+            writer.writerows(summary_rows)
+        if not args.quiet:
+            print(f"Saved summary statistics ({len(summary_rows)} rows) to {out_csv}")
+
+    if not args.quiet:
+        print(f"Completed headless batch analysis of {completed}/{len(files)} stack(s).")
+    return 0
+
+
+def should_use_cli(argv: Sequence[str]) -> bool:
+    """Return ``True`` if ``argv`` requests headless CLI mode instead of the desktop GUI."""
+    cli_flags = (
+        "--batch",
+        "--dump-parameters",
+        "--parameters",
+        "--dump-preset",
+        "--preset",
+        "-h",
+        "--help",
+        "--version",
+    )
+    return any(
+        arg in cli_flags
+        or arg.startswith("--batch=")
+        or arg.startswith("--parameters=")
+        or arg.startswith("--dump-parameters=")
+        or arg.startswith("--preset=")
+        or arg.startswith("--dump-preset=")
+        for arg in argv
+    )

@@ -1,0 +1,692 @@
+"""OS integration for PySide6: bundled fonts, app icon, file associations, menus, and updates."""
+
+from __future__ import annotations
+
+import logging
+import shutil
+import subprocess
+import sys
+import webbrowser
+from pathlib import Path
+from typing import Any, Optional, Sequence, Tuple
+from urllib.parse import quote
+
+import requests
+from packaging import version
+
+from pypolar.config import (
+    CONTACT_EMAIL,
+    FONTS_DIR,
+    ICONS_DIR,
+    OS_NAME,
+    PACKAGE_DIR,
+    PDF_DOC_PATH,
+    URL_FRESNEL,
+    URL_GITHUB,
+    URL_PDF,
+    URL_RELEASES_API,
+    URL_WIKI,
+    __version__,
+    __version_date__,
+)
+
+logger = logging.getLogger(__name__)
+
+FONT_VARIANTS = (
+    "Nunito-Regular.ttf",
+    "Nunito-Medium.ttf",
+    "Nunito-Bold.ttf",
+    "Nunito-Italic.ttf",
+)
+
+
+def format_shortcut(sequence: str, *, platform_name: Optional[str] = None) -> str:
+    """Format a Qt portable shortcut (e.g. ``'Ctrl+Shift+W'``) for display on the active OS.
+
+    On macOS (``darwin``), maps ``Ctrl`` → ``Cmd`` and ``Alt`` → ``Option`` (using
+    ASCII text that renders cleanly in the bundled Nunito font across both Qt and
+    Matplotlib); on Windows and Linux, preserves ``Ctrl+Shift+...`` notation.
+    """
+    plat = sys.platform if platform_name is None else platform_name
+    parts = [p.strip() for p in sequence.split("+") if p.strip()]
+    if not parts:
+        return sequence
+
+    if plat == "darwin":
+        mod_map = {"ctrl": "Cmd", "alt": "Option", "meta": "Ctrl", "shift": "Shift"}
+        return "+".join(mod_map.get(token.lower(), token) for token in parts)
+
+    return "+".join(parts)
+
+
+def configure_windows_app_id() -> None:
+    """Set the Windows taskbar AppUserModelID (Qt handles HiDPI scaling natively)."""
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        from ctypes import windll
+
+        windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "fr.cnrs.fresnel.pypolar"
+        )
+    except Exception as exc:
+        logger.debug("Could not set Windows AppUserModelID: %s", exc)
+
+
+def load_bundled_fonts() -> str:
+    """Register bundled Nunito fonts with Qt (``QFontDatabase``) and Matplotlib."""
+    import matplotlib.pyplot as plt
+    from matplotlib import font_manager as m_font_manager
+    from PySide6.QtGui import QFontDatabase
+
+    family_name = "Nunito"
+    for variant in FONT_VARIANTS:
+        font_path = FONTS_DIR / variant
+        if not font_path.exists():
+            logger.debug("Font file not found: %s", font_path)
+            continue
+        font_id = QFontDatabase.addApplicationFont(str(font_path))
+        if font_id >= 0:
+            families = QFontDatabase.applicationFontFamilies(font_id)
+            if families and "Regular" in variant:
+                family_name = families[0]
+        try:
+            m_font_manager.fontManager.addfont(str(font_path))
+        except Exception as exc:
+            logger.debug("Matplotlib font registration skipped for %s: %s", variant, exc)
+
+    plt.rcParams["font.sans-serif"] = [family_name, "DejaVu Sans"]
+    plt.rcParams["font.family"] = "sans-serif"
+    return family_name
+
+
+MACOS_LSREGISTER = Path(
+    "/System/Library/Frameworks/CoreServices.framework/"
+    "Frameworks/LaunchServices.framework/Support/lsregister"
+)
+
+
+def _find_enclosing_macos_app(executable: Optional[Path] = None) -> Optional[Path]:
+    """Return the enclosing ``.app`` bundle for ``executable`` (or ``sys.executable``)."""
+    import sys
+
+    target = Path(executable) if executable is not None else Path(sys.executable)
+    try:
+        resolved = target.resolve()
+    except OSError:
+        resolved = target
+    for parent in (resolved, *resolved.parents):
+        if parent.suffix == ".app" and parent.is_dir():
+            return parent
+    return None
+
+
+def register_file_associations(window: Any = None) -> None:
+    """Set the application icon and force-refresh OS file associations & document icons."""
+    if window is not None:
+        from PySide6.QtGui import QIcon
+
+        for icon_name in ("main_icon.icns", "main_icon.ico", "icons/blur_circular.png"):
+            candidate = PACKAGE_DIR / icon_name
+            if candidate.exists():
+                window.setWindowIcon(QIcon(str(candidate)))
+                break
+
+    if OS_NAME == "Darwin":
+        # Force macOS LaunchServices to re-register the .app bundle and flush
+        # QuickLook's thumbnail cache so existing .pyroi / .pyreg / .pyfig icons
+        # and thumbnails update even when an older version was cached.
+        app_bundle = _find_enclosing_macos_app()
+        if app_bundle is not None and MACOS_LSREGISTER.exists():
+            for cmd in (
+                [str(MACOS_LSREGISTER), "-f", str(app_bundle)],
+                ["qlmanage", "-r"],
+                ["qlmanage", "-r", "cache"],
+            ):
+                try:
+                    subprocess.run(
+                        cmd,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                except Exception as exc:
+                    logger.debug("macOS icon/thumbnail refresh skipped (%s): %s", cmd[0], exc)
+
+    elif OS_NAME == "Windows":
+        try:
+            import ctypes
+            import sys
+            import winreg
+
+            specs = (
+                (".pyroi", "PyPOLAR.ROI", "PyPOLAR ROI", "pyroi.ico"),
+                (".pyreg", "PyPOLAR.Registration", "PyPOLAR Registration", "pyreg.ico"),
+                (".pyfig", "PyPOLAR.Figure", "PyPOLAR Figure", "pyfig.ico"),
+            )
+            open_cmd = (
+                f'"{sys.executable}" "%1"'
+                if getattr(sys, "frozen", False)
+                else f'"{sys.executable}" -m pypolar "%1"'
+            )
+            # Register under HKCU\Software\Classes so no administrator rights are needed,
+            # and overwrite BOTH new ProgIDs and legacy ProgIDs (e.g. "PyPOLAR ROI") so
+            # pre-existing Windows associations immediately pick up the updated .ico files.
+            classes_root = "Software\\Classes"
+            for ext, prog_id, legacy_prog_id, icon in specs:
+                icon_path = (ICONS_DIR / icon).resolve()
+                icon_value = f"{icon_path},0"
+
+                with winreg.CreateKey(
+                    winreg.HKEY_CURRENT_USER, f"{classes_root}\\{ext}"
+                ) as key:
+                    winreg.SetValue(key, "", winreg.REG_SZ, prog_id)
+                with winreg.CreateKey(
+                    winreg.HKEY_CURRENT_USER, f"{classes_root}\\{ext}\\OpenWithProgids"
+                ) as owp_key:
+                    winreg.SetValueEx(owp_key, prog_id, 0, winreg.REG_NONE, b"")
+
+                for pid in (prog_id, legacy_prog_id):
+                    with winreg.CreateKey(
+                        winreg.HKEY_CURRENT_USER, f"{classes_root}\\{pid}"
+                    ) as prog_key:
+                        winreg.SetValue(prog_key, "", winreg.REG_SZ, legacy_prog_id)
+                    with winreg.CreateKey(
+                        winreg.HKEY_CURRENT_USER,
+                        f"{classes_root}\\{pid}\\DefaultIcon",
+                    ) as icon_key:
+                        winreg.SetValue(icon_key, "", winreg.REG_SZ, icon_value)
+                    with winreg.CreateKey(
+                        winreg.HKEY_CURRENT_USER,
+                        f"{classes_root}\\{pid}\\shell\\open\\command",
+                    ) as cmd_key:
+                        winreg.SetValue(cmd_key, "", winreg.REG_SZ, open_cmd)
+
+            # Notify Windows Explorer immediately so existing file icons refresh without reboot.
+            SHCNE_ASSOCCHANGED = 0x08000000
+            SHCNF_IDLIST = 0x0000
+            ctypes.windll.shell32.SHChangeNotify(
+                SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None
+            )
+        except Exception as exc:
+            logger.debug("Windows file association registration skipped: %s", exc)
+
+    elif OS_NAME == "Linux":
+        doc_specs = (
+            (".pyroi", "application/x-pypolar-roi", "PyPOLAR ROI", "pyroi"),
+            (
+                ".pyreg",
+                "application/x-pypolar-registration",
+                "PyPOLAR Registration",
+                "pyreg",
+            ),
+            (".pyfig", "application/x-pypolar-figure", "PyPOLAR Figure", "pyfig"),
+        )
+        app_name = "PyPOLAR"
+        icon_dir = Path.home() / ".local/share/icons"
+        hicolor_dir = icon_dir / "hicolor"
+        mime_icon_dir = hicolor_dir / "256x256/mimetypes"
+        mime_dir = Path.home() / ".local/share/mime/packages"
+        apps_dir = Path.home() / ".local/share/applications"
+        try:
+            icon_dir.mkdir(parents=True, exist_ok=True)
+            mime_icon_dir.mkdir(parents=True, exist_ok=True)
+            mime_dir.mkdir(parents=True, exist_ok=True)
+            for ext, mime, comment, icon_stem in doc_specs:
+                mime_icon_name = mime.replace("/", "-")
+                src = ICONS_DIR / f"{icon_stem}.png"
+                if src.exists():
+                    for dst in (
+                        icon_dir / f"{icon_stem}.png",
+                        mime_icon_dir / f"{mime_icon_name}.png",
+                    ):
+                        if dst.is_symlink() or dst.exists():
+                            dst.unlink()
+                        shutil.copyfile(src, dst)
+
+                xml_path = mime_dir / f"{mime_icon_name}.xml"
+                xml_path.write_text(
+                    '<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">\n'
+                    f'  <mime-type type="{mime}">\n'
+                    f"    <comment>{comment}</comment>\n"
+                    f'    <icon name="{mime_icon_name}"/>\n'
+                    f'    <glob pattern="*{ext}"/>\n'
+                    "  </mime-type>\n"
+                    "</mime-info>\n",
+                    encoding="utf-8",
+                )
+
+            mimes = tuple(mime for _, mime, _, _ in doc_specs)
+            apps_dir.mkdir(parents=True, exist_ok=True)
+            desktop_file = apps_dir / f"{app_name.lower()}.desktop"
+            desktop_file.write_text(
+                "[Desktop Entry]\n"
+                f"Name={app_name}\n"
+                f"Exec={app_name.lower()} %f\n"
+                f"MimeType={';'.join(mimes)};\n"
+                "Icon=pyroi\n"
+                "Type=Application\n"
+                "Categories=Science;Education;\n",
+                encoding="utf-8",
+            )
+            for cmd in (
+                ["update-mime-database", str(Path.home() / ".local/share/mime")],
+                ["update-desktop-database", str(apps_dir)],
+                ["gtk-update-icon-cache", "-f", "-t", str(hicolor_dir)],
+            ):
+                subprocess.run(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+        except Exception as exc:
+            logger.debug("Linux file association registration skipped: %s", exc)
+
+
+def open_web(url: str) -> None:
+    """Open ``url`` in the default browser, logging any errors."""
+    try:
+        webbrowser.open(url, new=2)
+    except Exception as exc:
+        logger.error("Failed to open browser for %s: %s", url, exc)
+
+
+def open_pdf_guide(pdf_path: Optional[Path] = None) -> None:
+    """Open the embedded PyPOLAR PDF documentation in the user's web browser.
+
+    Falls back to ``URL_PDF`` if the bundled local PDF file cannot be found.
+    Accepts (and ignores) non-path Qt signal arguments such as ``bool`` from
+    ``QPushButton.clicked`` or ``QAction.triggered``.
+    """
+    target = Path(pdf_path) if isinstance(pdf_path, (str, Path)) else PDF_DOC_PATH
+    if not target.exists():
+        open_web(URL_PDF)
+        return
+
+    resolved = target.resolve()
+    uri = resolved.as_uri()
+    if OS_NAME == "Darwin":
+        try:
+            # Resolve the user's default web browser (https handler) so macOS opens
+            # the local PDF in the browser rather than redirecting to Preview.
+            jxa = (
+                'ObjC.import("AppKit");'
+                'var ws = $.NSWorkspace.sharedWorkspace;'
+                'var u = ws.URLForApplicationToOpenURL('
+                '$.NSURL.URLWithString("https://example.com"));'
+                'u && !u.isNil() ? u.path.js : "";'
+            )
+            res = subprocess.run(
+                ["osascript", "-l", "JavaScript", "-e", jxa],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            browser_app = res.stdout.strip()
+            if res.returncode == 0 and browser_app and Path(browser_app).exists():
+                launch = subprocess.run(
+                    ["open", "-a", browser_app, str(resolved)],
+                    check=False,
+                )
+                if launch.returncode == 0:
+                    return
+        except Exception as exc:
+            logger.debug("macOS browser lookup for local PDF failed: %s", exc)
+
+    if not webbrowser.open(uri, new=2):
+        try:
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(resolved)))
+        except Exception as exc:
+            logger.error("Failed to open PDF guide %s: %s", resolved, exc)
+
+
+def send_bug_report_email() -> None:
+    """Launch the default mail client with a pre-filled bug-report subject."""
+    try:
+        subject = quote("[PyPOLAR] question")
+        webbrowser.open(f"mailto:{CONTACT_EMAIL}?subject={subject}", new=1)
+    except Exception as exc:
+        logger.error("Failed to open mail client: %s", exc)
+
+
+def query_latest_release(
+    current_version: str = __version__,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Query GitHub Releases and return ``(newer_version, error_message)``."""
+    try:
+        response = requests.get(URL_RELEASES_API, timeout=5)
+        response.raise_for_status()
+        latest = str(response.json()["tag_name"]).lstrip("vV")
+        if version.parse(latest) > version.parse(current_version):
+            return latest, None
+        return None, None
+    except Exception as exc:
+        logger.debug("Update check failed: %s", exc)
+        return None, str(exc)
+
+
+def check_for_updates(current_version: str = __version__) -> Optional[str]:
+    """Query GitHub Releases and return a newer version string, or ``None``."""
+    latest, _error = query_latest_release(current_version)
+    return latest
+
+
+def show_update_dialog(parent: Any) -> None:
+    """Check GitHub for a newer release and prompt the user."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QPixmap
+
+    from pypolar.ui.widgets import prompt_action
+
+    latest, error = query_latest_release()
+    pixmap = QPixmap()
+    for name in ("main_icon.icns", "icons/blur_circular-512.png"):
+        candidate = PACKAGE_DIR / name
+        if candidate.exists():
+            pm = QPixmap(str(candidate)).scaled(
+                144,
+                144,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            pm.setDevicePixelRatio(2.0)
+            pixmap = pm
+            break
+
+    if latest:
+        choice = prompt_action(
+            parent,
+            message=(
+                f"The current version ({__version__}) is outdated.\n"
+                f"A new version ({latest}) is available.\n\n"
+                "Would you like to open the download page?"
+            ),
+            button_labels=("Download", "Later"),
+            title="Update Available",
+            pixmap=pixmap,
+            primary_label="Download",
+        )
+        if choice == "Download":
+            open_web(f"{URL_GITHUB}/releases")
+    elif error:
+        choice = prompt_action(
+            parent,
+            message=(
+                "Could not check for updates right now.\n"
+                "Please check your internet connection or visit the releases page directly.\n\n"
+                f"Details: {error}"
+            ),
+            button_labels=("Open Releases", "OK"),
+            title="Check for Updates",
+            pixmap=pixmap,
+        )
+        if choice == "Open Releases":
+            open_web(f"{URL_GITHUB}/releases")
+    else:
+        prompt_action(
+            parent,
+            message=f"You are using the latest version of PyPOLAR (v{__version__}).",
+            button_labels=("OK",),
+            title="Check for Updates",
+            pixmap=pixmap,
+        )
+
+
+def show_about_dialog(parent: Any) -> None:
+    """Display the cross-platform About PyPOLAR dialog."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QPixmap
+    from PySide6.QtWidgets import QDialog, QLabel, QPushButton, QVBoxLayout
+
+    dlg = QDialog(parent)
+    dlg.setWindowTitle("About PyPOLAR")
+    dlg.setFixedSize(340, 360)
+
+    layout = QVBoxLayout(dlg)
+    layout.setContentsMargins(24, 20, 24, 18)
+    layout.setSpacing(10)
+    layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+    for name in ("main_icon.icns", "icons/blur_circular-512.png"):
+        candidate = PACKAGE_DIR / name
+        if candidate.exists():
+            pm = QPixmap(str(candidate)).scaled(
+                192,
+                192,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            pm.setDevicePixelRatio(2.0)
+            logo = QLabel(dlg)
+            logo.setPixmap(pm)
+            logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            layout.addWidget(logo)
+            break
+
+    title = QLabel("PyPOLAR", dlg)
+    title.setObjectName("BrandTitle")
+    title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    layout.addWidget(title)
+
+    ver = QLabel(f"Version {__version__} ({__version_date__})", dlg)
+    ver.setObjectName("MutedLabel")
+    ver.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    layout.addWidget(ver)
+
+    info = QLabel(
+        "Analysis of polarization-resolved\nmicroscopy data.\n\n"
+        "BSD 2-Clause License\nCopyright \u00A9 2021\u20132026, Cristel Chandre\n"
+        "All Rights Reserved",
+        dlg,
+    )
+    info.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    layout.addWidget(info)
+
+    ok_btn = QPushButton("OK", dlg)
+    ok_btn.setProperty("variant", "accent")
+    ok_btn.setFixedWidth(100)
+    ok_btn.clicked.connect(dlg.accept)
+    layout.addWidget(ok_btn, alignment=Qt.AlignmentFlag.AlignCenter)
+    dlg.exec()
+
+
+def setup_menubar(window: Any) -> None:
+    """Attach native File, Selection, View, Tools, and Help menus to ``window``."""
+    menubar = window.menuBar()
+    icons = getattr(window, "icons", None)
+
+    def _ic(stem: str) -> Any:
+        return icons.get(stem, size=16) if icons is not None else None
+
+    def _add(menu: Any, text: str, stem: Optional[str] = None) -> Any:
+        ic = _ic(stem) if stem else None
+        return menu.addAction(ic, text) if ic is not None else menu.addAction(text)
+
+    file_menu = menubar.addMenu("&File")
+    act_open_file = _add(file_menu, "Open File...", "photo_fill")
+    act_open_file.setShortcut("Ctrl+O")
+    act_open_file.triggered.connect(lambda: window.open_file_action("Open file"))
+
+    act_open_folder = _add(file_menu, "Open Folder...", "folder_open")
+    act_open_folder.setShortcut("Ctrl+Shift+O")
+    act_open_folder.triggered.connect(lambda: window.open_file_action("Open folder"))
+
+    act_open_fig = _add(file_menu, "Open Figure (.pyfig)...", "imagesmode")
+    act_open_fig.triggered.connect(lambda: window.open_file_action("Open figure"))
+
+    window.recent_menu = file_menu.addMenu("Open Recent")
+    rebuild_recent_menu(window, ())
+
+    file_menu.addSeparator()
+    _add(file_menu, "Save Analysis Parameters (.json)...", "save").triggered.connect(
+        window.save_preset_dialog
+    )
+    _add(file_menu, "Load Analysis Parameters (.json)...", "folder_open").triggered.connect(
+        window.load_preset_dialog
+    )
+
+    file_menu.addSeparator()
+    act_quit = _add(file_menu, "Quit", "close")
+    act_quit.setShortcut("Ctrl+Q")
+    act_quit.triggered.connect(window.close)
+
+    sel_menu = menubar.addMenu("&Selection")
+    _add(sel_menu, "Add ROI", "roi").triggered.connect(window.add_roi_callback)
+    window._populate_roi_shape_submenu(sel_menu)
+    _add(sel_menu, "Specify...", "build").triggered.connect(window.roi_specify_callback)
+    sel_menu.addSeparator()
+    _add(sel_menu, "Rotate...", "clockwise").triggered.connect(
+        window.roi_rotate_dialog_callback
+    )
+    _add(sel_menu, "Translate...", "pan").triggered.connect(
+        window.roi_translate_dialog_callback
+    )
+    _add(sel_menu, "Scale...", "crop").triggered.connect(
+        window.roi_scale_dialog_callback
+    )
+    _add(sel_menu, "Enlarge / Shrink...", "zoom").triggered.connect(
+        window.roi_enlarge_dialog_callback
+    )
+    sel_menu.addSeparator()
+    sel_menu.addAction("Fit Rectangle").triggered.connect(
+        window.roi_fit_rectangle_callback
+    )
+    sel_menu.addAction("Fit Ellipse").triggered.connect(
+        window.roi_fit_ellipse_callback
+    )
+    sel_menu.addAction("Convex Hull").triggered.connect(
+        window.roi_convex_hull_callback
+    )
+    sel_menu.addSeparator()
+    _add(sel_menu, "Duplicate ROI(s)", "copy_table").triggered.connect(
+        window.roi_duplicate_callback
+    )
+    sel_menu.addAction("Select All ROIs").triggered.connect(
+        lambda: window.roi_set_all_selected(True)
+    )
+    sel_menu.addAction("Select None").triggered.connect(
+        lambda: window.roi_set_all_selected(False)
+    )
+    _add(sel_menu, "Export ImageJ (.zip / .roi)...", "open_in_new").triggered.connect(
+        window.roi_export_imagej_callback
+    )
+    _add(sel_menu, "Delete All ROIs", "delete_forever").triggered.connect(
+        window.roi_delete_all_callback
+    )
+
+    view_menu = menubar.addMenu("&View")
+    theme_menu = view_menu.addMenu("Theme")
+    from PySide6.QtGui import QActionGroup
+
+    theme_group = QActionGroup(window)
+    theme_group.setExclusive(True)
+
+    act_dark = _add(theme_menu, "Dark", "moon")
+    act_dark.setCheckable(True)
+    act_dark.setChecked(getattr(window, "theme_mode", "dark") == "dark")
+    act_dark.triggered.connect(lambda _c=False: window.set_theme_mode("dark"))
+    theme_group.addAction(act_dark)
+
+    act_light = _add(theme_menu, "Light", "sun")
+    act_light.setCheckable(True)
+    act_light.setChecked(getattr(window, "theme_mode", "dark") == "light")
+    act_light.triggered.connect(lambda _c=False: window.set_theme_mode("light"))
+    theme_group.addAction(act_light)
+
+    window._dark_theme_action = act_dark
+    window._light_theme_action = act_light
+
+    view_menu.addSeparator()
+    act_toggle_theme = _add(view_menu, "Toggle Dark / Light Theme", "contrast")
+    act_toggle_theme.setShortcut("Ctrl+Shift+T")
+    act_toggle_theme.triggered.connect(lambda _c=False: window.toggle_theme_mode())
+
+    tools_menu = menubar.addMenu("&Tools")
+    act_run = _add(tools_menu, "Run Analysis", "play")
+    act_run.setShortcut("Ctrl+R")
+    act_run.triggered.connect(window.analysis_callback)
+
+    act_roi_mgr = _add(tools_menu, "ROI Manager", "format_list")
+    act_roi_mgr.setShortcut("Ctrl+M")
+    act_roi_mgr.triggered.connect(window.roimanager_callback)
+
+    _add(tools_menu, "Crop Manager", "crop").triggered.connect(
+        window.crop_figures_callback
+    )
+    _add(tools_menu, "Colorbars...", "palette").triggered.connect(
+        window.open_colorbar_generator
+    )
+    _add(tools_menu, "1PF Calibration...", "construction").triggered.connect(
+        window.calibration_procedure_callback
+    )
+    tools_menu.addSeparator()
+    act_close_figs = _add(tools_menu, "Close All Figures", "close")
+    act_close_figs.setShortcut("Ctrl+Shift+W")
+    act_close_figs.triggered.connect(window.close_all_figures)
+
+    help_menu = menubar.addMenu("&Help")
+    _add(help_menu, "PyPOLAR Website", "web").triggered.connect(
+        lambda: open_web(URL_FRESNEL)
+    )
+    _add(help_menu, "PyPOLAR Help (PDF)", "pdf").triggered.connect(
+        lambda _checked=False: open_pdf_guide()
+    )
+    _add(help_menu, "PyPOLAR Help (Wiki)", "contact_support").triggered.connect(
+        lambda: open_web(URL_WIKI)
+    )
+    help_menu.addAction("Tutorials").triggered.connect(
+        lambda: open_web(f"{URL_WIKI}/Tutorials")
+    )
+    help_menu.addSeparator()
+    _add(help_menu, "Check for Updates...", "download").triggered.connect(
+        lambda: show_update_dialog(window)
+    )
+    _add(help_menu, "About PyPOLAR", "blur_circular").triggered.connect(
+        lambda: show_about_dialog(window)
+    )
+
+
+def rebuild_recent_menu(window: Any, recent_paths: Sequence[str]) -> None:
+    """Populate the ``File → Open Recent`` submenu from ``recent_paths``."""
+    menu = getattr(window, "recent_menu", None)
+    if menu is None:
+        return
+    menu.clear()
+
+    if not recent_paths:
+        empty_act = menu.addAction("No recent files")
+        empty_act.setEnabled(False)
+        return
+
+    icons = getattr(window, "icons", None)
+    for raw_path in recent_paths:
+        path = Path(raw_path)
+        is_dir = path.is_dir()
+        if is_dir:
+            label = f"{path.name}/   ({path.parent})"
+            icon_stem = "folder_open"
+        elif path.suffix.lower() == ".pyfig":
+            label = f"{path.name}   ({path.parent.name})"
+            icon_stem = "imagesmode"
+        else:
+            label = f"{path.name}   ({path.parent.name})"
+            icon_stem = "photo_fill"
+
+        action = (
+            menu.addAction(icons.get(icon_stem, size=18), label)
+            if icons is not None
+            else menu.addAction(label)
+        )
+        action.setToolTip(str(path))
+        action.triggered.connect(
+            lambda _checked=False, p=path: window.open_recent_path(p)
+        )
+
+    menu.addSeparator()
+    clear_act = menu.addAction("Clear Recent")
+    clear_act.triggered.connect(window.clear_recent_paths)
