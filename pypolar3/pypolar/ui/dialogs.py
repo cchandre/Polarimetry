@@ -595,8 +595,8 @@ class CalibrationDialog(QDialog):
         controls.addStretch(1)
 
         self.btn_start = QPushButton("Start", self)
-        self.btn_start.setIcon(app.icons.get("play", color=TEXT_ON_ACCENT, size=18))
-        self.btn_start.setProperty("variant", "accent")
+        self.btn_start.setIcon(app.icons.get("play", color="#FFFFFF", size=18))
+        self.btn_start.setProperty("variant", "primary")
         self.btn_start.clicked.connect(self._on_start_or_cancel)
         controls.addWidget(self.btn_start)
 
@@ -622,7 +622,7 @@ class CalibrationDialog(QDialog):
         self._play_icon = self.btn_start.icon()
         pad_px = max(0, self.btn_start.iconSize().width() - 18)
         self._cancel_icon = pad_icon_right(
-            app.icons.get("close", color=TEXT_ON_ACCENT, size=18),
+            app.icons.get("close", color="#FFFFFF", size=18),
             QSize(18, 18),
             pad_px,
         )

@@ -2472,8 +2472,13 @@ class Polarimetry(QMainWindow):
             message="Select the source image for edge detection:",
             button_labels=("Download Mask", "Compute from Threshold", "Cancel"),
             title="Edge Detection",
-            pixmap=self.icons.pixmap("multiline_chart", color=BLUE[1], size=34),
-            primary_label="Compute from Threshold",
+            pixmap=self.icons.pixmap("multiline_chart", color=ORANGE[0], size=34),
+            primary_label="",
+            button_icons={
+                "Download Mask": self.icons.get("mask", size=18),
+                "Compute from Threshold": self.icons.get("threshold", size=18),
+                "Cancel": self.icons.get("close", size=18),
+            },
         )
         if choice == "Download Mask":
             selected, _ = QFileDialog.getOpenFileName(
@@ -5675,7 +5680,13 @@ class Polarimetry(QMainWindow):
             button_labels=("ROI", "Intensity", "ROI \u00D7 Intensity", "Cancel"),
             title="Export Mask",
             pixmap=self.icons.pixmap("open_in_new", color=ORANGE[0], size=34),
-            primary_label="ROI \u00D7 Intensity",
+            primary_label="",
+            button_icons={
+                "ROI": self.icons.get("roi", size=18),
+                "Intensity": self.icons.get("threshold", size=18),
+                "ROI \u00D7 Intensity": self.icons.get("mask", size=18),
+                "Cancel": self.icons.get("close", size=18),
+            },
         )
         if not choice or choice == "Cancel":
             return

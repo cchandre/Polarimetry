@@ -836,6 +836,7 @@ class ActionPromptDialog(QDialog):
         pixmap: Optional[QPixmap] = None,
         disabled_labels: Sequence[str] = (),
         primary_label: Optional[str] = None,
+        button_icons: Optional[Dict[str, QIcon]] = None,
         modal: bool = True,
     ) -> None:
         super().__init__(parent)
@@ -868,12 +869,16 @@ class ActionPromptDialog(QDialog):
         layout.addLayout(content_row)
 
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
         btn_row.addStretch(1)
         disabled_set = set(disabled_labels)
+        icons_map = button_icons or {}
         for idx, label in enumerate(button_labels):
             btn = QPushButton(label, self)
             btn.setMinimumWidth(90)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            if label in icons_map:
+                btn.setIcon(icons_map[label])
             if label in disabled_set:
                 btn.setEnabled(False)
             if primary_label is not None and label == primary_label:
@@ -883,6 +888,8 @@ class ActionPromptDialog(QDialog):
             btn.clicked.connect(lambda _checked=False, lbl=label: self._choose(lbl))
             btn_row.addWidget(btn)
         layout.addLayout(btn_row)
+        if icons_map:
+            apply_uniform_icon_spacing(self)
 
     def _choose(self, label: str) -> None:
         self.selected_label = label
@@ -898,6 +905,7 @@ def prompt_action(
     pixmap: Optional[QPixmap] = None,
     disabled_labels: Sequence[str] = (),
     primary_label: Optional[str] = None,
+    button_icons: Optional[Dict[str, QIcon]] = None,
 ) -> Optional[str]:
     """Show an :class:`ActionPromptDialog` and return the clicked button label."""
     dlg = ActionPromptDialog(
@@ -908,6 +916,7 @@ def prompt_action(
         pixmap=pixmap,
         disabled_labels=disabled_labels,
         primary_label=primary_label,
+        button_icons=button_icons,
     )
     dlg.exec()
     return dlg.selected_label

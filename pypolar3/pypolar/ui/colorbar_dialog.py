@@ -36,7 +36,6 @@ from pypolar.plotting.colorbar import (
     save_colorbar_figure,
 )
 from pypolar.plotting.toolbar import PyPOLARCanvasWidget
-from pypolar.theme import TEXT_ON_ACCENT
 from pypolar.ui.widgets import (
     CardFrame,
     ColormapSwatch,
@@ -102,8 +101,7 @@ class ColorbarFigureWindow(QDialog):
         header.addWidget(summary_lbl, stretch=1)
 
         save_btn = QPushButton(f"Save ({spec.save_extension})", self)
-        save_btn.setIcon(icons.get("save", color=TEXT_ON_ACCENT, size=18))
-        save_btn.setProperty("variant", "accent")
+        save_btn.setIcon(icons.get("save", size=18))
         save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         save_btn.setToolTip(
             f"Save transparent colorbar at {spec.resolution} DPI (bbox_inches='tight')"
@@ -358,8 +356,7 @@ class ColorbarDialog(QDialog):
         btn_row.addWidget(save_btn)
 
         self.show_btn = QPushButton("Show Colorbar", self)
-        self.show_btn.setIcon(icons.get("palette", color=TEXT_ON_ACCENT, size=18))
-        self.show_btn.setProperty("variant", "accent")
+        self.show_btn.setIcon(icons.get("palette", size=18))
         self.show_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.show_btn.setToolTip("Render the colorbar in a new figure window")
         self.show_btn.clicked.connect(self.show_colorbar)

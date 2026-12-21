@@ -29,7 +29,7 @@ from pypolar.core.math_utils import (
 )
 from pypolar.io.readers import load_rois_from_file
 from pypolar.io.writers import save_rois_imagej, save_rois_pyroi
-from pypolar.theme import ORANGE, TEXT_ON_ACCENT
+from pypolar.theme import ORANGE
 from pypolar.ui.roi_dialogs import (
     EnlargeROIDialog,
     RotateROIDialog,
@@ -125,8 +125,7 @@ class ROIManager(QDialog):
         bottom_bar.setSpacing(10)
 
         self.save_button = QPushButton("Save (.pyroi)", self)
-        self.save_button.setIcon(icons.get("save", color=TEXT_ON_ACCENT, size=18))
-        self.save_button.setProperty("variant", "accent")
+        self.save_button.setIcon(icons.get("save", size=18))
         self.save_button.setToolTip("Save information on ROIs as a .pyroi file")
         self.save_button.clicked.connect(self.save_rois)
 
