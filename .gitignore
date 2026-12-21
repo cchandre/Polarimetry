@@ -1,6 +1,7 @@
 build/
 dist/
 *.spec
+!pypolar3/installer/pypolar.spec
 *.pyc
 .DS_Store
 .DS_Store?

@@ -35,27 +35,39 @@ REQUIRED_WHEEL_ASSET_PREFIXES = (
 def read_pyproject_metadata(pyproject_path: Path = PYPROJECT_FILE) -> dict:
     """Parse ``[project]`` metadata from ``pyproject.toml`` (Python 3.9+ compatible)."""
     text = pyproject_path.read_text(encoding="utf-8")
-    try:
-        import tomllib  # Python 3.11+
-
-        return tomllib.loads(text)
-    except ModuleNotFoundError:
-        pass
+    for mod_name in ("tomllib", "tomli"):
+        try:
+            mod = __import__(mod_name)
+            return mod.loads(text)
+        except ModuleNotFoundError:
+            pass
 
     # Lightweight fallback for Python 3.9/3.10 without tomli installed
     project: dict = {}
-    in_project = False
+    scripts: dict = {}
+    urls: dict = {}
+    section = ""
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        if line.startswith("["):
-            in_project = line == "[project]"
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
             continue
-        if in_project:
-            m = re.match(r'^([A-Za-z0-9_-]+)\s*=\s*"([^"]*)"$', line)
-            if m:
-                project[m.group(1)] = m.group(2)
+        m = re.match(r'^([A-Za-z0-9_.-]+)\s*=\s*"([^"]*)"$', line)
+        if not m:
+            continue
+        key, val = m.group(1), m.group(2)
+        if section == "project":
+            project[key] = val
+        elif section == "project.scripts":
+            scripts[key] = val
+        elif section == "project.urls":
+            urls[key] = val
+    if scripts:
+        project["scripts"] = scripts
+    if urls:
+        project["urls"] = urls
     return {"project": project}
 
 
