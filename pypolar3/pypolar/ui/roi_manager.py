@@ -67,6 +67,8 @@ class ROIManager(QDialog):
         initial_dir: Optional[Path] = None,
         image_size: Tuple[int, int] = (256, 256),
         default_ilow_provider: Optional[Callable[[], str]] = None,
+        snapshot_provider: Optional[Callable[[], Any]] = None,
+        push_undo: Optional[Callable[[Any], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -79,6 +81,8 @@ class ROIManager(QDialog):
         self._initial_dir = initial_dir or Path.home()
         self._image_size: Tuple[int, int] = image_size
         self._default_ilow_provider = default_ilow_provider
+        self._snapshot_provider = snapshot_provider
+        self._push_undo = push_undo
         self._syncing = False
 
         layout = QVBoxLayout(self)
@@ -144,23 +148,48 @@ class ROIManager(QDialog):
         self.load_button.clicked.connect(self.load_rois)
 
         self.more_button = QPushButton("More \u00BB", self)
+        self.more_button.setIcon(icons.get("gear", size=18))
         self.more_button.setToolTip(
             "ImageJ-style ROI options (Specify, Rotate, Translate, Scale, Enlarge, Fit, Duplicate)\n"
             "Applies to highlighted row(s), or all Select-checked ROIs if none highlighted."
         )
         more_menu = QMenu(self.more_button)
-        more_menu.addAction("Specify...", self._action_specify)
+        more_menu.addAction(
+            icons.get("build", size=16), "Specify...", self._action_specify
+        )
         more_menu.addSeparator()
-        more_menu.addAction("Rotate...", self._action_rotate)
-        more_menu.addAction("Translate...", self._action_translate)
-        more_menu.addAction("Scale...", self._action_scale)
-        more_menu.addAction("Enlarge / Shrink...", self._action_enlarge)
+        more_menu.addAction(
+            icons.get("clockwise", size=16), "Rotate...", self._action_rotate
+        )
+        more_menu.addAction(
+            icons.get("pan", size=16), "Translate...", self._action_translate
+        )
+        more_menu.addAction(
+            icons.get("crop", size=16), "Scale...", self._action_scale
+        )
+        more_menu.addAction(
+            icons.get("zoom", size=16), "Enlarge / Shrink...", self._action_enlarge
+        )
         more_menu.addSeparator()
-        more_menu.addAction("Fit Rectangle", lambda: self._apply_geometry(fit_rectangle_roi))
-        more_menu.addAction("Fit Ellipse", lambda: self._apply_geometry(fit_ellipse_roi))
-        more_menu.addAction("Convex Hull", lambda: self._apply_geometry(convex_hull_roi))
+        more_menu.addAction(
+            icons.get("roi", size=16),
+            "Fit Rectangle",
+            lambda: self._apply_geometry(fit_rectangle_roi),
+        )
+        more_menu.addAction(
+            icons.get("roi", size=16),
+            "Fit Ellipse",
+            lambda: self._apply_geometry(fit_ellipse_roi),
+        )
+        more_menu.addAction(
+            icons.get("mask", size=16),
+            "Convex Hull",
+            lambda: self._apply_geometry(convex_hull_roi),
+        )
         more_menu.addSeparator()
-        more_menu.addAction("Duplicate", self._action_duplicate)
+        more_menu.addAction(
+            icons.get("copy_table", size=16), "Duplicate", self._action_duplicate
+        )
         self.more_button.setMenu(more_menu)
 
         self.delete_button = QPushButton("Delete Selected", self)
@@ -319,6 +348,15 @@ class ROIManager(QDialog):
     def _toggle_delete_all(self) -> None:
         self._toggle_column_checked(self.COL_DELETE)
 
+    def _capture_snapshot(self) -> Any:
+        if self._snapshot_provider is not None:
+            return self._snapshot_provider()
+        return None
+
+    def _record_undo(self, snapshot: Any = None) -> None:
+        if self._push_undo is not None:
+            self._push_undo(snapshot)
+
     def delete_marked_rois(self) -> None:
         """Delete all ROIs whose Delete checkbox is checked and re-index remaining rows."""
         self.sync_to_rois()
@@ -330,6 +368,7 @@ class ROIManager(QDialog):
         ]
         if not marked:
             return
+        self._record_undo()
         for row_idx in reversed(marked):
             del self._rois[row_idx]
         for new_idx, roi in enumerate(self._rois, start=1):
@@ -355,6 +394,7 @@ class ROIManager(QDialog):
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
+        self._record_undo()
         verts, label_pos, angle = dlg.build_roi_geometry()
         indx = self._rois[-1]["indx"] + 1 if self._rois else 1
         ilow_val = (
@@ -382,45 +422,54 @@ class ROIManager(QDialog):
         targets = self._target_rois()
         if not targets:
             return
+        snap = self._capture_snapshot()
         dlg = RotateROIDialog(
             targets,
             image_size=self._image_size,
             on_preview=self.rois_changed.emit,
             parent=self,
         )
-        dlg.exec()
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._record_undo(snap)
 
     def _action_translate(self) -> None:
         targets = self._target_rois()
         if not targets:
             return
+        snap = self._capture_snapshot()
         dlg = TranslateROIDialog(
             targets, on_preview=self.rois_changed.emit, parent=self
         )
-        dlg.exec()
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._record_undo(snap)
 
     def _action_scale(self) -> None:
         targets = self._target_rois()
         if not targets:
             return
+        snap = self._capture_snapshot()
         dlg = ScaleROIDialog(
             targets, on_preview=self.rois_changed.emit, parent=self
         )
-        dlg.exec()
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._record_undo(snap)
 
     def _action_enlarge(self) -> None:
         targets = self._target_rois()
         if not targets:
             return
+        snap = self._capture_snapshot()
         dlg = EnlargeROIDialog(
             targets, on_preview=self.rois_changed.emit, parent=self
         )
-        dlg.exec()
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._record_undo(snap)
 
     def _apply_geometry(self, fn: Callable[[Dict[str, Any]], Any]) -> None:
         targets = self._target_rois()
         if not targets:
             return
+        self._record_undo()
         for roi in targets:
             fn(roi)
         self.rois_changed.emit()
@@ -429,6 +478,7 @@ class ROIManager(QDialog):
         targets = self._target_rois()
         if not targets:
             return
+        self._record_undo()
         next_idx = self._rois[-1]["indx"] + 1 if self._rois else 1
         for roi in targets:
             cloned = duplicate_roi(roi, next_idx)
@@ -444,6 +494,7 @@ class ROIManager(QDialog):
         targets = self._target_rois()
         if not targets:
             return
+        self._record_undo()
         for roi in targets:
             rotate_roi(roi, delta_deg)
         self.rois_changed.emit()
@@ -479,6 +530,7 @@ class ROIManager(QDialog):
         )
         if not selected:
             return
+        self._record_undo()
         loaded = load_rois_from_file(Path(selected))
         self._rois.clear()
         self._rois.extend(loaded)

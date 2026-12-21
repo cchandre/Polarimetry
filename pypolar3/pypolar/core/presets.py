@@ -102,6 +102,10 @@ class AnalysisPreset:
     export_gif: bool = False
     show_axes: bool = True
     show_colorbar: bool = True
+    show_scale_bar: bool = False
+    scale_bar_length_um: float = 0.0
+    scale_bar_location: str = "lower right"
+    scale_bar_color: str = "white"
     colorblind: bool = False
     stick_x: int = 1
     stick_y: int = 1
@@ -141,6 +145,11 @@ class AnalysisPreset:
                 "",
             )
             auto_thrsh = match
+
+        sb_loc = str(data.get("scale_bar_location", d.scale_bar_location)).strip().lower()
+        if sb_loc not in ("lower right", "lower left", "upper right", "upper left"):
+            sb_loc = d.scale_bar_location
+        sb_color = str(data.get("scale_bar_color", d.scale_bar_color) or "").strip() or d.scale_bar_color
 
         return cls(
             name=str(data.get("name", d.name)),
@@ -190,6 +199,12 @@ class AnalysisPreset:
             export_gif=_to_bool(data.get("export_gif"), d.export_gif),
             show_axes=_to_bool(data.get("show_axes"), d.show_axes),
             show_colorbar=_to_bool(data.get("show_colorbar"), d.show_colorbar),
+            show_scale_bar=_to_bool(data.get("show_scale_bar"), d.show_scale_bar),
+            scale_bar_length_um=max(
+                0.0, _to_float(data.get("scale_bar_length_um"), d.scale_bar_length_um)
+            ),
+            scale_bar_location=sb_loc,
+            scale_bar_color=sb_color,
             colorblind=_to_bool(data.get("colorblind"), d.colorblind),
             stick_x=_to_int(data.get("stick_x"), d.stick_x, min_val=1, max_val=20),
             stick_y=_to_int(data.get("stick_y"), d.stick_y, min_val=1, max_val=20),

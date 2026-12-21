@@ -51,6 +51,7 @@ class SummaryTableWidget(QWidget):
     """Live per-ROI / per-stack summary statistics table with one-click clipboard copy."""
 
     status_message = Signal(str)
+    row_selected = Signal(str, str)
 
     def __init__(
         self,
@@ -113,6 +114,7 @@ class SummaryTableWidget(QWidget):
         self.table.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.ResizeToContents
         )
+        self.table.itemSelectionChanged.connect(self._on_selection_changed)
 
         # Welcoming empty state shown until analysis produces summary rows
         self._empty_state = QFrame(self)
@@ -159,6 +161,30 @@ class SummaryTableWidget(QWidget):
         self._content_stack.setCurrentWidget(self._empty_state)
         self._summary_label.setText(
             "Run Analysis to populate per-ROI / per-stack statistics."
+        )
+        self.row_selected.emit("", "")
+
+    def _on_selection_changed(self) -> None:
+        sel_rows = sorted(
+            {idx.row() for idx in self.table.selectionModel().selectedRows()}
+        )
+        if not sel_rows or not self._headers:
+            self.row_selected.emit("", "")
+            return
+        row = sel_rows[0]
+        name_col = next(
+            (i for i, h in enumerate(self._headers) if h.strip().lower() in ("name", "file")),
+            0,
+        )
+        roi_col = next(
+            (i for i, h in enumerate(self._headers) if h.strip().lower() == "roi"),
+            1 if len(self._headers) > 1 else -1,
+        )
+        name_item = self.table.item(row, name_col) if 0 <= name_col < self.table.columnCount() else None
+        roi_item = self.table.item(row, roi_col) if 0 <= roi_col < self.table.columnCount() else None
+        self.row_selected.emit(
+            name_item.text().strip() if name_item is not None else "",
+            roi_item.text().strip() if roi_item is not None else "",
         )
 
     def append_results(

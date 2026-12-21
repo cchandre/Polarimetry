@@ -338,6 +338,9 @@ class TestIOAndCalibration(unittest.TestCase):
 
         dlg = CalibrationMatrixDialog(win, "4POLAR 2D")
         self.assertFalse(dlg.editable_switch.isChecked())
+        self.assertFalse(dlg.show_pinv_switch.isChecked())
+        self.assertTrue(np.isfinite(dlg.condition_number))
+        self.assertIn("well-conditioned", dlg.diag_label.text())
         self.assertFalse(
             bool(dlg.table.item(0, 0).flags() & Qt.ItemFlag.ItemIsEditable)
         )
@@ -346,8 +349,26 @@ class TestIOAndCalibration(unittest.TestCase):
             bool(dlg.table.item(0, 0).flags() & Qt.ItemFlag.ItemIsEditable)
         )
         dlg.table.item(0, 0).setText("0.5123")
+
+        # Toggling Show K+ displays read-only (3 x 4) pseudo-inverse while preserving K on Save
+        dlg.show_pinv_switch.setChecked(True)
+        self.assertEqual(dlg.table.rowCount(), 3)
+        self.assertEqual(dlg.table.columnCount(), 4)
+        self.assertFalse(dlg.editable_switch.isEnabled())
         dlg._on_save()
         self.assertAlmostEqual(float(win.CD.Kmat[0, 0]), 0.5123, places=4)
+
+        # Toggling Show K+ back off restores the (4 x 3) K table
+        dlg.show_pinv_switch.setChecked(False)
+        self.assertEqual(dlg.table.rowCount(), 4)
+        self.assertEqual(dlg.table.columnCount(), 3)
+        self.assertTrue(dlg.editable_switch.isEnabled())
+
+        # Singular matrix updates diagnostics label with singular warning
+        dlg.set_matrix(np.zeros((4, 3), dtype=np.float64))
+        self.assertIn("singular", dlg.diag_label.text().lower())
+        dlg.close()
+        win.close()
 
 
 if __name__ == "__main__":

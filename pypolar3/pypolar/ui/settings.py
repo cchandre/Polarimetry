@@ -31,6 +31,12 @@ VALID_ROI_SHAPES: Tuple[str, ...] = (
     "Rectangle",
     "Ellipse",
 )
+VALID_SCALE_BAR_LOCATIONS: Tuple[str, ...] = (
+    "lower right",
+    "lower left",
+    "upper right",
+    "upper left",
+)
 
 
 def update_recent_paths(
@@ -67,6 +73,24 @@ def _to_bool(value: Any, default: bool) -> bool:
 def _to_int(value: Any, default: int, *, min_val: Optional[int] = None, max_val: Optional[int] = None) -> int:
     try:
         parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    if min_val is not None:
+        parsed = max(min_val, parsed)
+    if max_val is not None:
+        parsed = min(max_val, parsed)
+    return parsed
+
+
+def _to_float(
+    value: Any,
+    default: float,
+    *,
+    min_val: Optional[float] = None,
+    max_val: Optional[float] = None,
+) -> float:
+    try:
+        parsed = float(value)
     except (TypeError, ValueError):
         return default
     if min_val is not None:
@@ -122,6 +146,10 @@ class AppSettings:
     per_roi: bool = False
     show_axes: bool = True
     show_colorbar: bool = True
+    show_scale_bar: bool = False
+    scale_bar_length_um: float = 0.0
+    scale_bar_location: str = "lower right"
+    scale_bar_color: str = "white"
     colorblind: bool = False
     link_figures: bool = True
     dock_results: bool = False
@@ -157,6 +185,10 @@ class AppSettings:
             "export/per_roi": self.per_roi,
             "preferences/show_axes": self.show_axes,
             "preferences/show_colorbar": self.show_colorbar,
+            "preferences/show_scale_bar": self.show_scale_bar,
+            "preferences/scale_bar_length_um": self.scale_bar_length_um,
+            "preferences/scale_bar_location": self.scale_bar_location,
+            "preferences/scale_bar_color": self.scale_bar_color,
             "preferences/colorblind": self.colorblind,
             "preferences/link_figures": self.link_figures,
             "preferences/dock_results": self.dock_results,
@@ -208,6 +240,19 @@ class AppSettings:
             else defaults.theme_mode
         )
 
+        raw_sb_loc = str(
+            data.get("preferences/scale_bar_location", defaults.scale_bar_location)
+        ).strip().lower()
+        scale_bar_location = (
+            raw_sb_loc
+            if raw_sb_loc in VALID_SCALE_BAR_LOCATIONS
+            else defaults.scale_bar_location
+        )
+        raw_sb_color = str(
+            data.get("preferences/scale_bar_color", defaults.scale_bar_color) or ""
+        ).strip()
+        scale_bar_color = raw_sb_color if raw_sb_color else defaults.scale_bar_color
+
         return cls(
             window_width=_to_int(
                 data.get("window/width"), defaults.window_width, min_val=640
@@ -242,6 +287,17 @@ class AppSettings:
             show_colorbar=_to_bool(
                 data.get("preferences/show_colorbar"), defaults.show_colorbar
             ),
+            show_scale_bar=_to_bool(
+                data.get("preferences/show_scale_bar"), defaults.show_scale_bar
+            ),
+            scale_bar_length_um=_to_float(
+                data.get("preferences/scale_bar_length_um"),
+                defaults.scale_bar_length_um,
+                min_val=0.0,
+                max_val=10000.0,
+            ),
+            scale_bar_location=scale_bar_location,
+            scale_bar_color=scale_bar_color,
             colorblind=_to_bool(
                 data.get("preferences/colorblind"), defaults.colorblind
             ),

@@ -293,6 +293,69 @@ class TestPresetsSummaryLinksCLI(unittest.TestCase):
             self.assertAlmostEqual(float(rows[1][rho_idx]), 30.0, delta=2.0)
             self.assertAlmostEqual(float(rows[2][rho_idx]), 60.0, delta=2.0)
 
+    def test_roi_undo_redo_and_results_row_highlight(self) -> None:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        from pypolar.ui.app import Polarimetry
+
+        app = QApplication.instance() or QApplication([])
+        win = Polarimetry()
+        try:
+            stack = Stack(Path("/tmp/undo_test.tif"))
+            stack.nangle, stack.height, stack.width = 4, 24, 24
+            stack.values = np.ones((4, 24, 24), dtype=float) * 50.0
+            stack.intensity = stack.get_intensity(dark=0.0)
+            win.stack = stack
+            win.datastack = win.define_datastack(stack)
+            win._clear_roi_history()
+
+            roi1 = {
+                "indx": 1,
+                "label": (2.0, 2.0),
+                "vertices": make_rectangle_vertices((2.0, 2.0), (10.0, 10.0)),
+                "ILow": "0",
+                "label 1": "A",
+                "label 2": "",
+                "label 3": "",
+                "select": True,
+            }
+            win.push_roi_undo_state()
+            win.datastack.rois.append(roi1)
+            self.assertEqual(len(win.datastack.rois), 1)
+            self.assertTrue(win._act_undo_roi.isEnabled())
+            self.assertFalse(win._act_redo_roi.isEnabled())
+
+            # Duplicate -> 2 ROIs, then Undo -> 1 ROI -> Undo -> 0 ROIs -> Redo -> 1 ROI
+            win.roi_duplicate_callback()
+            self.assertEqual(len(win.datastack.rois), 2)
+            self.assertTrue(win.undo_roi_action())
+            self.assertEqual(len(win.datastack.rois), 1)
+            self.assertTrue(win._act_redo_roi.isEnabled())
+            self.assertTrue(win.undo_roi_action())
+            self.assertEqual(len(win.datastack.rois), 0)
+            self.assertTrue(win.redo_roi_action())
+            self.assertEqual(len(win.datastack.rois), 1)
+
+            # Results table selection highlights matching ROI on canvases
+            win._sync_results_tab(True)
+            assert win.summary_table_widget is not None
+            win.summary_table_widget.append_results(
+                ["Name", "ROI", "MeanRho"],
+                [["undo_test.tif", "1", "45.0"]],
+            )
+            win.summary_table_widget.table.selectRow(0)
+            app.processEvents()
+            self.assertEqual(win._highlighted_roi_indx, 1)
+
+            win.summary_table_widget.clear_results()
+            app.processEvents()
+            self.assertIsNone(win._highlighted_roi_indx)
+        finally:
+            win.close()
+
 
 if __name__ == "__main__":
     unittest.main()

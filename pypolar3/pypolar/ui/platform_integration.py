@@ -536,6 +536,19 @@ def setup_menubar(window: Any) -> None:
     act_quit.triggered.connect(window.close)
 
     sel_menu = menubar.addMenu("&Selection")
+    act_undo_roi = _add(sel_menu, "Undo ROI", "reset")
+    act_undo_roi.setShortcut("Ctrl+Z")
+    act_undo_roi.setEnabled(False)
+    act_undo_roi.triggered.connect(window.undo_roi_action)
+    window._act_undo_roi = act_undo_roi
+
+    act_redo_roi = _add(sel_menu, "Redo ROI", "clockwise")
+    act_redo_roi.setShortcut("Ctrl+Shift+Z")
+    act_redo_roi.setEnabled(False)
+    act_redo_roi.triggered.connect(window.redo_roi_action)
+    window._act_redo_roi = act_redo_roi
+
+    sel_menu.addSeparator()
     _add(sel_menu, "Add ROI", "roi").triggered.connect(window.add_roi_callback)
     window._populate_roi_shape_submenu(sel_menu)
     _add(sel_menu, "Specify...", "build").triggered.connect(window.roi_specify_callback)
@@ -553,13 +566,13 @@ def setup_menubar(window: Any) -> None:
         window.roi_enlarge_dialog_callback
     )
     sel_menu.addSeparator()
-    sel_menu.addAction("Fit Rectangle").triggered.connect(
+    _add(sel_menu, "Fit Rectangle", "roi").triggered.connect(
         window.roi_fit_rectangle_callback
     )
-    sel_menu.addAction("Fit Ellipse").triggered.connect(
+    _add(sel_menu, "Fit Ellipse", "roi").triggered.connect(
         window.roi_fit_ellipse_callback
     )
-    sel_menu.addAction("Convex Hull").triggered.connect(
+    _add(sel_menu, "Convex Hull", "mask").triggered.connect(
         window.roi_convex_hull_callback
     )
     sel_menu.addSeparator()

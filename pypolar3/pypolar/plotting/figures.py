@@ -6,20 +6,47 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import matplotlib as mpl
+import matplotlib.patheffects as patheffects
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.collections import PolyCollection
+from matplotlib.colors import to_rgb
 from matplotlib.figure import Figure
+from matplotlib.font_manager import FontProperties
 from matplotlib.patches import Polygon
 from matplotlib.ticker import MaxNLocator
 from mpl_toolkits.axes_grid1 import make_axes_locatable
+from mpl_toolkits.axes_grid1.anchored_artists import AnchoredSizeBar
 
 from pypolar.core.analysis import get_slice_roi
 from pypolar.core.math_utils import angle_edge, image_axis_limits, rotate_points
 from pypolar.core.models import COLORWHEEL_TOKEN, DataStack, Variable, resolve_colormap
 from pypolar.io.writers import save_figure, save_imagej_composite_tif
 from pypolar.plotting.links import FigureLinkManager
-from pypolar.theme import DEFAULT_FONTSIZE, HEADER_FONTSIZE
+from pypolar.theme import DEFAULT_FONTSIZE, HEADER_FONTSIZE, ORANGE
+
+
+SCALE_BAR_LOCATIONS: Tuple[str, ...] = (
+    "lower right",
+    "lower left",
+    "upper right",
+    "upper left",
+)
+SCALE_BAR_COLORS: Tuple[str, ...] = (
+    "white",
+    "black",
+    "yellow",
+    "cyan",
+    "orange",
+)
+_SCALE_BAR_COLOR_MAP: Dict[str, str] = {
+    "white": "#FFFFFF",
+    "black": "#000000",
+    "yellow": "#FFD60A",
+    "cyan": "#00E5FF",
+    "orange": ORANGE[0],
+}
+_SCALE_BAR_GID = "pypolar_scalebar"
 
 
 @dataclass(frozen=True)
@@ -32,10 +59,168 @@ class PlotOptions:
     colorblind: bool = False
     show_axes: bool = True
     show_colorbar: bool = True
+    show_scale_bar: bool = False
+    pixel_size_nm: float = 0.0
+    scale_bar_length_um: float = 0.0
+    scale_bar_location: str = "lower right"
+    scale_bar_color: str = "white"
     nbins: int = 60
     step_x: int = 1
     step_y: int = 1
     figure_extension: str = ".pdf"
+
+
+def resolve_scale_bar_color(color: str) -> str:
+    """Resolve a friendly scale-bar color name or Matplotlib color string."""
+    cleaned = (color or "white").strip()
+    mapped = _SCALE_BAR_COLOR_MAP.get(cleaned.lower())
+    if mapped is not None:
+        return mapped
+    try:
+        to_rgb(cleaned)
+        return cleaned
+    except ValueError:
+        return "#FFFFFF"
+
+
+def format_scale_bar_label(length_nm: float) -> str:
+    """Format a physical scale-bar length in ``nm``, ``µm``, or ``mm``."""
+    val_nm = float(length_nm)
+    if val_nm < 1000.0:
+        return f"{round(val_nm, 3):g} nm"
+    if val_nm < 1_000_000.0:
+        return f"{round(val_nm / 1000.0, 4):g} \u00b5m"
+    return f"{round(val_nm / 1_000_000.0, 4):g} mm"
+
+
+def compute_scale_bar_spec(
+    width_px: float,
+    pixel_size_nm: float,
+    *,
+    length_um: float = 0.0,
+) -> Optional[Tuple[float, str]]:
+    """Return ``(bar_length_px, label)`` for an image of ``width_px`` and ``pixel_size_nm``.
+
+    When ``length_um <= 0``, automatically selects a clean ``1-2-5 × 10^k``
+    physical length close to ~20% of the visible field of view.
+    """
+    if width_px <= 0 or pixel_size_nm <= 0 or not (
+        np.isfinite(width_px) and np.isfinite(pixel_size_nm)
+    ):
+        return None
+
+    if length_um > 0 and np.isfinite(length_um):
+        length_nm = float(length_um) * 1000.0
+        return (length_nm / float(pixel_size_nm), format_scale_bar_label(length_nm))
+
+    fov_nm = float(width_px) * float(pixel_size_nm)
+    target_nm = 0.20 * fov_nm
+    if target_nm <= 0:
+        return None
+    exp = int(np.floor(np.log10(target_nm)))
+    candidates = [
+        mantissa * (10.0**power)
+        for power in (exp - 1, exp, exp + 1)
+        for mantissa in (1.0, 2.0, 5.0)
+    ]
+    bounded = [c for c in candidates if 0.05 * fov_nm <= c <= 0.45 * fov_nm]
+    pool = bounded if bounded else candidates
+    best_nm = min(pool, key=lambda c: abs(np.log10(c / target_nm)))
+    return (best_nm / float(pixel_size_nm), format_scale_bar_label(best_nm))
+
+
+def remove_scale_bar(ax: plt.Axes) -> bool:
+    """Remove any PyPOLAR scale bar previously attached to ``ax``."""
+    removed = False
+    existing = getattr(ax, "_pypolar_scalebar", None)
+    if existing is not None:
+        try:
+            existing.remove()
+            removed = True
+        except (ValueError, NotImplementedError):
+            pass
+        ax._pypolar_scalebar = None  # type: ignore[attr-defined]
+    for artist in list(ax.artists):
+        if artist.get_gid() == _SCALE_BAR_GID:
+            try:
+                artist.remove()
+                removed = True
+            except (ValueError, NotImplementedError):
+                pass
+    return removed
+
+
+def apply_scale_bar(
+    ax: plt.Axes,
+    *,
+    show: bool,
+    pixel_size_nm: float,
+    length_um: float = 0.0,
+    location: str = "lower right",
+    color: str = "white",
+) -> Optional[AnchoredSizeBar]:
+    """Add, update, or remove a calibrated :class:`AnchoredSizeBar` on ``ax``."""
+    remove_scale_bar(ax)
+    if not show or pixel_size_nm <= 0:
+        return None
+
+    x0, x1 = ax.get_xlim()
+    y0, y1 = ax.get_ylim()
+    width_px = abs(float(x1) - float(x0))
+    height_px = abs(float(y1) - float(y0))
+    spec = compute_scale_bar_spec(width_px, pixel_size_nm, length_um=length_um)
+    if spec is None:
+        return None
+    bar_px, label = spec
+
+    loc_norm = (location or "lower right").strip().lower()
+    if loc_norm not in SCALE_BAR_LOCATIONS:
+        loc_norm = "lower right"
+    fg_color = resolve_scale_bar_color(color)
+    r, g, b = to_rgb(fg_color)
+    luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    stroke_color = "#000000" if luminance > 0.45 else "#FFFFFF"
+
+    bar_height = max(1.0, 0.015 * height_px)
+    scalebar = AnchoredSizeBar(
+        ax.transData,
+        bar_px,
+        label,
+        loc=loc_norm,
+        pad=0.55,
+        borderpad=0.6,
+        sep=4,
+        frameon=False,
+        size_vertical=bar_height,
+        color=fg_color,
+        fontproperties=FontProperties(size=10, weight="bold"),
+        label_top=True,
+    )
+    scalebar.set_gid(_SCALE_BAR_GID)
+    scalebar.set_zorder(10)
+    txt = getattr(getattr(scalebar, "txt_label", None), "_text", None)
+    if txt is not None:
+        txt.set_path_effects(
+            [
+                patheffects.withStroke(
+                    linewidth=2.2, foreground=stroke_color, alpha=0.65
+                )
+            ]
+        )
+    ax.add_artist(scalebar)
+    ax._pypolar_scalebar = scalebar  # type: ignore[attr-defined]
+    return scalebar
+
+
+def _apply_scale_bar_from_options(ax: plt.Axes, options: PlotOptions) -> None:
+    apply_scale_bar(
+        ax,
+        show=options.show_scale_bar,
+        pixel_size_nm=options.pixel_size_nm,
+        length_um=options.scale_bar_length_um,
+        location=options.scale_bar_location,
+        color=options.scale_bar_color,
+    )
 
 
 def fit_axes_to_image(ax: plt.Axes, width: int, height: int) -> None:
@@ -52,6 +237,7 @@ def add_roi_patches(
     canvas: Any,
     rotation_deg: float = 0.0,
     apply_rotation: bool = True,
+    highlighted_roi_indx: Optional[int] = None,
 ) -> None:
     """Draw selected ROI polygon outlines and index labels onto ``ax``."""
     selected_rois = [r for r in datastack.rois if r.get("select")]
@@ -67,15 +253,42 @@ def add_roi_patches(
         if do_rotate:
             vertices = rotate_points(vertices, rotation_deg, center)
             label_pos = rotate_points(label_pos, rotation_deg, center)
-        ax.add_patch(Polygon(vertices, facecolor="none", edgecolor="white"))
+        is_highlighted = (
+            highlighted_roi_indx is not None
+            and roi.get("indx") == highlighted_roi_indx
+        )
+        edge_color = ORANGE[0] if is_highlighted else "white"
+        line_width = 2.6 if is_highlighted else 1.2
+        z_ord = 6 if is_highlighted else 4
+        ax.add_patch(
+            Polygon(
+                vertices,
+                facecolor=(ORANGE[0] if is_highlighted else "none"),
+                alpha=(0.14 if is_highlighted else 1.0),
+                edgecolor=edge_color,
+                linewidth=line_width,
+                zorder=z_ord,
+            )
+        )
+        if is_highlighted:
+            ax.add_patch(
+                Polygon(
+                    vertices,
+                    facecolor="none",
+                    edgecolor=ORANGE[0],
+                    linewidth=line_width,
+                    zorder=z_ord + 1,
+                )
+            )
         ax.text(
             label_pos[0],
             label_pos[1],
             str(roi["indx"]),
-            color="w",
+            color=(ORANGE[0] if is_highlighted else "w"),
             ha="center",
             va="center",
             fontweight="bold",
+            zorder=z_ord + 2,
         )
     canvas.draw_idle()
 
@@ -226,6 +439,7 @@ def plot_composite(
             ax=ax,
         )
         fit_axes_to_image(ax, datastack.width, datastack.height)
+        _apply_scale_bar_from_options(ax, options)
         handle.format_cursor_data = lambda _val: ""
         handle.set_picker(False)
         ax.format_coord = _make_pixel_coord_formatter(datastack, var)
@@ -294,6 +508,7 @@ def plot_sticks(
         sticks.set_clim([vmin, vmax])
         ax.add_collection(sticks)
         fit_axes_to_image(ax, datastack.width, datastack.height)
+        _apply_scale_bar_from_options(ax, options)
         handle.format_cursor_data = lambda _val: ""
         handle.set_picker(False)
         ax.format_coord = _make_pixel_coord_formatter(datastack, var)
@@ -468,6 +683,7 @@ def plot_intensity(
                     pts[:, 0], pts[:, 1], c=angles, cmap=cmap, s=4, vmin=0, vmax=180
                 )
         fit_axes_to_image(ax, datastack.width, datastack.height)
+        _apply_scale_bar_from_options(ax, options)
 
         if options.show_colorbar and scatter_handle is not None:
             cax = make_axes_locatable(ax).append_axes("right", size="7%", pad="2%")

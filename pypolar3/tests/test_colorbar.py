@@ -95,12 +95,28 @@ class TestColorbarGenerator(unittest.TestCase):
         self.assertEqual(dlg.variable_combo.currentText(), "Rho")
         self.assertEqual(dlg.type_combo.currentText(), "horizontal")
 
+        # Live preview renders on open and updates cleanly across parameter changes
+        self.assertIsNotNone(dlg._preview_canvas)
+        self.assertTrue(dlg.preview_error_label.isHidden())
+        self.assertTrue(dlg.refresh_preview())
+
         # Switching to Psi restricts types to linear only and updates bounds
         dlg.variable_combo.setCurrentText("Psi")
         types_psi = [dlg.type_combo.itemText(i) for i in range(dlg.type_combo.count())]
         self.assertEqual(types_psi, ["vertical", "horizontal"])
         self.assertEqual(dlg.vmin_spin.value(), 40.0)
         self.assertEqual(dlg.vmax_spin.value(), 180.0)
+        self.assertTrue(dlg.refresh_preview())
+
+        # Invalid bounds (vmax <= vmin) show inline preview error gracefully
+        dlg.vmin_spin.setValue(180.0)
+        dlg.vmax_spin.setValue(40.0)
+        self.assertFalse(dlg.refresh_preview())
+        self.assertFalse(dlg.preview_error_label.isHidden())
+
+        # Reset Defaults restores valid preview
+        dlg.reset_defaults()
+        self.assertTrue(dlg.preview_error_label.isHidden())
 
         # Switching to Eta -> polar90 disables aspect ratio and sets [0, 90]
         dlg.variable_combo.setCurrentText("Eta")
@@ -108,6 +124,7 @@ class TestColorbarGenerator(unittest.TestCase):
         self.assertFalse(dlg.aspect_spin.isEnabled())
         self.assertEqual(dlg.vmin_spin.value(), 0.0)
         self.assertEqual(dlg.vmax_spin.value(), 90.0)
+        self.assertTrue(dlg.refresh_preview())
 
         win = dlg.show_colorbar()
         self.assertIsNotNone(win)

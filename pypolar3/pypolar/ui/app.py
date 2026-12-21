@@ -146,8 +146,11 @@ from pypolar.io.writers import (
     save_stack_mat,
 )
 from pypolar.plotting.figures import (
+    SCALE_BAR_COLORS,
+    SCALE_BAR_LOCATIONS,
     PlotOptions,
     add_roi_patches,
+    apply_scale_bar,
     build_sticks_collection,
     fit_axes_to_image,
     plot_composite,
@@ -370,6 +373,10 @@ class Polarimetry(QMainWindow):
         self._direct_drag_result_angle: Optional[float] = None
         self._direct_drag_artists: List[Any] = []
         self._computing_angle: bool = False
+        self._roi_undo_stack: List[List[Dict[str, Any]]] = []
+        self._roi_redo_stack: List[List[Dict[str, Any]]] = []
+        self._roi_history_limit: int = 50
+        self._highlighted_roi_indx: Optional[int] = None
 
         register_file_associations(self)
         setup_menubar(self)
@@ -718,9 +725,21 @@ class Polarimetry(QMainWindow):
             self.roi_enlarge_dialog_callback,
         )
         roi_opt_menu.addSeparator()
-        roi_opt_menu.addAction("Fit Rectangle", self.roi_fit_rectangle_callback)
-        roi_opt_menu.addAction("Fit Ellipse", self.roi_fit_ellipse_callback)
-        roi_opt_menu.addAction("Convex Hull", self.roi_convex_hull_callback)
+        roi_opt_menu.addAction(
+            self.icons.get("roi", size=16),
+            "Fit Rectangle",
+            self.roi_fit_rectangle_callback,
+        )
+        roi_opt_menu.addAction(
+            self.icons.get("roi", size=16),
+            "Fit Ellipse",
+            self.roi_fit_ellipse_callback,
+        )
+        roi_opt_menu.addAction(
+            self.icons.get("mask", size=16),
+            "Convex Hull",
+            self.roi_convex_hull_callback,
+        )
         roi_opt_menu.addSeparator()
         roi_opt_menu.addAction(
             self.icons.get("copy_table", size=16),
@@ -894,7 +913,10 @@ class Polarimetry(QMainWindow):
         self.pixel_size_spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
         self.pixel_size_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.pixel_size_spin.setFixedWidth(46)
-        self.pixel_size_spin.setToolTip("Pixel size in nanometers (0 = pixels only)")
+        self.pixel_size_spin.setToolTip(
+            "Pixel size in nanometers (0 = pixels only; used for ruler and calibrated scale bars)"
+        )
+        self.pixel_size_spin.valueChanged.connect(self.scale_bar_on_all_figures)
         rail_layout.addWidget(
             self.pixel_size_spin, alignment=Qt.AlignmentFlag.AlignHCenter
         )
@@ -1263,6 +1285,15 @@ class Polarimetry(QMainWindow):
         self.colorbar_checkbox.toggled.connect(self.colorbar_on_all_figures)
         pref_card.body_layout.addWidget(self.colorbar_checkbox)
 
+        self.scale_bar_checkbox = QCheckBox("Scale bar on figures")
+        self.scale_bar_checkbox.setChecked(False)
+        self.scale_bar_checkbox.setToolTip(
+            "Draw a calibrated scale bar on Intensity, Composite, and Sticks figures\n"
+            "(uses pixel size in px (nm) from the Intensity tab)"
+        )
+        self.scale_bar_checkbox.toggled.connect(self._on_scale_bar_toggled)
+        pref_card.body_layout.addWidget(self.scale_bar_checkbox)
+
         self.colorblind_checkbox = QCheckBox("Colorblind-friendly palettes")
         self.colorblind_checkbox.toggled.connect(self.colorblind_on_all_figures)
         pref_card.body_layout.addWidget(self.colorblind_checkbox)
@@ -1312,9 +1343,43 @@ class Polarimetry(QMainWindow):
         self.histo_nbins_spin.setToolTip("Number of bins used in histograms")
         self.histo_nbins_spin.valueChanged.connect(self.update_histogram_bins)
 
+        self.scale_bar_length_spin = QDoubleSpinBox()
+        self.scale_bar_length_spin.setRange(0.0, 10000.0)
+        self.scale_bar_length_spin.setDecimals(2)
+        self.scale_bar_length_spin.setSingleStep(1.0)
+        self.scale_bar_length_spin.setValue(0.0)
+        self.scale_bar_length_spin.setSpecialValueText("Auto")
+        self.scale_bar_length_spin.setEnabled(False)
+        self.scale_bar_length_spin.setToolTip(
+            "Scale bar physical length in \u00b5m (Auto picks a clean ~20% width length)"
+        )
+        self.scale_bar_length_spin.valueChanged.connect(self.scale_bar_on_all_figures)
+
+        self.scale_bar_loc_combo = QComboBox()
+        self.scale_bar_loc_combo.addItems(
+            [loc.capitalize() for loc in SCALE_BAR_LOCATIONS]
+        )
+        self.scale_bar_loc_combo.setEnabled(False)
+        self.scale_bar_loc_combo.setToolTip("Corner where the calibrated scale bar is placed")
+        self.scale_bar_loc_combo.currentTextChanged.connect(self.scale_bar_on_all_figures)
+
+        self.scale_bar_color_combo = QComboBox()
+        self.scale_bar_color_combo.setEditable(True)
+        self.scale_bar_color_combo.addItems(
+            [c.capitalize() for c in SCALE_BAR_COLORS]
+        )
+        self.scale_bar_color_combo.setEnabled(False)
+        self.scale_bar_color_combo.setToolTip(
+            "Scale bar and label color (preset name or any Matplotlib color/hex)"
+        )
+        self.scale_bar_color_combo.currentTextChanged.connect(self.scale_bar_on_all_figures)
+
         pref_form.addRow("Pixels per stick (horizontal):", self.stick_x_spin)
         pref_form.addRow("Pixels per stick (vertical):", self.stick_y_spin)
         pref_form.addRow("Histogram bins:", self.histo_nbins_spin)
+        pref_form.addRow("Scale bar length (\u00b5m):", self.scale_bar_length_spin)
+        pref_form.addRow("Scale bar corner:", self.scale_bar_loc_combo)
+        pref_form.addRow("Scale bar color:", self.scale_bar_color_combo)
         pref_form.setLabelAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         )
@@ -1778,6 +1843,14 @@ class Polarimetry(QMainWindow):
 
         self.add_axes_checkbox.setChecked(settings.show_axes)
         self.colorbar_checkbox.setChecked(settings.show_colorbar)
+        self.scale_bar_checkbox.setChecked(settings.show_scale_bar)
+        self.scale_bar_length_spin.setValue(settings.scale_bar_length_um)
+        self._set_combo_case_insensitive(
+            self.scale_bar_loc_combo, settings.scale_bar_location
+        )
+        self._set_combo_case_insensitive(
+            self.scale_bar_color_combo, settings.scale_bar_color
+        )
         self.colorblind_checkbox.setChecked(settings.colorblind)
         self.link_figures_checkbox.setChecked(settings.link_figures)
         self.figure_links.set_enabled(settings.link_figures)
@@ -1815,6 +1888,14 @@ class Polarimetry(QMainWindow):
             per_roi=self.per_roi_check.isChecked(),
             show_axes=self.add_axes_checkbox.isChecked(),
             show_colorbar=self.colorbar_checkbox.isChecked(),
+            show_scale_bar=self.scale_bar_checkbox.isChecked(),
+            scale_bar_length_um=float(self.scale_bar_length_spin.value()),
+            scale_bar_location=(
+                self.scale_bar_loc_combo.currentText().strip().lower() or "lower right"
+            ),
+            scale_bar_color=(
+                self.scale_bar_color_combo.currentText().strip() or "white"
+            ),
             colorblind=self.colorblind_checkbox.isChecked(),
             link_figures=self.link_figures_checkbox.isChecked(),
             dock_results=self.dock_results_checkbox.isChecked(),
@@ -2027,6 +2108,16 @@ class Polarimetry(QMainWindow):
             sigma=self.sigma,
         )
 
+    @staticmethod
+    def _set_combo_case_insensitive(combo: QComboBox, value: str) -> None:
+        target = (value or "").strip().lower()
+        for idx in range(combo.count()):
+            if combo.itemText(idx).strip().lower() == target:
+                combo.setCurrentIndex(idx)
+                return
+        if combo.isEditable() and value.strip():
+            combo.setCurrentText(value.strip())
+
     def _current_plot_options(self) -> PlotOptions:
         return PlotOptions(
             figsize=self.figsize,
@@ -2035,6 +2126,15 @@ class Polarimetry(QMainWindow):
             colorblind=self.colorblind_checkbox.isChecked(),
             show_axes=self.add_axes_checkbox.isChecked(),
             show_colorbar=self.colorbar_checkbox.isChecked(),
+            show_scale_bar=self.scale_bar_checkbox.isChecked(),
+            pixel_size_nm=float(self.pixel_size_spin.value()),
+            scale_bar_length_um=float(self.scale_bar_length_spin.value()),
+            scale_bar_location=(
+                self.scale_bar_loc_combo.currentText().strip().lower() or "lower right"
+            ),
+            scale_bar_color=(
+                self.scale_bar_color_combo.currentText().strip() or "white"
+            ),
             nbins=int(self.histo_nbins_spin.value()),
             step_x=int(self.stick_x_spin.value()),
             step_y=int(self.stick_y_spin.value()),
@@ -2072,6 +2172,9 @@ class Polarimetry(QMainWindow):
                 self.summary_table_widget.status_message.connect(
                     self._update_status_bar
                 )
+                self.summary_table_widget.row_selected.connect(
+                    self._on_results_row_selected
+                )
                 apply_uniform_icon_spacing(self.summary_table_widget)
             if self.tabs.indexOf(self.summary_table_widget) < 0:
                 self.tabs.insertTab(2, self.summary_table_widget, "Results")
@@ -2083,6 +2186,36 @@ class Polarimetry(QMainWindow):
                 self.summary_table_widget.clear_results()
                 self.summary_table_widget.deleteLater()
                 self.summary_table_widget = None
+            if self._highlighted_roi_indx is not None:
+                self._highlighted_roi_indx = None
+                self.ontab_intensity()
+                self.ontab_thrsh()
+
+    def _on_results_row_selected(self, stack_name: str, roi_str: str) -> None:
+        """Highlight the corresponding ROI on both canvases when a Results row is clicked."""
+        new_highlight: Optional[int] = None
+        if (
+            stack_name
+            and roi_str
+            and hasattr(self, "datastack")
+            and stack_name in (self.datastack.name, self.datastack.stem)
+        ):
+            try:
+                candidate = int(roi_str)
+            except ValueError:
+                candidate = None
+            if candidate is not None and any(
+                r.get("indx") == candidate for r in self.datastack.rois
+            ):
+                new_highlight = candidate
+        if new_highlight != self._highlighted_roi_indx:
+            self._highlighted_roi_indx = new_highlight
+            self.ontab_intensity()
+            self.ontab_thrsh()
+            if new_highlight is not None:
+                self._update_status_bar(
+                    f"Highlighted ROI #{new_highlight} from Results table"
+                )
 
     def _sync_figures_tab(self, enabled: bool) -> None:
         """Create and insert the Figures tab only when docked figures are enabled; remove when off."""
@@ -2159,8 +2292,8 @@ class Polarimetry(QMainWindow):
             edge_detection=self.edge_button.isChecked(),
             canny_low=float(self.canny_low_spin.value()) if hasattr(self, "canny_low_spin") else 60.0,
             canny_high=float(self.canny_high_spin.value()) if hasattr(self, "canny_high_spin") else 100.0,
-            canny_min_length=int(self.canny_min_spin.value()) if hasattr(self, "canny_min_spin") else 100,
-            canny_window=int(self.canny_win_spin.value()) if hasattr(self, "canny_win_spin") else 20,
+            canny_min_length=int(self.canny_len_spin.value()) if hasattr(self, "canny_len_spin") else 100,
+            canny_window=int(self.canny_smooth_spin.value()) if hasattr(self, "canny_smooth_spin") else 20,
             layer_distance=int(self.layer_dist_spin.value()) if hasattr(self, "layer_dist_spin") else 0,
             layer_width=int(self.layer_width_spin.value()) if hasattr(self, "layer_width_spin") else 10,
             show_figures=tuple(cb.isChecked() for cb in self.show_checks),  # type: ignore[arg-type]
@@ -2172,6 +2305,14 @@ class Polarimetry(QMainWindow):
             export_gif=self.extension_checks[3].isChecked(),
             show_axes=self.add_axes_checkbox.isChecked(),
             show_colorbar=self.colorbar_checkbox.isChecked(),
+            show_scale_bar=self.scale_bar_checkbox.isChecked(),
+            scale_bar_length_um=float(self.scale_bar_length_spin.value()),
+            scale_bar_location=(
+                self.scale_bar_loc_combo.currentText().strip().lower() or "lower right"
+            ),
+            scale_bar_color=(
+                self.scale_bar_color_combo.currentText().strip() or "white"
+            ),
             colorblind=self.colorblind_checkbox.isChecked(),
             stick_x=int(self.stick_x_spin.value()),
             stick_y=int(self.stick_y_spin.value()),
@@ -2259,6 +2400,14 @@ class Polarimetry(QMainWindow):
         self.per_roi_check.setChecked(preset.per_roi)
         self.add_axes_checkbox.setChecked(preset.show_axes)
         self.colorbar_checkbox.setChecked(preset.show_colorbar)
+        self.scale_bar_checkbox.setChecked(preset.show_scale_bar)
+        self.scale_bar_length_spin.setValue(preset.scale_bar_length_um)
+        self._set_combo_case_insensitive(
+            self.scale_bar_loc_combo, preset.scale_bar_location
+        )
+        self._set_combo_case_insensitive(
+            self.scale_bar_color_combo, preset.scale_bar_color
+        )
         self.colorblind_checkbox.setChecked(preset.colorblind)
         self.stick_x_spin.setValue(preset.stick_x)
         self.stick_y_spin.setValue(preset.stick_y)
@@ -2523,6 +2672,9 @@ class Polarimetry(QMainWindow):
         edge_card = CardFrame("Canny Edge Detection")
         edge_form = QFormLayout()
         edge_form.setSpacing(10)
+        edge_form.setLabelAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
         self.canny_low_spin = QSpinBox()
         self.canny_low_spin.setRange(0, 1000)
         self.canny_low_spin.setValue(60)
@@ -2543,25 +2695,52 @@ class Polarimetry(QMainWindow):
         self.canny_smooth_spin.setValue(20)
         self.canny_smooth_spin.editingFinished.connect(self.compute_edges)
 
-        edge_form.addRow("Low threshold:", self.canny_low_spin)
-        edge_form.addRow("High threshold:", self.canny_high_spin)
-        edge_form.addRow("Minimum length (px):", self.canny_len_spin)
-        edge_form.addRow("Smoothing window (px):", self.canny_smooth_spin)
+        edge_labels = (
+            QLabel("Low threshold:"),
+            QLabel("High threshold:"),
+            QLabel("Minimum length (px):"),
+            QLabel("Smoothing window (px):"),
+        )
+        layer_labels = (
+            QLabel("Distance from contour (px):"),
+            QLabel("Layer width (px):"),
+        )
+        all_labels = edge_labels + layer_labels
+        shared_label_w = max(lbl.sizeHint().width() for lbl in all_labels) + 8
+        for lbl in all_labels:
+            lbl.setMinimumWidth(shared_label_w)
+
+        edge_form.addRow(edge_labels[0], self.canny_low_spin)
+        edge_form.addRow(edge_labels[1], self.canny_high_spin)
+        edge_form.addRow(edge_labels[2], self.canny_len_spin)
+        edge_form.addRow(edge_labels[3], self.canny_smooth_spin)
         edge_card.body_layout.addLayout(edge_form)
         edge_card.body_layout.addStretch(1)
         grid.addWidget(edge_card, 0, 0)
 
-        layer_card = CardFrame("Analysis Layer")
+        close_edge_btn = IconToolButton(
+            self.icons.get("close", size=16),
+            tooltip="Deactivate edge detection and close this tab",
+            variant="ghost-icon",
+            size=26,
+        )
+        close_edge_btn.setIconSize(QSize(14, 14))
+        close_edge_btn.clicked.connect(self._remove_edge_detection)
+
+        layer_card = CardFrame("Analysis Layer", header_widget=close_edge_btn)
         layer_form = QFormLayout()
         layer_form.setSpacing(10)
+        layer_form.setLabelAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
         self.layer_dist_spin = QSpinBox()
         self.layer_dist_spin.setRange(0, 500)
         self.layer_dist_spin.setValue(0)
         self.layer_width_spin = QSpinBox()
         self.layer_width_spin.setRange(1, 500)
         self.layer_width_spin.setValue(10)
-        layer_form.addRow("Distance from contour (px):", self.layer_dist_spin)
-        layer_form.addRow("Layer width (px):", self.layer_width_spin)
+        layer_form.addRow(layer_labels[0], self.layer_dist_spin)
+        layer_form.addRow(layer_labels[1], self.layer_width_spin)
         layer_card.body_layout.addLayout(layer_form)
         layer_card.body_layout.addStretch(1)
         grid.addWidget(layer_card, 0, 1)
@@ -2623,6 +2802,8 @@ class Polarimetry(QMainWindow):
                 initial_dir=self.initial_dir(),
                 image_size=img_size,
                 default_ilow_provider=self.ilow_input.text,
+                snapshot_provider=self._snapshot_rois,
+                push_undo=self.push_roi_undo_state,
                 parent=self,
             )
             self.roi_manager.rois_changed.connect(self._on_rois_changed)
@@ -2744,6 +2925,36 @@ class Polarimetry(QMainWindow):
                         fig.colorbar(fig.axes[0].collections[0], cax=cax)
             elif len(fig.axes) >= 2:
                 fig.axes[1].remove()
+            fig.canvas.draw_idle()
+
+    def _on_scale_bar_toggled(self, checked: bool) -> None:
+        self.scale_bar_length_spin.setEnabled(checked)
+        self.scale_bar_loc_combo.setEnabled(checked)
+        self.scale_bar_color_combo.setEnabled(checked)
+        self.scale_bar_on_all_figures()
+        if checked and self.pixel_size_spin.value() <= 0:
+            self._update_status_bar(
+                "Scale bar enabled — enter pixel size in px (nm) on the Intensity tab to display calibrated scale bars."
+            )
+
+    def scale_bar_on_all_figures(self, *_args: Any) -> None:
+        if not hasattr(self, "scale_bar_checkbox"):
+            return
+        opts = self._current_plot_options()
+        for fig in self._all_output_figures():
+            fig_type = getattr(fig, "type", None)
+            if fig_type not in ("Composite", "Sticks", "Intensity") or not fig.axes:
+                continue
+            if not self._is_target_figure(fig):
+                continue
+            apply_scale_bar(
+                fig.axes[0],
+                show=opts.show_scale_bar,
+                pixel_size_nm=opts.pixel_size_nm,
+                length_um=opts.scale_bar_length_um,
+                location=opts.scale_bar_location,
+                color=opts.scale_bar_color,
+            )
             fig.canvas.draw_idle()
 
     def _refresh_variable_swatches(self) -> None:
@@ -2876,7 +3087,12 @@ class Polarimetry(QMainWindow):
                 button_labels=("Perform", "Load", "Cancel"),
                 title="4POLAR Registration",
                 pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=36),
-                primary_label="Perform",
+                primary_label="",
+                button_icons={
+                    "Perform": self.icons.get("play", size=18),
+                    "Load": self.icons.get("download_file", size=18),
+                    "Cancel": self.icons.get("close", size=18),
+                },
             )
             if choice == "Perform":
                 self.perform_registration()
@@ -3126,6 +3342,7 @@ class Polarimetry(QMainWindow):
                 )
                 return
             loaded = load_rois_from_file(payload.source)
+            self.push_roi_undo_state()
             self.datastack.rois = loaded
             if self.roi_manager is not None:
                 self.roi_manager.set_rois(self.datastack.rois)
@@ -3324,6 +3541,7 @@ class Polarimetry(QMainWindow):
             sigma=self.sigma,
             disabled_labels=disabled,
             primary_label="Optimize" if disabled else "Validate",
+            icons=self.icons,
             parent=self,
         )
         self._reg_quality_dialog = dlg
@@ -3357,7 +3575,10 @@ class Polarimetry(QMainWindow):
         elif choice == "Change":
             self.registration = {}
             params_dlg = RegistrationParamsDialog(
-                self.contrastThreshold, self.sigma, parent=self
+                self.contrastThreshold,
+                self.sigma,
+                parent=self,
+                icons=self.icons,
             )
             if params_dlg.exec():
                 ct, sg, do_refine = params_dlg.values()
@@ -3527,6 +3748,8 @@ class Polarimetry(QMainWindow):
 
         self.datastack = self.define_datastack(self.stack)
         self._seg_mask = np.ones((self.datastack.height, self.datastack.width))
+        self._clear_roi_history()
+        self._highlighted_roi_indx = None
         self._cancel_direct_drag()
         self._clear_roi_hover_handle(redraw=False)
         self.crop_limits = None
@@ -3937,7 +4160,11 @@ class Polarimetry(QMainWindow):
         self._clear_patches(self.intensity_axis, canvas)
         if hasattr(self, "datastack"):
             add_roi_patches(
-                self.datastack, self.intensity_axis, canvas, rotation_deg=fig_rot
+                self.datastack,
+                self.intensity_axis,
+                canvas,
+                rotation_deg=fig_rot,
+                highlighted_roi_indx=self._highlighted_roi_indx,
             )
         canvas.draw_idle()
 
@@ -4004,6 +4231,7 @@ class Polarimetry(QMainWindow):
                 self.thrsh_axis,
                 canvas,
                 apply_rotation=False,
+                highlighted_roi_indx=self._highlighted_roi_indx,
             )
         if hasattr(self, "edge_contours"):
             self.plot_edges = [
@@ -4252,10 +4480,15 @@ class Polarimetry(QMainWindow):
             button_labels=("Yes", "No"),
             title="Add ROI",
             pixmap=self.icons.pixmap("roi", color=ORANGE[0], size=32),
-            primary_label="Yes",
+            primary_label="",
+            button_icons={
+                "Yes": self.icons.get("check_circle", size=18),
+                "No": self.icons.get("close", size=18),
+            },
         )
         self._clear_roi_drawing_artists(canvas)
         if choice == "Yes":
+            self.push_roi_undo_state()
             indx = (
                 self.datastack.rois[-1]["indx"] + 1
                 if self.datastack.rois
@@ -4425,6 +4658,84 @@ class Polarimetry(QMainWindow):
         self._finalize_roi(verts, label_pos, shape=shape, angle=draw_angle)
 
     # ------------------------------------------------------------------
+    # ROI Undo / Redo History
+    # ------------------------------------------------------------------
+
+    def _snapshot_rois(self) -> List[Dict[str, Any]]:
+        """Deep-copy the current stack's ROI list for undo/redo snapshots."""
+        if not hasattr(self, "datastack"):
+            return []
+        snaps: List[Dict[str, Any]] = []
+        for roi in self.datastack.rois:
+            entry = dict(roi)
+            if "vertices" in entry and entry["vertices"] is not None:
+                entry["vertices"] = np.asarray(entry["vertices"], dtype=float).copy()
+            if "label" in entry and entry["label"] is not None:
+                entry["label"] = tuple(float(v) for v in entry["label"])
+            snaps.append(entry)
+        return snaps
+
+    def _update_roi_history_actions(self) -> None:
+        if hasattr(self, "_act_undo_roi"):
+            self._act_undo_roi.setEnabled(bool(self._roi_undo_stack))
+        if hasattr(self, "_act_redo_roi"):
+            self._act_redo_roi.setEnabled(bool(self._roi_redo_stack))
+
+    def _clear_roi_history(self) -> None:
+        self._roi_undo_stack.clear()
+        self._roi_redo_stack.clear()
+        self._update_roi_history_actions()
+
+    def push_roi_undo_state(
+        self, snapshot: Optional[List[Dict[str, Any]]] = None
+    ) -> None:
+        """Record an ROI snapshot on the undo stack and clear the redo stack."""
+        if not hasattr(self, "datastack"):
+            return
+        snap = self._snapshot_rois() if snapshot is None else snapshot
+        self._roi_undo_stack.append(snap)
+        if len(self._roi_undo_stack) > self._roi_history_limit:
+            del self._roi_undo_stack[0]
+        self._roi_redo_stack.clear()
+        self._update_roi_history_actions()
+
+    def undo_roi_action(self) -> bool:
+        """Restore the previous ROI snapshot (``Cmd+Z`` / ``Ctrl+Z``)."""
+        if not hasattr(self, "datastack") or not self._roi_undo_stack:
+            return False
+        self._cancel_direct_drag()
+        self._clear_roi_hover_handle(redraw=False)
+        self._roi_redo_stack.append(self._snapshot_rois())
+        prev_rois = self._roi_undo_stack.pop()
+        self.datastack.rois[:] = prev_rois
+        if self._highlighted_roi_indx is not None and not any(
+            r.get("indx") == self._highlighted_roi_indx for r in self.datastack.rois
+        ):
+            self._highlighted_roi_indx = None
+        self._refresh_after_roi_option(sync_table=True)
+        self._update_roi_history_actions()
+        self._update_status_bar(
+            f"Undid ROI change ({len(self.datastack.rois)} ROI(s))"
+        )
+        return True
+
+    def redo_roi_action(self) -> bool:
+        """Re-apply an undone ROI snapshot (``Cmd+Shift+Z`` / ``Ctrl+Shift+Z``)."""
+        if not hasattr(self, "datastack") or not self._roi_redo_stack:
+            return False
+        self._cancel_direct_drag()
+        self._clear_roi_hover_handle(redraw=False)
+        self._roi_undo_stack.append(self._snapshot_rois())
+        next_rois = self._roi_redo_stack.pop()
+        self.datastack.rois[:] = next_rois
+        self._refresh_after_roi_option(sync_table=True)
+        self._update_roi_history_actions()
+        self._update_status_bar(
+            f"Redid ROI change ({len(self.datastack.rois)} ROI(s))"
+        )
+        return True
+
+    # ------------------------------------------------------------------
     # ImageJ-style ROI Options & Interactive Move / Rotate
     # ------------------------------------------------------------------
 
@@ -4455,6 +4766,7 @@ class Polarimetry(QMainWindow):
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
+        self.push_roi_undo_state()
         verts, label_pos, angle = dlg.build_roi_geometry()
         indx = (
             self.datastack.rois[-1]["indx"] + 1
@@ -4486,6 +4798,7 @@ class Polarimetry(QMainWindow):
             return
         if self.tabs.currentIndex() not in (0, 1):
             self.tabs.setCurrentIndex(1)
+        snap = self._snapshot_rois()
         dlg = RotateROIDialog(
             targets,
             image_size=(self.datastack.width, self.datastack.height),
@@ -4493,6 +4806,7 @@ class Polarimetry(QMainWindow):
             parent=self,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.push_roi_undo_state(snap)
             self._update_status_bar(
                 f"Rotated {len(targets)} ROI(s) by {dlg.angle_spin.value():+.1f}\u00B0"
             )
@@ -4505,10 +4819,12 @@ class Polarimetry(QMainWindow):
             return
         if self.tabs.currentIndex() not in (0, 1):
             self.tabs.setCurrentIndex(1)
+        snap = self._snapshot_rois()
         dlg = TranslateROIDialog(
             targets, on_preview=self._refresh_after_roi_option, parent=self
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.push_roi_undo_state(snap)
             self._update_status_bar(
                 f"Translated {len(targets)} ROI(s) by "
                 f"({dlg.dx_spin.value():+.1f}, {dlg.dy_spin.value():+.1f}) px"
@@ -4522,10 +4838,12 @@ class Polarimetry(QMainWindow):
             return
         if self.tabs.currentIndex() not in (0, 1):
             self.tabs.setCurrentIndex(1)
+        snap = self._snapshot_rois()
         dlg = ScaleROIDialog(
             targets, on_preview=self._refresh_after_roi_option, parent=self
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.push_roi_undo_state(snap)
             self._update_status_bar(
                 f"Scaled {len(targets)} ROI(s) by "
                 f"({dlg.sx_spin.value():.2f}\u00D7, {dlg.sy_spin.value():.2f}\u00D7)"
@@ -4539,10 +4857,12 @@ class Polarimetry(QMainWindow):
             return
         if self.tabs.currentIndex() not in (0, 1):
             self.tabs.setCurrentIndex(1)
+        snap = self._snapshot_rois()
         dlg = EnlargeROIDialog(
             targets, on_preview=self._refresh_after_roi_option, parent=self
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.push_roi_undo_state(snap)
             self._update_status_bar(
                 f"Enlarged {len(targets)} ROI(s) by {dlg.pixels_spin.value():+.1f} px"
             )
@@ -4553,6 +4873,7 @@ class Polarimetry(QMainWindow):
         targets = self._target_rois_for_options(specific_roi)
         if not targets:
             return
+        self.push_roi_undo_state()
         for roi in targets:
             fit_rectangle_roi(roi)
         self._refresh_after_roi_option()
@@ -4564,6 +4885,7 @@ class Polarimetry(QMainWindow):
         targets = self._target_rois_for_options(specific_roi)
         if not targets:
             return
+        self.push_roi_undo_state()
         for roi in targets:
             fit_ellipse_roi(roi)
         self._refresh_after_roi_option()
@@ -4575,6 +4897,7 @@ class Polarimetry(QMainWindow):
         targets = self._target_rois_for_options(specific_roi)
         if not targets:
             return
+        self.push_roi_undo_state()
         for roi in targets:
             convex_hull_roi(roi)
         self._refresh_after_roi_option()
@@ -4586,6 +4909,7 @@ class Polarimetry(QMainWindow):
         targets = self._target_rois_for_options(specific_roi)
         if not targets:
             return
+        self.push_roi_undo_state()
         next_idx = self.datastack.rois[-1]["indx"] + 1
         for roi in targets:
             self.datastack.rois.append(duplicate_roi(roi, next_idx))
@@ -4596,6 +4920,7 @@ class Polarimetry(QMainWindow):
     def roi_set_all_selected(self, selected: bool) -> None:
         if not hasattr(self, "datastack") or not self.datastack.rois:
             return
+        self.push_roi_undo_state()
         for roi in self.datastack.rois:
             roi["select"] = selected
         self._refresh_after_roi_option(sync_table=True)
@@ -4604,6 +4929,7 @@ class Polarimetry(QMainWindow):
         if not hasattr(self, "datastack"):
             return
         if target_roi in self.datastack.rois:
+            self.push_roi_undo_state()
             self.datastack.rois.remove(target_roi)
             for new_idx, roi in enumerate(self.datastack.rois, start=1):
                 roi["indx"] = new_idx
@@ -4619,10 +4945,16 @@ class Polarimetry(QMainWindow):
             button_labels=("Delete", "Cancel"),
             title="Delete All ROIs",
             pixmap=self.icons.pixmap("delete", color=ORANGE[0], size=32),
-            primary_label="Cancel",
+            primary_label="",
+            button_icons={
+                "Delete": self.icons.get("delete", size=18),
+                "Cancel": self.icons.get("close", size=18),
+            },
         )
         if choice == "Delete":
+            self.push_roi_undo_state()
             self.datastack.rois.clear()
+            self._highlighted_roi_indx = None
             self._refresh_after_roi_option(sync_table=True)
             self._update_status_bar("Cleared all ROIs")
 
@@ -5326,16 +5658,19 @@ class Polarimetry(QMainWindow):
         if hasattr(self, "datastack") and 0 <= idx < len(self.datastack.rois):
             roi = self.datastack.rois[idx]
             if mode == "center" and (abs(dx) >= 0.1 or abs(dy) >= 0.1):
+                self.push_roi_undo_state()
                 translate_roi(roi, dx, dy)
                 self._update_status_bar(
                     f"Moved ROI #{roi['indx']} by ({dx:+.1f}, {dy:+.1f}) px"
                 )
             elif mode == "rotate" and abs(delta_deg) >= 0.1:
+                self.push_roi_undo_state()
                 rotate_roi(roi, delta_deg)
                 self._update_status_bar(
                     f"Rotated ROI #{roi['indx']} by {delta_deg:+.1f}\u00B0"
                 )
             elif mode == "resize" and res_verts is not None:
+                self.push_roi_undo_state()
                 roi["vertices"] = res_verts
                 if res_label is not None:
                     roi["label"] = res_label
@@ -5343,6 +5678,7 @@ class Polarimetry(QMainWindow):
                     roi["angle"] = res_angle
                 self._update_status_bar(f"Resized ROI #{roi['indx']}")
             elif mode == "vertex" and res_verts is not None and v_idx is not None:
+                self.push_roi_undo_state()
                 move_polygon_vertex(
                     roi, v_idx, (float(res_verts[0, v_idx]), float(res_verts[1, v_idx]))
                 )
@@ -5364,53 +5700,73 @@ class Polarimetry(QMainWindow):
             header_act.setEnabled(False)
             menu.addSeparator()
             menu.addAction(
+                self.icons.get("clockwise", size=16),
                 "Rotate...",
                 lambda _c=False, r=roi: self.roi_rotate_dialog_callback(r),
             )
             menu.addAction(
+                self.icons.get("pan", size=16),
                 "Translate...",
                 lambda _c=False, r=roi: self.roi_translate_dialog_callback(r),
             )
             menu.addAction(
+                self.icons.get("crop", size=16),
                 "Scale...",
                 lambda _c=False, r=roi: self.roi_scale_dialog_callback(r),
             )
             menu.addAction(
+                self.icons.get("zoom", size=16),
                 "Enlarge / Shrink...",
                 lambda _c=False, r=roi: self.roi_enlarge_dialog_callback(r),
             )
             menu.addSeparator()
             menu.addAction(
+                self.icons.get("roi", size=16),
                 "Fit Rectangle",
                 lambda _c=False, r=roi: self.roi_fit_rectangle_callback(r),
             )
             menu.addAction(
+                self.icons.get("roi", size=16),
                 "Fit Ellipse",
                 lambda _c=False, r=roi: self.roi_fit_ellipse_callback(r),
             )
             menu.addAction(
+                self.icons.get("mask", size=16),
                 "Convex Hull",
                 lambda _c=False, r=roi: self.roi_convex_hull_callback(r),
             )
             menu.addSeparator()
             menu.addAction(
+                self.icons.get("copy_table", size=16),
                 "Duplicate",
                 lambda _c=False, r=roi: self.roi_duplicate_callback(r),
             )
             menu.addAction(
+                self.icons.get("open_in_new", size=16),
                 "Export ImageJ (.roi)...",
                 lambda _c=False, r=roi: self.roi_export_imagej_callback(r),
             )
             menu.addAction(
+                self.icons.get("delete", size=16),
                 f"Delete ROI #{roi['indx']}",
                 lambda _c=False, r=roi: self.roi_delete_single_callback(r),
             )
         else:
-            menu.addAction("Add ROI", self.add_roi_callback)
+            menu.addAction(
+                self.icons.get("roi", size=16), "Add ROI", self.add_roi_callback
+            )
             self._populate_roi_shape_submenu(menu, persist=False)
-            menu.addAction("Specify...", self.roi_specify_callback)
+            menu.addAction(
+                self.icons.get("build", size=16),
+                "Specify...",
+                self.roi_specify_callback,
+            )
             menu.addSeparator()
-            menu.addAction("ROI Manager", self.roimanager_callback)
+            menu.addAction(
+                self.icons.get("format_list", size=16),
+                "ROI Manager",
+                self.roimanager_callback,
+            )
         menu.exec(QCursor.pos())
 
     def compute_angle(self) -> None:

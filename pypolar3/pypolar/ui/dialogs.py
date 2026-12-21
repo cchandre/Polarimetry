@@ -70,8 +70,9 @@ from pypolar.io.readers import (
 from pypolar.io.writers import save_calibration_csv
 from pypolar.plotting.figures import fit_axes_to_image, plot_calibration_results
 from pypolar.plotting.toolbar import PyPOLARCanvasWidget
-from pypolar.theme import BG_CARD, BG_WINDOW, BORDER_COLOR, TEXT_ON_ACCENT, TEXT_PRIMARY
+from pypolar.theme import BG_CARD, BG_WINDOW, BORDER_COLOR, ORANGE, TEXT_PRIMARY
 from pypolar.ui.widgets import (
+    IconRegistry,
     ToggleSwitch,
     apply_uniform_icon_spacing,
     pad_icon_right,
@@ -153,7 +154,7 @@ class CropManagerDialog(QDialog):
             ),
             (
                 "Reset",
-                "home",
+                "reset",
                 self.reset_figures,
                 "Reset axis limits to the full image bounds",
             ),
@@ -275,6 +276,8 @@ class CropManagerDialog(QDialog):
                 ax.set_ylim(ylim)
                 ax.set_autoscale_on(False)
                 fig.canvas.draw_idle()
+        if hasattr(self.app, "scale_bar_on_all_figures"):
+            self.app.scale_bar_on_all_figures()
         if initial_num is not None:
             plt.figure(initial_num)
 
@@ -335,6 +338,8 @@ class CropManagerDialog(QDialog):
             "label 3": "",
             "select": True,
         }
+        if hasattr(self.app, "push_roi_undo_state"):
+            self.app.push_roi_undo_state()
         self.app.datastack.rois.append(new_roi)
         self.app.ontab_intensity()
         self.app.ontab_thrsh()
@@ -372,6 +377,8 @@ class CropManagerDialog(QDialog):
                 fig_w, fig_h = self._figure_image_size(fig, fallback=(width, height))
                 fit_axes_to_image(fig.axes[0], fig_w, fig_h)
                 fig.canvas.draw_idle()
+        if hasattr(self.app, "scale_bar_on_all_figures"):
+            self.app.scale_bar_on_all_figures()
         if initial_num is not None:
             plt.figure(initial_num)
 
@@ -757,11 +764,13 @@ class RegistrationParamsDialog(QDialog):
         contrast_threshold: float,
         sigma: float,
         parent: Optional[QWidget] = None,
+        *,
+        icons: Optional[IconRegistry] = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("4POLAR Registration Parameters")
         self.setModal(True)
-        self.setMinimumWidth(360)
+        self.setMinimumWidth(380)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
@@ -773,6 +782,9 @@ class RegistrationParamsDialog(QDialog):
 
         form = QFormLayout()
         form.setSpacing(10)
+        form.setLabelAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
 
         self.contrast_spin = QDoubleSpinBox(self)
         self.contrast_spin.setRange(0.001, 1.0)
@@ -807,15 +819,22 @@ class RegistrationParamsDialog(QDialog):
         layout.addWidget(self.refine_check)
 
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
         btn_row.addStretch(1)
         cancel_btn = QPushButton("Cancel", self)
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         cancel_btn.clicked.connect(self.reject)
         perform_btn = QPushButton("Perform", self)
-        perform_btn.setProperty("variant", "accent")
+        perform_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         perform_btn.clicked.connect(self.accept)
+        if icons is not None:
+            cancel_btn.setIcon(icons.get("close", size=18))
+            perform_btn.setIcon(icons.get("play", size=18))
         btn_row.addWidget(cancel_btn)
         btn_row.addWidget(perform_btn)
         layout.addLayout(btn_row)
+        if icons is not None:
+            apply_uniform_icon_spacing(self)
 
     def values(self) -> Tuple[float, float, bool]:
         return (
@@ -827,6 +846,15 @@ class RegistrationParamsDialog(QDialog):
 
 class RegistrationQualityDialog(QDialog):
     """Unified interactive 4POLAR registration quality viewer with Zoom/Pan and action bar."""
+
+    _BUTTON_ICON_MAP: Dict[str, str] = {
+        "Validate": "check_circle",
+        "Save": "save",
+        "Optimize": "query_stats",
+        "Change": "build",
+        "Cancel": "close",
+        "OK": "check_circle",
+    }
 
     def __init__(
         self,
@@ -848,9 +876,11 @@ class RegistrationQualityDialog(QDialog):
         disabled_labels: Sequence[str] = (),
         primary_label: str = "Validate",
         title: Optional[str] = None,
+        icons: Optional[IconRegistry] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
+        _ = primary_label  # kept for backwards-compatible signature
         default_title = (
             f"Registration Quality — {beads_stem}"
             if overlay_images
@@ -901,8 +931,9 @@ class RegistrationQualityDialog(QDialog):
 
         # Bottom control panel (metrics + action buttons)
         footer = QFrame(self)
+        footer.setObjectName("RegQualityFooter")
         footer.setStyleSheet(
-            f"QFrame {{ background-color: {BG_CARD}; "
+            f"QFrame#RegQualityFooter {{ background-color: {BG_CARD}; "
             f"border-top: 1px solid {BORDER_COLOR}; }}"
         )
         foot_layout = QVBoxLayout(footer)
@@ -930,16 +961,20 @@ class RegistrationQualityDialog(QDialog):
         disabled_set = set(disabled_labels)
         for label in button_labels:
             btn = QPushButton(label, footer)
-            btn.setMinimumWidth(86)
+            btn.setMinimumWidth(88)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            if icons is not None:
+                stem = self._BUTTON_ICON_MAP.get(label)
+                if stem:
+                    btn.setIcon(icons.get(stem, size=18))
             if label in disabled_set:
                 btn.setEnabled(False)
-            if label == primary_label:
-                btn.setProperty("variant", "accent")
             btn.clicked.connect(lambda _checked=False, lbl=label: self._choose(lbl))
             btn_row.addWidget(btn)
         foot_layout.addLayout(btn_row)
         outer.addWidget(footer)
+        if icons is not None:
+            apply_uniform_icon_spacing(self)
 
     def _choose(self, label: str) -> None:
         self.selected_label = label
@@ -947,7 +982,7 @@ class RegistrationQualityDialog(QDialog):
 
 
 class CalibrationMatrixDialog(QDialog):
-    """Modal dialog for viewing, editing, loading, and exporting 4POLAR calibration matrices."""
+    """Modal dialog for viewing, editing, diagnosing, loading, and exporting 4POLAR calibration matrices."""
 
     ROW_LABELS: Tuple[str, ...] = (
         "I\u2080 (0\u00B0)",
@@ -955,6 +990,7 @@ class CalibrationMatrixDialog(QDialog):
         "I\u2084\u2085 (45\u00B0)",
         "I\u2081\u2083\u2085 (135\u00B0)",
     )
+    ILL_CONDITIONED_THRESHOLD: float = 100.0
 
     def __init__(
         self,
@@ -967,26 +1003,48 @@ class CalibrationMatrixDialog(QDialog):
         self.method = method
         self.dim = 3 if "3D" in method else 2
         self.ncols = self.dim + 1
+        self._col_headers: Tuple[str, ...] = (
+            ("x\u00B2", "y\u00B2", "z\u00B2", "xy")
+            if self.dim == 3
+            else ("x\u00B2", "y\u00B2", "xy")
+        )
         self._matrix_name = (
             app.CD.name.strip()
             if hasattr(app, "CD") and getattr(app.CD, "name", "").strip()
             else f"Calib_th_{self.dim}D"
         )
         self._loaded_file_path: Optional[Path] = None
+        self._k_matrix: np.ndarray = np.zeros((4, self.ncols), dtype=np.float64)
+        self._populating = False
+        self._condition_number: float = float("nan")
 
         self.setWindowTitle(f"4POLAR {self.dim}D Calibration Matrix")
-        self.setMinimumWidth(560)
+        self.setMinimumWidth(590)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(12)
 
-        # Header row: dataset name + Editable toggle
+        # Header row: dataset name + Show K+ toggle + Editable toggle
         header_row = QHBoxLayout()
         header_row.setSpacing(10)
         self.title_label = QLabel("", self)
         self.title_label.setObjectName("CardTitle")
         header_row.addWidget(self.title_label, stretch=1)
+
+        pinv_lbl = QLabel("Show K\u207A", self)
+        pinv_lbl.setObjectName("MutedLabel")
+        header_row.addWidget(pinv_lbl)
+
+        self.show_pinv_switch = ToggleSwitch(self)
+        self.show_pinv_switch.setChecked(False)
+        self.show_pinv_switch.setToolTip(
+            "Inspect the read-only Moore-Penrose pseudo-inverse K\u207A used during analysis"
+        )
+        self.show_pinv_switch.toggled.connect(self._on_show_pinv_toggled)
+        header_row.addWidget(self.show_pinv_switch)
+
+        header_row.addSpacing(8)
 
         edit_lbl = QLabel("Editable", self)
         edit_lbl.setObjectName("MutedLabel")
@@ -1001,14 +1059,9 @@ class CalibrationMatrixDialog(QDialog):
         header_row.addWidget(self.editable_switch)
         layout.addLayout(header_row)
 
-        # Matrix table (4 x 3 for 2D, 4 x 4 for 3D)
-        col_headers = (
-            ("x\u00B2", "y\u00B2", "z\u00B2", "xy")
-            if self.dim == 3
-            else ("x\u00B2", "y\u00B2", "xy")
-        )
+        # Matrix table (4 x 3 for 2D, 4 x 4 for 3D; or ncols x 4 when viewing K+)
         self.table = QTableWidget(4, self.ncols, self)
-        self.table.setHorizontalHeaderLabels(list(col_headers))
+        self.table.setHorizontalHeaderLabels(list(self._col_headers))
         self.table.setVerticalHeaderLabels(list(self.ROW_LABELS))
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -1022,7 +1075,13 @@ class CalibrationMatrixDialog(QDialog):
         self.table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.table.setFixedHeight(34 * 4 + 40)
+        self.table.itemChanged.connect(self._on_table_item_changed)
         layout.addWidget(self.table)
+
+        # Live numerical diagnostics readout (condition number kappa(K))
+        self.diag_label = QLabel("", self)
+        self.diag_label.setObjectName("MutedLabel")
+        layout.addWidget(self.diag_label)
 
         self.status_label = QLabel(
             f"Click Save to apply these coefficients to the active {method} calibration.",
@@ -1031,13 +1090,12 @@ class CalibrationMatrixDialog(QDialog):
         self.status_label.setObjectName("MutedLabel")
         layout.addWidget(self.status_label)
 
-        # Action buttons: Save, Load, Export, Cancel
+        # Action buttons: Save, Load, Export, Cancel (uniform standard style + orange icons)
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
 
         self.btn_save = QPushButton("Save", self)
-        self.btn_save.setIcon(app.icons.get("save", color=TEXT_ON_ACCENT, size=18))
-        self.btn_save.setProperty("variant", "accent")
+        self.btn_save.setIcon(app.icons.get("save", size=18))
         self.btn_save.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_save.setToolTip(
             f"Apply these calibration coefficients to the active {method} session"
@@ -1088,10 +1146,85 @@ class CalibrationMatrixDialog(QDialog):
         self.set_matrix(np.asarray(initial, dtype=np.float64), name=self._matrix_name)
         self._apply_editable_state(self.editable_switch.isChecked())
 
+    @property
+    def condition_number(self) -> float:
+        """Latest computed 2-norm condition number ``kappa(K)``."""
+        return self._condition_number
+
+    @staticmethod
+    def _format_cell(val: float) -> str:
+        if abs(val) < 1e-12:
+            return "0"
+        if abs(val - round(val, 4)) < 1e-9:
+            return f"{val:.4f}"
+        return f"{val:.6g}"
+
     def _update_title_label(self) -> None:
-        self.title_label.setText(
-            f"{self._matrix_name}   (4 \u00D7 {self.ncols})"
-        )
+        if self.show_pinv_switch.isChecked():
+            self.title_label.setText(
+                f"{self._matrix_name} \u2014 K\u207A   ({self.ncols} \u00D7 4)"
+            )
+        else:
+            self.title_label.setText(
+                f"{self._matrix_name}   (4 \u00D7 {self.ncols})"
+            )
+
+    def _update_diagnostics(self, matrix: Optional[np.ndarray]) -> None:
+        if matrix is None:
+            self._condition_number = float("nan")
+            self.diag_label.setStyleSheet("color: #E3786C; font-weight: 600;")
+            self.diag_label.setText(
+                "Condition number \u03BA(K): invalid cell entry \u2014 enter finite numbers."
+            )
+            return
+        try:
+            cond = float(np.linalg.cond(matrix))
+        except np.linalg.LinAlgError:
+            cond = float("inf")
+        self._condition_number = cond
+        if not np.isfinite(cond) or cond > 1e12:
+            self.diag_label.setStyleSheet("color: #E3786C; font-weight: 600;")
+            self.diag_label.setText(
+                "Condition number \u03BA(K) = \u221E  \u2014  singular matrix (cannot invert reliably)."
+            )
+        elif cond > self.ILL_CONDITIONED_THRESHOLD:
+            self.diag_label.setStyleSheet(f"color: {ORANGE[0]}; font-weight: 600;")
+            self.diag_label.setText(
+                f"Condition number \u03BA(K) = {cond:.2f}  \u2014  ill-conditioned (check calibration coefficients)."
+            )
+        else:
+            self.diag_label.setStyleSheet("")
+            self.diag_label.setText(
+                f"Condition number \u03BA(K) = {cond:.2f}  (well-conditioned)"
+            )
+
+    def _populate_table(
+        self,
+        matrix: np.ndarray,
+        *,
+        row_labels: Sequence[str],
+        col_labels: Sequence[str],
+        editable: bool,
+    ) -> None:
+        nrows, ncols = matrix.shape
+        self._populating = True
+        try:
+            self.table.setRowCount(nrows)
+            self.table.setColumnCount(ncols)
+            self.table.setVerticalHeaderLabels(list(row_labels))
+            self.table.setHorizontalHeaderLabels(list(col_labels))
+            self.table.setFixedHeight(34 * nrows + 40)
+            for r in range(nrows):
+                for c in range(ncols):
+                    item = QTableWidgetItem(self._format_cell(float(matrix[r, c])))
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                    if editable:
+                        flags |= Qt.ItemFlag.ItemIsEditable
+                    item.setFlags(flags)
+                    self.table.setItem(r, c, item)
+        finally:
+            self._populating = False
 
     def set_matrix(self, matrix: np.ndarray, *, name: Optional[str] = None) -> None:
         """Populate the table with ``matrix`` of shape ``(4, ncols)``."""
@@ -1100,32 +1233,83 @@ class CalibrationMatrixDialog(QDialog):
             raise ValueError(
                 f"Expected shape (4, {self.ncols}), got {arr.shape}"
             )
+        self._k_matrix = arr.copy()
         if name is not None:
             self._matrix_name = name
+        if self.show_pinv_switch.isChecked():
+            self.show_pinv_switch.blockSignals(True)
+            self.show_pinv_switch.setChecked(False)
+            self.show_pinv_switch.blockSignals(False)
+            self.editable_switch.setEnabled(True)
         self._update_title_label()
+        self._populate_table(
+            self._k_matrix,
+            row_labels=self.ROW_LABELS,
+            col_labels=self._col_headers,
+            editable=self.editable_switch.isChecked(),
+        )
+        self._apply_editable_state(self.editable_switch.isChecked())
+        self._update_diagnostics(self._k_matrix)
 
-        editable = self.editable_switch.isChecked()
-        for r in range(4):
-            for c in range(self.ncols):
-                val = float(arr[r, c])
-                text = (
-                    "0"
-                    if val == 0.0
-                    else (
-                        f"{val:.4f}"
-                        if abs(val - round(val, 4)) < 1e-9
-                        else f"{val:.6g}"
-                    )
+    def _on_table_item_changed(self, _item: QTableWidgetItem) -> None:
+        if self._populating or self.show_pinv_switch.isChecked():
+            return
+        try:
+            mat = self._read_table_k_matrix()
+        except ValueError:
+            self._update_diagnostics(None)
+            return
+        self._k_matrix = mat
+        self._update_diagnostics(mat)
+
+    def _on_show_pinv_toggled(self, show_pinv: bool) -> None:
+        if show_pinv:
+            try:
+                k_mat = self._read_table_k_matrix()
+                pinv_mat = np.linalg.pinv(k_mat)
+            except Exception as exc:
+                self.show_pinv_switch.blockSignals(True)
+                self.show_pinv_switch.setChecked(False)
+                self.show_pinv_switch.blockSignals(False)
+                prompt_action(
+                    self,
+                    f"Cannot compute pseudo-inverse K\u207A:\n{exc}",
+                    ("OK",),
+                    title="Invalid Calibration Matrix",
+                    pixmap=self.app.icons.pixmap("matrix", size=32),
                 )
-                item = QTableWidgetItem(text)
-                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
-                if editable:
-                    flags |= Qt.ItemFlag.ItemIsEditable
-                item.setFlags(flags)
-                self.table.setItem(r, c, item)
+                return
+            self._k_matrix = k_mat
+            self.editable_switch.setEnabled(False)
+            self._update_title_label()
+            self._populate_table(
+                pinv_mat,
+                row_labels=self._col_headers,
+                col_labels=self.ROW_LABELS,
+                editable=False,
+            )
+            self._apply_editable_state(False)
+            self._update_diagnostics(self._k_matrix)
+            self.status_label.setText(
+                "Viewing read-only pseudo-inverse K\u207A (toggle off to edit K)."
+            )
+        else:
+            self.editable_switch.setEnabled(True)
+            self._update_title_label()
+            self._populate_table(
+                self._k_matrix,
+                row_labels=self.ROW_LABELS,
+                col_labels=self._col_headers,
+                editable=self.editable_switch.isChecked(),
+            )
+            self._apply_editable_state(self.editable_switch.isChecked())
+            self._update_diagnostics(self._k_matrix)
+            self.status_label.setText(
+                f"Click Save to apply these coefficients to the active {self.method} calibration."
+            )
 
     def _apply_editable_state(self, editable: bool) -> None:
+        effective = bool(editable) and not self.show_pinv_switch.isChecked()
         self.table.setEditTriggers(
             (
                 QAbstractItemView.EditTrigger.DoubleClicked
@@ -1133,21 +1317,24 @@ class CalibrationMatrixDialog(QDialog):
                 | QAbstractItemView.EditTrigger.EditKeyPressed
                 | QAbstractItemView.EditTrigger.AnyKeyPressed
             )
-            if editable
+            if effective
             else QAbstractItemView.EditTrigger.NoEditTriggers
         )
-        for r in range(4):
-            for c in range(self.ncols):
-                item = self.table.item(r, c)
-                if item is None:
-                    continue
-                flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
-                if editable:
-                    flags |= Qt.ItemFlag.ItemIsEditable
-                item.setFlags(flags)
+        self._populating = True
+        try:
+            for r in range(self.table.rowCount()):
+                for c in range(self.table.columnCount()):
+                    item = self.table.item(r, c)
+                    if item is None:
+                        continue
+                    flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                    if effective:
+                        flags |= Qt.ItemFlag.ItemIsEditable
+                    item.setFlags(flags)
+        finally:
+            self._populating = False
 
-    def read_matrix(self) -> np.ndarray:
-        """Parse and validate the current table cells into a ``(4, ncols)`` float array."""
+    def _read_table_k_matrix(self) -> np.ndarray:
         arr = np.zeros((4, self.ncols), dtype=np.float64)
         for r in range(4):
             for c in range(self.ncols):
@@ -1165,6 +1352,14 @@ class CalibrationMatrixDialog(QDialog):
                     )
                 arr[r, c] = val
         return arr
+
+    def read_matrix(self) -> np.ndarray:
+        """Parse and validate the calibration matrix ``K`` into a ``(4, ncols)`` float array."""
+        if self.show_pinv_switch.isChecked():
+            return self._k_matrix.copy()
+        mat = self._read_table_k_matrix()
+        self._k_matrix = mat
+        return mat
 
     def _on_load(self) -> None:
         selected, _ = QFileDialog.getOpenFileName(

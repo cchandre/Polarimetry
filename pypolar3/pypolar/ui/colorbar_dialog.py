@@ -2,22 +2,26 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable, List, Optional
 
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -163,6 +167,11 @@ class ColorbarDialog(QDialog):
         self._initial_dir_provider = initial_dir_provider
         self._on_figure_created = on_figure_created
         self._open_windows: List[ColorbarFigureWindow] = []
+        self._preview_canvas: Optional[FigureCanvasQTAgg] = None
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(120)
+        self._preview_timer.timeout.connect(self.refresh_preview)
 
         self.setWindowTitle("PyPOLAR Colorbar Generator")
         self.setWindowFlag(Qt.WindowType.Window, True)
@@ -336,12 +345,37 @@ class ColorbarDialog(QDialog):
         grid.setColumnStretch(1, 1)
         root.addLayout(grid)
 
+        # --- Card 4: Live Preview ---
+        self.preview_info_label = QLabel("", self)
+        self.preview_info_label.setObjectName("MutedLabel")
+        preview_card = CardFrame(
+            "Live Preview", self, header_widget=self.preview_info_label
+        )
+        self.preview_frame = QFrame(preview_card)
+        self.preview_frame.setObjectName("ColorbarPreviewFrame")
+        self.preview_frame.setFixedHeight(156)
+        self.preview_frame.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self._preview_layout = QVBoxLayout(self.preview_frame)
+        self._preview_layout.setContentsMargins(0, 0, 0, 0)
+        self._preview_layout.setSpacing(0)
+
+        self.preview_error_label = QLabel("", self.preview_frame)
+        self.preview_error_label.setObjectName("MutedLabel")
+        self.preview_error_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_error_label.setWordWrap(True)
+        self.preview_error_label.setVisible(False)
+        self._preview_layout.addWidget(self.preview_error_label)
+        preview_card.body_layout.addWidget(self.preview_frame)
+        root.addWidget(preview_card)
+
         # --- Bottom action buttons ---
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
 
         reset_btn = QPushButton("Reset Defaults", self)
-        reset_btn.setIcon(icons.get("delete_forever", size=18))
+        reset_btn.setIcon(icons.get("reset", size=18))
         reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         reset_btn.clicked.connect(self.reset_defaults)
         btn_row.addWidget(reset_btn)
@@ -370,10 +404,30 @@ class ColorbarDialog(QDialog):
 
         root.addLayout(btn_row)
 
+        # Connect live preview triggers across all appearance controls
+        for spin in (
+            self.vmin_spin,
+            self.vmax_spin,
+            self.ticks_spin,
+            self.figsize_spin,
+            self.aspect_spin,
+            self.font_size_spin,
+        ):
+            spin.valueChanged.connect(lambda _v: self._schedule_preview())
+        for combo in (
+            self.color_combo,
+            self.label_side_combo,
+            self.font_combo,
+            self.font_style_combo,
+            self.resolution_combo,
+        ):
+            combo.currentTextChanged.connect(lambda _t: self._schedule_preview())
+
         # Populate dependent choices for default variable ("Rho")
         self._on_variable_changed(self.variable_combo.currentText())
         self.type_combo.setCurrentText("horizontal")
         apply_uniform_icon_spacing(self)
+        self.refresh_preview()
 
     def _current_initial_dir(self) -> Path:
         if self._initial_dir_provider is not None:
@@ -405,6 +459,7 @@ class ColorbarDialog(QDialog):
             return
         cmap_spec = info.colormaps[1] if self.colorblind_switch.isChecked() else info.colormaps[0]
         self.palette_preview.set_colormap(cmap_spec)
+        self._schedule_preview()
 
     def _on_type_changed(self, cbar_type: str) -> None:
         variable = self.variable_combo.currentText()
@@ -427,6 +482,54 @@ class ColorbarDialog(QDialog):
             self.label_side_combo.setCurrentText("right")
         elif cbar_type == "horizontal" and current_side in ("left", "right"):
             self.label_side_combo.setCurrentText("bottom")
+        self._schedule_preview()
+
+    def _schedule_preview(self) -> None:
+        if hasattr(self, "_preview_timer"):
+            self._preview_timer.start()
+
+    def refresh_preview(self) -> bool:
+        """Render the current colorbar specification into the embedded live preview."""
+        if not hasattr(self, "_preview_layout"):
+            return False
+        if self._preview_timer.isActive():
+            self._preview_timer.stop()
+        try:
+            spec = self.current_spec()
+            preview_spec = replace(
+                spec,
+                figsize=3.4,
+                font_size=max(7, min(spec.font_size, 12)),
+            )
+            fig = build_colorbar_figure(preview_spec)
+        except Exception as exc:
+            if self._preview_canvas is not None:
+                self._preview_canvas.setVisible(False)
+            self.preview_info_label.setText("Invalid settings")
+            self.preview_error_label.setText(str(exc))
+            self.preview_error_label.setVisible(True)
+            return False
+
+        vmin, vmax = spec.effective_range()
+        self.preview_info_label.setText(
+            f"{spec.variable}  \u00b7  {spec.colorbar_type}  \u00b7  "
+            f"[{vmin:g}, {vmax:g}]  \u00b7  {spec.font_size} pt  \u00b7  {spec.resolution} DPI"
+        )
+        self.preview_error_label.setVisible(False)
+
+        if self._preview_canvas is not None:
+            self._preview_layout.removeWidget(self._preview_canvas)
+            self._preview_canvas.deleteLater()
+            self._preview_canvas = None
+
+        canvas = FigureCanvasQTAgg(fig)
+        canvas.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
+        self._preview_layout.addWidget(canvas)
+        self._preview_canvas = canvas
+        canvas.draw_idle()
+        return True
 
     def reset_defaults(self) -> None:
         """Restore all controls to the notebook defaults."""
@@ -443,6 +546,7 @@ class ColorbarDialog(QDialog):
         self.font_size_spin.setValue(12)
         self.extension_combo.setCurrentText(".tif")
         self.resolution_combo.setCurrentText("150")
+        self.refresh_preview()
 
     def current_spec(self) -> ColorbarSpec:
         """Collect current dialog inputs into a :class:`ColorbarSpec`."""
