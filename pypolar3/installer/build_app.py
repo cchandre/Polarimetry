@@ -399,11 +399,21 @@ def generate_dmg_volume_icon(
             if res.returncode == 0 and output_icns.exists():
                 return output_icns
 
-    img.save(
-        output_icns,
-        format="ICNS",
-        sizes=[(16, 16), (32, 32), (64, 64), (128, 128), (256, 256), (512, 512)],
-    )
+    try:
+        img.save(
+            output_icns,
+            format="ICNS",
+            append_images=[
+                img.resize((s, s), Image.Resampling.LANCZOS)
+                for s in (256, 128, 64, 32, 16)
+            ],
+        )
+    except Exception:
+        fallback_icns = pkg_dir / "main_icon.icns"
+        if fallback_icns.exists():
+            shutil.copyfile(fallback_icns, output_icns)
+        else:
+            raise
     return output_icns
 
 

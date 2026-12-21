@@ -19,10 +19,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -31,7 +31,9 @@ jobs:
       - name: Install system Qt/OpenCV runtime libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgl1 libegl1 libxkbcommon0 libdbus-1-3
+          sudo apt-get install -y --no-install-recommends \
+            libgl1 libegl1 libxkbcommon0 libxkbcommon-x11-0 libx11-xcb1 \
+            libdbus-1-3 libxcb-cursor0 libfontconfig1
 
       - name: Install package and release check tools
         run: |
@@ -45,6 +47,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
           MPLBACKEND: Agg
+          MPLCONFIGDIR: /tmp/mpl_pypolar
         run: python -m unittest discover -s tests -v
 
       - name: Build sdist and wheel and run twine check

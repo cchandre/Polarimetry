@@ -20,10 +20,10 @@ jobs:
         working-directory: pypolar3
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           cache: pip
@@ -38,7 +38,7 @@ jobs:
         run: python installer/build_app.py --dmg
 
       - name: Upload macOS DMG artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: installer-macos
           path: pypolar3/dist/PyPOLAR-*-macOS.dmg
@@ -52,10 +52,10 @@ jobs:
         working-directory: pypolar3
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           cache: pip
@@ -88,7 +88,7 @@ jobs:
           & $isccPath "/DMyAppVersion=$version" installer\windows_installer.iss
 
       - name: Upload Windows installer artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: installer-windows
           path: |
@@ -104,10 +104,10 @@ jobs:
         working-directory: pypolar3
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           cache: pip
@@ -117,7 +117,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libgl1 libegl1 libxkbcommon0 libdbus-1-3 libxcb-cursor0
+            libgl1 libegl1 libxkbcommon0 libxkbcommon-x11-0 libx11-xcb1 \
+            libdbus-1-3 libxcb-cursor0 libfontconfig1
 
       - name: Install PyPOLAR & PyInstaller
         run: |
@@ -137,7 +138,7 @@ jobs:
         run: python installer/build_app.py --deb --appimage
 
       - name: Upload Linux installer artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: installer-linux
           path: |
@@ -152,7 +153,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all built installer artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: release_assets
           merge-multiple: true
