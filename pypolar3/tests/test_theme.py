@@ -333,6 +333,77 @@ class TestTheme(unittest.TestCase):
             self.assertFalse(win.copy_sysinfo_btn.icon().isNull())
             self.assertTrue(hasattr(win, "copy_citation_btn"))
             self.assertFalse(win.copy_citation_btn.icon().isNull())
+
+            # Right-aligned toolbar cursor capsule renders x, y, I, Histogram & Disk Cone readouts cleanly
+            from PySide6.QtCore import Qt
+
+            from pypolar.plotting.toolbar import CursorOverlayHUD, parse_cursor_readout
+
+            self.assertEqual(
+                parse_cursor_readout("(x=128, y=256)   |   I=12450"),
+                [("x", "128", False), ("y", "256", False), ("I", "12450", True)],
+            )
+            self.assertEqual(
+                parse_cursor_readout("(x=10, y=20)\n  \u03C1=45.2\u00B0  |  I=820"),
+                [
+                    ("x", "10", False),
+                    ("y", "20", False),
+                    ("\u03C1", "45.2\u00B0", True),
+                    ("I", "820", False),
+                ],
+            )
+            self.assertEqual(
+                parse_cursor_readout("\u03C1=45.2\u00B0   |   Count=128"),
+                [("\u03C1", "45.2\u00B0", True), ("Count", "128", False)],
+            )
+            self.assertEqual(
+                parse_cursor_readout("(B2=0.12, A2=-0.34)\n \u03C1=45\u00B0"),
+                [("B2", "0.12", False), ("A2", "-0.34", False), ("\u03C1", "45\u00B0", True)],
+            )
+            hud = win.intensity_canvas_widget.cursor_hud
+            self.assertIs(hud.parent(), win.intensity_canvas_widget.toolbar)
+            self.assertTrue(
+                hud.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            )
+            self.assertTrue(hud.isHidden())
+            self.assertTrue(win.intensity_canvas_widget.toolbar._coord_label.isHidden())
+            win.intensity_canvas_widget.toolbar.set_message("(x=42, y=99)   |   I=5120")
+            app.processEvents()
+            self.assertFalse(hud.isHidden())
+            self.assertGreater(hud.x(), win.intensity_canvas_widget.toolbar.width() // 2)
+            win.intensity_canvas_widget.toolbar.set_message("")
+            app.processEvents()
+            self.assertTrue(hud.isHidden())
+
+            # Standalone Matplotlib QtAgg toolbars also get the styled cursor capsule
+            from matplotlib.backends.backend_qtagg import (
+                FigureCanvasQTAgg,
+                NavigationToolbar2QT,
+            )
+            from matplotlib.figure import Figure
+
+            from pypolar.plotting.toolbar import install_pypolar_matplotlib_toolbar
+
+            install_pypolar_matplotlib_toolbar()
+            sb_canvas = FigureCanvasQTAgg(Figure())
+            sb_tb = NavigationToolbar2QT(sb_canvas, None)
+            try:
+                self.assertIsInstance(getattr(sb_tb, "cursor_hud", None), CursorOverlayHUD)
+                self.assertTrue(sb_tb.cursor_hud.isHidden())
+                if getattr(sb_tb, "locLabel", None) is not None:
+                    self.assertTrue(sb_tb.locLabel.isHidden())
+                sb_tb.set_message("(B2=0.12, A2=-0.34)\n \u03C1=45\u00B0")
+                app.processEvents()
+                self.assertFalse(sb_tb.cursor_hud.isHidden())
+                self.assertEqual(
+                    sb_tb.cursor_hud.raw_message, "(B2=0.12, A2=-0.34) \u03C1=45\u00B0"
+                )
+                sb_tb.set_message("")
+                app.processEvents()
+                self.assertTrue(sb_tb.cursor_hud.isHidden())
+            finally:
+                sb_tb.deleteLater()
+                sb_canvas.deleteLater()
         finally:
             win.close()
 

@@ -518,6 +518,78 @@ class TestPackaging(unittest.TestCase):
         iss_text = (SPEC_FILE.parent / "windows_installer.iss").read_text(encoding="utf-8")
         self.assertIn("OutputBaseFilename=PyPOLAR-{#MyAppVersion}-Windows-Setup", iss_text)
 
+    def test_bug_report_urls_include_version_and_system_info(self) -> None:
+        from urllib.parse import quote
+
+        from pypolar.config import CONTACT_EMAIL, URL_GITHUB, __version__
+        from pypolar.ui.platform_integration import (
+            _is_browser_app_path,
+            build_bug_report_mailto,
+            build_github_issue_url,
+            build_gmail_compose_url,
+            build_outlook_compose_url,
+        )
+
+        mailto = build_bug_report_mailto()
+        self.assertTrue(mailto.startswith(f"mailto:{CONTACT_EMAIL}?"))
+        self.assertIn(__version__, mailto)
+        self.assertIn("Python", mailto)
+        self.assertIn("%0D%0A", mailto)
+
+        gmail_url = build_gmail_compose_url()
+        self.assertTrue(gmail_url.startswith("https://mail.google.com/mail/?view=cm"))
+        self.assertIn(quote(CONTACT_EMAIL, safe=""), gmail_url)
+        self.assertIn(__version__, gmail_url)
+        self.assertIn("Python", gmail_url)
+
+        outlook_url = build_outlook_compose_url()
+        self.assertTrue(
+            outlook_url.startswith("https://outlook.office.com/mail/deeplink/compose?")
+        )
+        self.assertIn(quote(CONTACT_EMAIL, safe=""), outlook_url)
+        self.assertIn(__version__, outlook_url)
+        self.assertIn("Python", outlook_url)
+
+        gh_url = build_github_issue_url()
+        self.assertTrue(gh_url.startswith(f"{URL_GITHUB}/issues/new?"))
+        self.assertIn(__version__, gh_url)
+        self.assertIn("Python", gh_url)
+
+        # Browser vs. dedicated mail app detection
+        self.assertTrue(_is_browser_app_path("/Applications/Google Chrome.app"))
+        self.assertTrue(_is_browser_app_path("/Applications/Safari.app"))
+        self.assertTrue(_is_browser_app_path("/Applications/Firefox.app"))
+        self.assertFalse(_is_browser_app_path("/System/Applications/Mail.app"))
+        self.assertFalse(_is_browser_app_path("/Applications/Thunderbird.app"))
+        self.assertFalse(_is_browser_app_path("/Applications/Microsoft Outlook.app"))
+
+        # When macOS routes mailto: to a browser, _launch_mailto targets Apple Mail directly
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from pypolar.ui import platform_integration as pi
+
+        calls: list[list[str]] = []
+
+        def _fake_run(cmd, **_kwargs):
+            calls.append(list(cmd))
+            return SimpleNamespace(returncode=0, stdout="")
+
+        with (
+            mock.patch.object(pi, "OS_NAME", "Darwin"),
+            mock.patch.object(
+                pi, "_get_macos_mailto_handler", return_value="/Applications/Google Chrome.app"
+            ),
+            mock.patch.object(
+                pi, "_find_macos_desktop_mail_app", return_value="/System/Applications/Mail.app"
+            ),
+            mock.patch.object(pi.subprocess, "run", side_effect=_fake_run),
+        ):
+            self.assertTrue(pi._launch_mailto(mailto))
+            self.assertEqual(
+                calls, [["open", "-a", "/System/Applications/Mail.app", mailto]]
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

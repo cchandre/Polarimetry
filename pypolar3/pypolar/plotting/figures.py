@@ -890,7 +890,12 @@ def extract_pixel_modulation(
     signal = np.asarray(datastack.field[:, y, x], dtype=float)
     signal_fit = np.asarray(datastack.field_fit[:, y, x], dtype=float)
     nangle = int(signal.shape[0])
-    if nangle <= 0 or signal_fit.shape[0] != nangle:
+    if (
+        nangle <= 0
+        or signal_fit.shape[0] != nangle
+        or not np.all(np.isfinite(signal))
+        or not np.all(np.isfinite(signal_fit))
+    ):
         return None
 
     slices = np.arange(1, nangle + 1, dtype=float)

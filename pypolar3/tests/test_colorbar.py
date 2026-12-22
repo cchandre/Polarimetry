@@ -104,20 +104,27 @@ class TestColorbarGenerator(unittest.TestCase):
         from pypolar.ui.colorbar_dialog import ColorbarDialog
         from pypolar.ui.widgets import IconRegistry
 
-        app = QApplication.instance() or QApplication([])
-        dlg = ColorbarDialog(IconRegistry(), initial_colorblind=False)
-        self.assertEqual(dlg.variable_combo.currentText(), "Rho")
-        self.assertEqual(dlg.type_combo.currentText(), "horizontal")
-        self.assertEqual(dlg.ticks_spin.value(), 10)
-
-        # Live preview renders on open and matches the active theme card background
         from matplotlib.colors import to_hex
 
         from pypolar.theme import DARK_PALETTE, LIGHT_PALETTE, apply_theme
 
+        app = QApplication.instance() or QApplication([])
+        apply_theme(app, theme_mode="dark")
+        dlg = ColorbarDialog(IconRegistry(), initial_colorblind=False)
+        self.assertEqual(dlg.variable_combo.currentText(), "Rho")
+        self.assertEqual(dlg.type_combo.currentText(), "horizontal")
+        self.assertEqual(
+            [dlg.color_combo.itemText(i) for i in range(dlg.color_combo.count())],
+            ["black", "white"],
+        )
+        # Axis/text color defaults opposite to active theme (white in dark mode)
+        self.assertEqual(dlg.color_combo.currentText(), "white")
+        self.assertEqual(dlg.font_combo.currentText(), "Nunito")
+        self.assertEqual(dlg.ticks_spin.value(), 10)
+
+        # Live preview renders on open and matches the active theme card background
         self.assertIsNotNone(dlg._preview_canvas)
         self.assertTrue(dlg.preview_error_label.isHidden())
-        apply_theme(app, theme_mode="dark")
         self.assertTrue(dlg.refresh_preview())
         assert dlg._preview_canvas is not None
         self.assertEqual(
@@ -127,12 +134,20 @@ class TestColorbarGenerator(unittest.TestCase):
         apply_theme(app, theme_mode="light")
         dlg.apply_theme_palette()
         assert dlg._preview_canvas is not None
+        self.assertEqual(dlg.color_combo.currentText(), "black")
         self.assertEqual(
             to_hex(dlg._preview_canvas.figure.get_facecolor()),
             LIGHT_PALETTE.bg_card.lower(),
         )
+        # Newly opened dialog in Light mode also starts with black axis/text color
+        dlg_light = ColorbarDialog(IconRegistry(), initial_colorblind=False)
+        try:
+            self.assertEqual(dlg_light.color_combo.currentText(), "black")
+        finally:
+            dlg_light.close()
         apply_theme(app, theme_mode="dark")
         dlg.apply_theme_palette()
+        self.assertEqual(dlg.color_combo.currentText(), "white")
 
         # Switching to Psi restricts types to linear only and updates bounds
         dlg.variable_combo.setCurrentText("Psi")

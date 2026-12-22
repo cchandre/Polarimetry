@@ -182,6 +182,7 @@ def classify_dropped_paths(paths: Sequence[Path]) -> DropPayload:
     - A ``.pyfig`` file -> ``'pyfig'``
     - A ``.pyroi``, ``.roi``, or ``.zip`` file -> ``'roi_file'``
     - A ``.pyreg`` file -> ``'pyreg'``
+    - A ``.json`` parameters file -> ``'parameters'``
     """
     existing = [Path(p) for p in paths if Path(p).exists()]
     if not existing:
@@ -211,5 +212,7 @@ def classify_dropped_paths(paths: Sequence[Path]) -> DropPayload:
         return DropPayload(kind="roi_file", paths=[first], source=first)
     if suffix == ".pyreg":
         return DropPayload(kind="pyreg", paths=[first], source=first)
+    if suffix == ".json":
+        return DropPayload(kind="parameters", paths=[first], source=first)
 
     return DropPayload(kind="unsupported", paths=existing, source=first)

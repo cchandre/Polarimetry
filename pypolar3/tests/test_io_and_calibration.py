@@ -187,12 +187,23 @@ class TestIOAndCalibration(unittest.TestCase):
             pyfig = root / "fig.pyfig"
             pyroi = root / "cells.pyroi"
             pyreg = root / "beads.pyreg"
+            params_json = root / "params.json"
             txt = root / "notes.txt"
             empty_dir = root / "empty"
             tif_dir = root / "batch"
             empty_dir.mkdir()
             tif_dir.mkdir()
-            for f in (t1, t2, pyfig, pyroi, pyreg, txt, tif_dir / "img1.tif", tif_dir / "img2.TIF"):
+            for f in (
+                t1,
+                t2,
+                pyfig,
+                pyroi,
+                pyreg,
+                params_json,
+                txt,
+                tif_dir / "img1.tif",
+                tif_dir / "img2.TIF",
+            ):
                 f.write_bytes(b"")
 
             p_single = classify_dropped_paths([t1])
@@ -211,6 +222,7 @@ class TestIOAndCalibration(unittest.TestCase):
             self.assertEqual(classify_dropped_paths([pyfig]).kind, "pyfig")
             self.assertEqual(classify_dropped_paths([pyroi]).kind, "roi_file")
             self.assertEqual(classify_dropped_paths([pyreg]).kind, "pyreg")
+            self.assertEqual(classify_dropped_paths([params_json]).kind, "parameters")
             self.assertEqual(classify_dropped_paths([txt]).kind, "unsupported")
 
     def test_save_stack_gif_clamps_crop_limits_to_image_size(self) -> None:

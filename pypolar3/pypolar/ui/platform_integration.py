@@ -432,13 +432,323 @@ def open_pdf_guide(pdf_path: Optional[Path] = None) -> None:
             logger.error("Failed to open PDF guide %s: %s", resolved, exc)
 
 
-def send_bug_report_email() -> None:
-    """Launch the default mail client with a pre-filled bug-report subject."""
+_BROWSER_APP_TOKENS: Tuple[str, ...] = (
+    "chrome",
+    "safari",
+    "firefox",
+    "brave",
+    "edge",
+    "arc",
+    "opera",
+    "vivaldi",
+    "chromium",
+    "orion",
+    "zen",
+    "browser",
+)
+
+
+def _bug_report_subject_and_body() -> Tuple[str, str]:
+    """Return plain-text ``(subject, body)`` for a PyPOLAR bug report."""
+    subject = f"PyPOLAR v{__version__} - Bug Report"
+    body = (
+        "Please describe the issue and steps to reproduce:\n\n\n"
+        "--- System Information ---\n"
+        f"{format_system_info()}\n"
+    )
+    return subject, body
+
+
+def build_bug_report_mailto() -> str:
+    """Build an RFC-6068 ``mailto:`` URI pre-filled with version subject and system info."""
+    subject, body = _bug_report_subject_and_body()
+    encoded_subject = quote(subject, safe="")
+    encoded_body = quote(body.replace("\n", "\r\n"), safe="")
+    return f"mailto:{CONTACT_EMAIL}?subject={encoded_subject}&body={encoded_body}"
+
+
+def build_gmail_compose_url() -> str:
+    """Build a pre-filled Gmail web compose URL including runtime system information."""
+    subject, body = _bug_report_subject_and_body()
+    return (
+        "https://mail.google.com/mail/?view=cm&fs=1"
+        f"&to={quote(CONTACT_EMAIL, safe='')}"
+        f"&su={quote(subject, safe='')}"
+        f"&body={quote(body, safe='')}"
+    )
+
+
+def build_outlook_compose_url() -> str:
+    """Build a pre-filled Outlook web compose URL including runtime system information."""
+    subject, body = _bug_report_subject_and_body()
+    return (
+        "https://outlook.office.com/mail/deeplink/compose"
+        f"?to={quote(CONTACT_EMAIL, safe='')}"
+        f"&subject={quote(subject, safe='')}"
+        f"&body={quote(body, safe='')}"
+    )
+
+
+def build_github_issue_url() -> str:
+    """Build a pre-filled GitHub New Issue URL including runtime system information."""
+    title = quote(f"[v{__version__}] ", safe="")
+    body = quote(
+        "### Description\n\n\n"
+        "### Steps to Reproduce\n1. \n2. \n\n"
+        "### System Information\n```\n"
+        f"{format_system_info()}\n"
+        "```\n",
+        safe="",
+    )
+    return f"{URL_GITHUB}/issues/new?title={title}&body={body}"
+
+
+_MACOS_DESKTOP_MAIL_CANDIDATES: Tuple[Tuple[str, str], ...] = (
+    ("com.apple.mail", "/System/Applications/Mail.app"),
+    ("com.apple.mail", "/Applications/Mail.app"),
+    ("org.mozilla.thunderbird", "/Applications/Thunderbird.app"),
+    ("com.microsoft.Outlook", "/Applications/Microsoft Outlook.app"),
+    ("com.readdle.SparkDesktop", "/Applications/Spark Desktop.app"),
+    ("com.readdle.smartemail-Mac", "/Applications/Spark.app"),
+    ("com.mimestream.Mimestream", "/Applications/Mimestream.app"),
+)
+
+
+def _is_browser_app_path(app_path: str) -> bool:
+    """Return ``True`` when ``app_path`` refers to a web browser rather than a mail client."""
+    name = Path(app_path).stem.lower()
+    return any(tok in name for tok in _BROWSER_APP_TOKENS)
+
+
+def _get_macos_mailto_handler() -> str:
+    """Return the macOS application bundle path registered for ``mailto:``, or ``''``."""
+    if OS_NAME != "Darwin":
+        return ""
     try:
-        subject = quote("[PyPOLAR] question")
-        webbrowser.open(f"mailto:{CONTACT_EMAIL}?subject={subject}", new=1)
+        jxa = (
+            'ObjC.import("AppKit");'
+            'var ws = $.NSWorkspace.sharedWorkspace;'
+            'var u = ws.URLForApplicationToOpenURL('
+            '$.NSURL.URLWithString("mailto:test@example.com"));'
+            'u && !u.isNil() ? u.path.js : "";'
+        )
+        res = subprocess.run(
+            ["osascript", "-l", "JavaScript", "-e", jxa],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0:
+            return res.stdout.strip()
+    except Exception as exc:
+        logger.debug("macOS mailto handler lookup failed: %s", exc)
+    return ""
+
+
+def _find_macos_desktop_mail_app() -> Optional[str]:
+    """Return an installed macOS desktop mail app path (preferring a running one)."""
+    if OS_NAME != "Darwin":
+        return None
+    known_bids = {bid for bid, _ in _MACOS_DESKTOP_MAIL_CANDIDATES}
+    try:
+        jxa = (
+            'ObjC.import("AppKit");'
+            'var apps = $.NSWorkspace.sharedWorkspace.runningApplications;'
+            'var out = [];'
+            'for (var i = 0; i < apps.count; i++) {'
+            '  var a = apps.objectAtIndex(i);'
+            '  var bid = a.bundleIdentifier;'
+            '  var url = a.bundleURL;'
+            '  if (bid && !bid.isNil() && url && !url.isNil()) {'
+            '    out.push(bid.js + "\\t" + url.path.js);'
+            '  }'
+            '}'
+            'out.join("\\n");'
+        )
+        res = subprocess.run(
+            ["osascript", "-l", "JavaScript", "-e", jxa],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            for line in res.stdout.splitlines():
+                if "\t" in line:
+                    bid, path = line.split("\t", 1)
+                    if bid.strip() in known_bids and Path(path.strip()).exists():
+                        return path.strip()
+    except Exception as exc:
+        logger.debug("macOS running mail app lookup failed: %s", exc)
+
+    for _bid, candidate in _MACOS_DESKTOP_MAIL_CANDIDATES:
+        if Path(candidate).exists():
+            return candidate
+    return None
+
+
+def _launch_mailto(mailto_uri: str, *, allow_browser_handler: bool = False) -> bool:
+    """Open a ``mailto:`` URI via the OS desktop mail client without double-encoding."""
+    if OS_NAME == "Darwin":
+        handler = _get_macos_mailto_handler()
+        if handler and not _is_browser_app_path(handler):
+            try:
+                res = subprocess.run(
+                    ["open", mailto_uri],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    return True
+            except Exception as exc:
+                logger.debug("macOS open failed for mailto: %s", exc)
+
+        # If macOS routes mailto: to a browser (or default open failed), target an
+        # installed/running desktop mail app (e.g. Apple Mail) directly via `open -a`.
+        mail_app = _find_macos_desktop_mail_app()
+        if mail_app is not None:
+            try:
+                res = subprocess.run(
+                    ["open", "-a", mail_app, mailto_uri],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    return True
+            except Exception as exc:
+                logger.debug(
+                    "macOS open -a %s failed for mailto: %s", mail_app, exc
+                )
+
+        if not allow_browser_handler:
+            return False
+
+    try:
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+
+        qurl = QUrl.fromEncoded(
+            mailto_uri.encode("ascii"), QUrl.ParsingMode.StrictMode
+        )
+        if qurl.isValid() and QDesktopServices.openUrl(qurl):
+            return True
+    except Exception as exc:
+        logger.debug("QDesktopServices.openUrl failed for mailto: %s", exc)
+
+    if OS_NAME == "Windows":
+        try:
+            import os
+
+            os.startfile(mailto_uri)  # type: ignore[attr-defined]
+            return True
+        except Exception as exc:
+            logger.debug("Windows os.startfile failed for mailto: %s", exc)
+
+    try:
+        return bool(webbrowser.open(mailto_uri, new=1))
     except Exception as exc:
         logger.error("Failed to open mail client: %s", exc)
+        return False
+
+
+def send_bug_report_email(parent: Any = None) -> None:
+    """Open a bug-report dialog (GitHub Issue, Webmail / Desktop Mail, or Copy Info)."""
+    mailto_uri = build_bug_report_mailto()
+    if parent is None:
+        _launch_mailto(mailto_uri)
+        return
+
+    from PySide6.QtWidgets import QApplication
+
+    from pypolar.ui.widgets import _resolve_icon_registry, prompt_action
+
+    icons = _resolve_icon_registry(parent)
+    choice = prompt_action(
+        parent,
+        message=(
+            "Report a bug or ask a question about PyPOLAR:\n\n"
+            f"\u2022 GitHub Issues: {URL_GITHUB}/issues\n"
+            f"\u2022 Email: {CONTACT_EMAIL}\n\n"
+            "Your system information will be included automatically."
+        ),
+        button_labels=("GitHub Issue", "Send Email", "Copy Email & Info", "Cancel"),
+        title="Report Bug",
+        pixmap=icons.pixmap("mail", size=34),
+        primary_label="",
+        button_icons={
+            "GitHub Issue": icons.get("GitHub", size=18),
+            "Send Email": icons.get("mail", size=18),
+            "Copy Email & Info": icons.get("copy_table", size=18),
+            "Cancel": icons.get("close", size=18),
+        },
+    )
+    if choice == "GitHub Issue":
+        open_web(build_github_issue_url())
+    elif choice == "Send Email":
+        handler_path = _get_macos_mailto_handler()
+        browser_handler = bool(handler_path and _is_browser_app_path(handler_path))
+        mail_app = _find_macos_desktop_mail_app() if browser_handler else None
+        desktop_desc = (
+            f"opens {Path(mail_app).stem} directly"
+            if mail_app
+            else "opens your system mail application (Apple Mail, Thunderbird, Outlook)"
+        )
+        mail_choice = prompt_action(
+            parent,
+            message=(
+                f"Choose how to compose your email to {CONTACT_EMAIL}:\n\n"
+                "\u2022 Desktop Mail App: "
+                f"{desktop_desc}\n"
+                "\u2022 Gmail (Web) / Outlook (Web): opens a pre-filled draft in your browser"
+            ),
+            button_labels=(
+                "Desktop Mail App",
+                "Gmail (Web)",
+                "Outlook (Web)",
+                "Cancel",
+            ),
+            title="Send Bug Report by Email",
+            pixmap=icons.pixmap("mail", size=34),
+            primary_label="",
+            button_icons={
+                "Desktop Mail App": icons.get("mail", size=18),
+                "Gmail (Web)": icons.get("open_in_new", size=18),
+                "Outlook (Web)": icons.get("open_in_new", size=18),
+                "Cancel": icons.get("close", size=18),
+            },
+        )
+        if mail_choice == "Gmail (Web)":
+            open_web(build_gmail_compose_url())
+        elif mail_choice == "Outlook (Web)":
+            open_web(build_outlook_compose_url())
+        elif mail_choice == "Desktop Mail App":
+            if not _launch_mailto(mailto_uri):
+                subject, body = _bug_report_subject_and_body()
+                cb = QApplication.clipboard()
+                if cb is not None:
+                    cb.setText(f"To: {CONTACT_EMAIL}\nSubject: {subject}\n\n{body}")
+                prompt_action(
+                    parent,
+                    message=(
+                        "No desktop email client could be opened.\n\n"
+                        f"The recipient ({CONTACT_EMAIL}), subject, and system "
+                        "information have been copied to the clipboard so you can "
+                        "paste them directly into your mail app or webmail."
+                    ),
+                    button_labels=("OK",),
+                    title="Desktop Mail App Unavailable",
+                    pixmap=icons.pixmap("mail", size=32),
+                )
+    elif choice == "Copy Email & Info":
+        subject, body = _bug_report_subject_and_body()
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(f"To: {CONTACT_EMAIL}\nSubject: {subject}\n\n{body}")
+        if hasattr(parent, "_update_status_bar"):
+            parent._update_status_bar(
+                f"Copied {CONTACT_EMAIL} and system information to clipboard"
+            )
 
 
 def query_latest_release(

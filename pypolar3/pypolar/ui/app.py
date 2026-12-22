@@ -17,7 +17,7 @@ import numpy as np
 from matplotlib.backend_bases import MouseEvent
 from matplotlib.figure import Figure
 from mpl_toolkits.axes_grid1 import make_axes_locatable
-from PySide6.QtCore import QPoint, QRect, QSize, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QActionGroup, QCursor, QGuiApplication
 from PySide6.QtWidgets import (
     QApplication,
@@ -264,6 +264,64 @@ def _configure_matplotlib() -> None:
     plt.ion()
 
 
+class _LiveFitCanvasEventFilter(QObject):
+    """Qt-level double-click filter on Matplotlib canvases for reliable locking on macOS/Qt6."""
+
+    def __init__(
+        self,
+        ax: plt.Axes,
+        canvas: Any,
+        on_double_click: Any,
+        parent: Optional[QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._ax = ax
+        self._canvas = canvas
+        self._on_double_click = on_double_click
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if (
+            obj is self._canvas
+            and event.type() == QEvent.Type.MouseButtonDblClick
+            and getattr(event, "button", lambda: None)() == Qt.MouseButton.LeftButton
+        ):
+            coords = _qt_event_to_axes_data(self._canvas, self._ax, event)
+            if coords is not None:
+                self._on_double_click(self._ax, self._canvas, coords[0], coords[1])
+        return False
+
+
+def _qt_event_to_axes_data(
+    canvas: Any, ax: plt.Axes, event: Any
+) -> Optional[Tuple[float, float]]:
+    """Map a Qt ``QMouseEvent`` on ``canvas`` into ``(x, y)`` data coordinates on ``ax``."""
+    try:
+        pos = event.position() if hasattr(event, "position") else event.pos()
+        if hasattr(canvas, "mouseEventCoords"):
+            x_px, y_px = canvas.mouseEventCoords(pos)
+        else:
+            dpr = float(
+                getattr(canvas, "device_pixel_ratio", 0.0)
+                or (
+                    canvas.devicePixelRatioF()
+                    if hasattr(canvas, "devicePixelRatioF")
+                    else 1.0
+                )
+                or 1.0
+            )
+            fig_h = float(canvas.figure.bbox.height)
+            x_px = float(pos.x()) * dpr
+            y_px = fig_h - float(pos.y()) * dpr
+        if not ax.bbox.contains(x_px, y_px):
+            return None
+        x_data, y_data = ax.transData.inverted().transform((x_px, y_px))
+        if not (np.isfinite(x_data) and np.isfinite(y_data)):
+            return None
+        return float(x_data), float(y_data)
+    except Exception:
+        return None
+
+
 class _DropOverlay(QFrame):
     """Translucent drop-zone overlay displayed over the workspace during file drag."""
 
@@ -300,7 +358,7 @@ class _DropOverlay(QFrame):
         layout.addWidget(title)
 
         subtitle = QLabel(
-            "Supports .tif / .tiff stacks, folders, .pyfig figures, ROIs (.pyroi/.roi/.zip), and .pyreg",
+            "Supports .tif / .tiff stacks, folders, .pyfig figures, ROIs (.pyroi/.roi/.zip), .pyreg, and .json parameters",
             self,
         )
         subtitle.setStyleSheet("color: #9EA6B5; font-size: 13px;")
@@ -361,8 +419,10 @@ class Polarimetry(QMainWindow):
         self._undocked_figure_windows: List[UndockedFigureWindow] = []
         self._live_fit_inspector: Optional[LiveFitInspectorDialog] = None
         self._live_fit_cids: List[Tuple[Any, int]] = []
+        self._live_fit_event_filters: List[Tuple[Any, QObject]] = []
         self._live_fit_crosshairs: Dict[int, Tuple[Any, Any, Any]] = {}
         self._live_fit_last_click: Optional[Tuple[int, float, float, float]] = None
+        self._live_fit_locked_at: float = 0.0
         self._bg_watermark: Optional[np.ndarray] = None
         self.theme_mode: str = active_theme_mode()
         self._font_family: str = font_family
@@ -491,13 +551,18 @@ class Polarimetry(QMainWindow):
         self._couple_workspace_canvases()
         apply_uniform_icon_spacing(self)
 
+    _DEFAULT_READY_STATUS: str = (
+        "Ready — select a method, open, or drag & drop a TIFF file or folder."
+    )
+
     def _build_status_bar(self) -> None:
         sb = self.statusBar()
-        self.status_label = QLabel(
-            "Ready — select a method, open, or drag & drop a TIFF file or folder.",
-            self,
-        )
+        self.status_label = QLabel(self._DEFAULT_READY_STATUS, self)
         sb.addWidget(self.status_label, stretch=1)
+
+        self._status_reset_timer = QTimer(self)
+        self._status_reset_timer.setSingleShot(True)
+        self._status_reset_timer.timeout.connect(self._update_status_bar)
 
         self.batch_progress = QProgressBar(self)
         self.batch_progress.setFixedWidth(180)
@@ -1560,15 +1625,6 @@ class Polarimetry(QMainWindow):
         self.colorbar_checkbox.toggled.connect(self.colorbar_on_all_figures)
         pref_card.body_layout.addWidget(self.colorbar_checkbox)
 
-        self.scale_bar_checkbox = QCheckBox("Scale bar on figures")
-        self.scale_bar_checkbox.setChecked(False)
-        self.scale_bar_checkbox.setToolTip(
-            "Draw a calibrated scale bar on the Intensity tab and Intensity, Composite, and Sticks figures\n"
-            "(uses pixel size in px (nm) from the Intensity tab)"
-        )
-        self.scale_bar_checkbox.toggled.connect(self._on_scale_bar_toggled)
-        pref_card.body_layout.addWidget(self.scale_bar_checkbox)
-
         self.colorblind_checkbox = QCheckBox("Colorblind-friendly palettes")
         self.colorblind_checkbox.toggled.connect(self.colorblind_on_all_figures)
         pref_card.body_layout.addWidget(self.colorblind_checkbox)
@@ -1602,6 +1658,30 @@ class Polarimetry(QMainWindow):
         self.histo_nbins_spin.setToolTip("Number of bins used in histograms")
         self.histo_nbins_spin.valueChanged.connect(self.update_histogram_bins)
 
+        pref_form.addRow("Pixels per stick (horizontal):", self.stick_x_spin)
+        pref_form.addRow("Pixels per stick (vertical):", self.stick_y_spin)
+        pref_form.addRow("Histogram bins:", self.histo_nbins_spin)
+        pref_form.setLabelAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+        pref_card.body_layout.addLayout(pref_form)
+
+        scale_bar_divider = QFrame()
+        scale_bar_divider.setObjectName("CardDivider")
+        scale_bar_divider.setFrameShape(QFrame.Shape.HLine)
+        pref_card.body_layout.addWidget(scale_bar_divider)
+
+        self.scale_bar_checkbox = QCheckBox("Scale bar on figures")
+        self.scale_bar_checkbox.setChecked(False)
+        self.scale_bar_checkbox.setToolTip(
+            "Draw a calibrated scale bar on the Intensity tab and Intensity, Composite, and Sticks figures\n"
+            "(uses pixel size in px (nm) from the Intensity tab)"
+        )
+        self.scale_bar_checkbox.toggled.connect(self._on_scale_bar_toggled)
+        pref_card.body_layout.addWidget(self.scale_bar_checkbox)
+
+        scale_bar_form = QFormLayout()
+        scale_bar_form.setSpacing(10)
         self.scale_bar_length_spin = QDoubleSpinBox()
         self.scale_bar_length_spin.setRange(0.0, 10000.0)
         self.scale_bar_length_spin.setDecimals(2)
@@ -1633,25 +1713,24 @@ class Polarimetry(QMainWindow):
         )
         self.scale_bar_color_combo.currentTextChanged.connect(self.scale_bar_on_all_figures)
 
-        pref_form.addRow("Pixels per stick (horizontal):", self.stick_x_spin)
-        pref_form.addRow("Pixels per stick (vertical):", self.stick_y_spin)
-        pref_form.addRow("Histogram bins:", self.histo_nbins_spin)
-        pref_form.addRow("Scale bar length (\u00b5m):", self.scale_bar_length_spin)
-        pref_form.addRow("Scale bar corner:", self.scale_bar_loc_combo)
-        pref_form.addRow("Scale bar color:", self.scale_bar_color_combo)
-        pref_form.setLabelAlignment(
+        scale_bar_form.addRow("Scale bar length (\u00b5m):", self.scale_bar_length_spin)
+        scale_bar_form.addRow("Scale bar corner:", self.scale_bar_loc_combo)
+        scale_bar_form.addRow("Scale bar color:", self.scale_bar_color_combo)
+        scale_bar_form.setLabelAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         )
+
         pref_labels = [
-            pref_form.itemAt(r, QFormLayout.ItemRole.LabelRole).widget()
-            for r in range(pref_form.rowCount())
-            if pref_form.itemAt(r, QFormLayout.ItemRole.LabelRole) is not None
+            form.itemAt(r, QFormLayout.ItemRole.LabelRole).widget()
+            for form in (pref_form, scale_bar_form)
+            for r in range(form.rowCount())
+            if form.itemAt(r, QFormLayout.ItemRole.LabelRole) is not None
         ]
         if pref_labels:
             max_w = max(lbl.sizeHint().width() for lbl in pref_labels) + 4
             for lbl in pref_labels:
                 lbl.setFixedWidth(max_w)
-        pref_card.body_layout.addLayout(pref_form)
+        pref_card.body_layout.addLayout(scale_bar_form)
         pref_card.body_layout.addStretch(1)
         grid.addWidget(pref_card, 1, 0, 2, 1)
 
@@ -2063,7 +2142,7 @@ class Polarimetry(QMainWindow):
         btn_row.setSpacing(10)
         links = (
             ("web", "Website", lambda _checked=False: open_web(URL_FRESNEL)),
-            ("mail", "Report Bug", lambda _checked=False: send_bug_report_email()),
+            ("mail", "Report Bug", lambda _checked=False: send_bug_report_email(self)),
             ("GitHub", "GitHub", lambda _checked=False: open_web(URL_GITHUB)),
             ("pdf", "PDF Guide", lambda _checked=False: open_pdf_guide()),
             ("contact_support", "Wiki", lambda _checked=False: open_web(URL_WIKI)),
@@ -2233,7 +2312,7 @@ class Polarimetry(QMainWindow):
             ("TIFF Stacks:", ".tif, .tiff (8 / 16 / 32-bit; single file or folder)"),
             ("ROIs:", ".pyroi, ImageJ / Fiji .roi and .zip ROI sets"),
             ("Masks:", ".png binary segmentation masks (matching stack name)"),
-            ("4POLAR Reg.:", ".pyreg alignment files (plus whitelight TIFF)"),
+            ("4POLAR Reg.:", ".pyreg alignment files"),
             ("Saved Figures:", ".pyfig interactive Matplotlib figures"),
             ("Parameters:", ".json shareable analysis parameter files"),
             ("Calibration:", ".mat (1PF disk cones) and .txt (4POLAR K-matrices)"),
@@ -2249,7 +2328,7 @@ class Polarimetry(QMainWindow):
 
         dnd_tip = QLabel(
             "Tip: Drag and drop TIFF files, folders, .pyfig, .pyroi / .roi / .zip, "
-            "or .pyreg files directly onto the workspace."
+            ".pyreg, or .json parameter files directly onto the workspace."
         )
         dnd_tip.setObjectName("MutedLabel")
         dnd_tip.setWordWrap(True)
@@ -2641,13 +2720,43 @@ class Polarimetry(QMainWindow):
         else:
             self.hud_bin_pill.setVisible(False)
 
-    def _update_status_bar(self, message: Optional[str] = None) -> None:
+    def _default_status_message(self) -> str:
+        """Return the baseline status text reflecting the current workspace & active tools."""
+        if (
+            self._live_fit_inspector is not None
+            and self._live_fit_inspector.isVisible()
+        ):
+            if self._live_fit_cids:
+                return (
+                    "Live Fit Inspector active — hover any Composite figure to "
+                    "inspect I(\u03B1) vs. fit (double-click to lock)."
+                )
+            return (
+                "Live Fit Inspector open — run analysis with Composite shown to "
+                "inspect pixels on hover."
+            )
+        if self.open_mode == "Open folder" and self.filelist and hasattr(self, "stack"):
+            return (
+                f"Folder: {self.stack.folder.name} ({len(self.filelist)} stacks) "
+                f"— {self.stack.name}"
+            )
+        if hasattr(self, "stack"):
+            return self.stack.name
+        return self._DEFAULT_READY_STATUS
+
+    def _update_status_bar(
+        self, message: Optional[str] = None, *, timeout_ms: Optional[int] = None
+    ) -> None:
         self._refresh_status_hud()
+        if hasattr(self, "_status_reset_timer"):
+            self._status_reset_timer.stop()
         if message is not None:
             self.status_label.setText(message)
+            effective_timeout = 5000 if timeout_ms is None else int(timeout_ms)
+            if effective_timeout > 0 and hasattr(self, "_status_reset_timer"):
+                self._status_reset_timer.start(effective_timeout)
             return
-        if hasattr(self, "stack"):
-            self.status_label.setText(self.stack.name)
+        self.status_label.setText(self._default_status_message())
 
     def current_analysis_params(self) -> AnalysisParams:
         try:
@@ -4126,12 +4235,28 @@ class Polarimetry(QMainWindow):
             self._update_status_bar(
                 f"Loaded 4POLAR registration from {payload.source.name}"
             )
+        elif payload.kind == "parameters" and payload.source is not None:
+            try:
+                preset = load_preset(payload.source)
+            except Exception as exc:
+                prompt_action(
+                    self,
+                    f"Could not load parameters from '{payload.source.name}':\n{exc}",
+                    ("OK",),
+                    title="Load Parameters Failed",
+                    pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
+                )
+                return
+            self.apply_analysis_preset(preset)
+            self._update_status_bar(
+                f"Loaded analysis parameters '{preset.name}' from {payload.source.name}"
+            )
         else:
             prompt_action(
                 self,
                 "Unsupported file type.\n"
                 "Drop a .tif/.tiff stack, a folder of TIFFs, a .pyfig figure, "
-                "an ROI file (.pyroi/.roi/.zip), or a .pyreg registration.",
+                "an ROI file (.pyroi/.roi/.zip), a .pyreg registration, or a .json parameters file.",
                 ("OK",),
                 pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
             )
@@ -5137,12 +5262,14 @@ class Polarimetry(QMainWindow):
             n_pts = len(self._hroi.x) if hasattr(self, "_hroi") else 0
             self._update_status_bar(
                 f"Drawing Polygon ({n_pts} vertex/vertices) — "
-                "Left-click to add, Backspace to undo, Double-click to finish, Esc to cancel"
+                "Left-click to add, Backspace to undo, Double-click to finish, Esc to cancel",
+                timeout_ms=0,
             )
         else:
             self._update_status_bar(
                 f"Drawing {shape} ROI (angle: {self._roi_draw_angle:.0f}\u00B0) — "
-                "Left-drag to size, scroll wheel or [ / ] to rotate, release to confirm, Esc to cancel"
+                "Left-drag to size, scroll wheel or [ / ] to rotate, release to confirm, Esc to cancel",
+                timeout_ms=0,
             )
 
     def _redraw_shape_preview(self) -> None:
@@ -6623,6 +6750,7 @@ class Polarimetry(QMainWindow):
             while self.active_angle_roi.lines:
                 self.active_angle_roi.lines.pop().remove()
             canvas.draw_idle()
+        self._update_status_bar()
 
     def _angle_motion(self, event: MouseEvent, roi: ROI) -> None:
         self.intensity_canvas_widget.toolbar.reset_mode()
@@ -6859,6 +6987,12 @@ class Polarimetry(QMainWindow):
             except Exception:
                 pass
         self._live_fit_cids.clear()
+        for canvas, ev_filter in self._live_fit_event_filters:
+            try:
+                canvas.removeEventFilter(ev_filter)
+            except Exception:
+                pass
+        self._live_fit_event_filters.clear()
         for canvas, vline, hline in list(self._live_fit_crosshairs.values()):
             for line in (vline, hline):
                 try:
@@ -6871,6 +7005,7 @@ class Polarimetry(QMainWindow):
                 pass
         self._live_fit_crosshairs.clear()
         self._live_fit_last_click = None
+        self._live_fit_locked_at = 0.0
 
     def _prune_live_inspector_figure(self, fig: Any) -> None:
         """Remove Live Fit Inspector hooks and crosshair handles for a closed ``fig``."""
@@ -6886,6 +7021,17 @@ class Polarimetry(QMainWindow):
                 remaining_cids.append((c, cid))
         self._live_fit_cids = remaining_cids
 
+        remaining_filters: List[Tuple[Any, QObject]] = []
+        for c, ev_filter in self._live_fit_event_filters:
+            if canvas is not None and c is canvas:
+                try:
+                    c.removeEventFilter(ev_filter)
+                except Exception:
+                    pass
+            else:
+                remaining_filters.append((c, ev_filter))
+        self._live_fit_event_filters = remaining_filters
+
         fig_ax_ids = {id(ax) for ax in getattr(fig, "axes", ())}
         for ax_id in list(self._live_fit_crosshairs.keys()):
             c, vline, hline = self._live_fit_crosshairs[ax_id]
@@ -6898,6 +7044,11 @@ class Polarimetry(QMainWindow):
                 self._live_fit_crosshairs.pop(ax_id, None)
         if self._live_fit_last_click is not None and self._live_fit_last_click[0] in fig_ax_ids:
             self._live_fit_last_click = None
+        if (
+            self._live_fit_inspector is not None
+            and self._live_fit_inspector.isVisible()
+        ):
+            self._update_status_bar()
 
     def _update_live_inspector_crosshair(
         self,
@@ -6985,7 +7136,7 @@ class Polarimetry(QMainWindow):
 
             cid_move = canvas.mpl_connect(
                 "motion_notify_event",
-                lambda ev, a=ax: self._on_live_inspector_motion(ev, a),
+                lambda ev, a=ax, c=canvas: self._on_live_inspector_motion(ev, a, c),
             )
             cid_click = canvas.mpl_connect(
                 "button_press_event",
@@ -7003,6 +7154,15 @@ class Polarimetry(QMainWindow):
             self._live_fit_cids.append((canvas, cid_click))
             self._live_fit_cids.append((canvas, cid_leave))
             self._live_fit_cids.append((canvas, cid_close))
+            if hasattr(canvas, "installEventFilter"):
+                ev_filter = _LiveFitCanvasEventFilter(
+                    ax,
+                    canvas,
+                    self._lock_live_inspector_at,
+                    parent=self,
+                )
+                canvas.installEventFilter(ev_filter)
+                self._live_fit_event_filters.append((canvas, ev_filter))
             hooked += 1
         return hooked
 
@@ -7033,6 +7193,7 @@ class Polarimetry(QMainWindow):
                 self._live_fit_inspector.close()
                 self._live_fit_inspector.blockSignals(False)
             self._sync_live_inspector_toggle_state(False)
+            self._update_status_bar()
             return
 
         if self._live_fit_inspector is None:
@@ -7055,15 +7216,14 @@ class Polarimetry(QMainWindow):
         self._live_fit_inspector.show()
         self._live_fit_inspector.raise_()
         self._sync_live_inspector_toggle_state(True)
-        self._update_status_bar(
-            "Live Fit Inspector active — hover any Composite figure to inspect I(\u03B1) vs. fit (double-click to lock)."
-            if hooked > 0
-            else "Live Fit Inspector open — run analysis with Composite shown to inspect pixels on hover."
-        )
+        self._update_status_bar()
 
     def _on_live_inspector_closed(self) -> None:
+        if self._live_fit_inspector is not None:
+            self._live_fit_inspector.hide()
         self._detach_live_inspector_hooks()
         self._sync_live_inspector_toggle_state(False)
+        self._update_status_bar()
 
     def _extract_hover_modulation(
         self, x_disp: float, y_disp: float
@@ -7096,7 +7256,71 @@ class Polarimetry(QMainWindow):
             return
         self._hide_live_inspector_crosshair(ax)
 
-    def _on_live_inspector_motion(self, event: MouseEvent, ax: plt.Axes) -> None:
+    @staticmethod
+    def _is_canvas_nav_mode_active(canvas: Any) -> bool:
+        """Return ``True`` when the figure toolbar has Zoom or Pan active."""
+        if canvas is None:
+            return False
+        toolbars = []
+        tb = getattr(canvas, "toolbar", None)
+        if tb is not None:
+            toolbars.append(tb)
+        mgr_tb = getattr(getattr(canvas, "manager", None), "toolbar", None)
+        if mgr_tb is not None and mgr_tb is not tb:
+            toolbars.append(mgr_tb)
+        for toolbar in toolbars:
+            mode = getattr(toolbar, "mode", None)
+            if mode is not None:
+                mode_name = getattr(mode, "name", None)
+                if mode_name is not None:
+                    if str(mode_name).upper() != "NONE":
+                        return True
+                elif isinstance(mode, str):
+                    if mode.strip() and mode.strip().upper() != "NONE":
+                        return True
+                elif bool(mode):
+                    return True
+            actions = getattr(toolbar, "_actions", None) or {}
+            for key in ("zoom", "pan"):
+                act = actions.get(key)
+                if act is not None and callable(getattr(act, "isChecked", None)):
+                    try:
+                        if act.isChecked():
+                            return True
+                    except RuntimeError:
+                        pass
+        return False
+
+    def _lock_live_inspector_at(
+        self, ax: plt.Axes, canvas: Any, x_disp: float, y_disp: float
+    ) -> bool:
+        """Lock the Live Fit Inspector onto ``(x_disp, y_disp)`` on ``ax`` if valid."""
+        if (
+            self._live_fit_inspector is None
+            or not self._live_fit_inspector.isVisible()
+            or self._cid1 is not None
+            or not hasattr(self, "datastack")
+            or self._is_canvas_nav_mode_active(canvas)
+        ):
+            return False
+        cursor_xy, data = self._extract_hover_modulation(x_disp, y_disp)
+        self._live_fit_last_click = None
+        if data is None:
+            self._live_fit_inspector.lock_switch.setChecked(False)
+            self._live_fit_inspector.update_pixel(
+                None, cursor_xy=cursor_xy, force=True
+            )
+            self._update_live_inspector_crosshair(ax, x_disp, y_disp, locked=False)
+            return False
+        self._live_fit_inspector.update_pixel(data, cursor_xy=cursor_xy, force=True)
+        self._live_fit_inspector.lock_switch.setChecked(True)
+        self._live_fit_locked_at = time.monotonic()
+        self._update_live_inspector_crosshair(ax, x_disp, y_disp, locked=True)
+        return True
+
+    def _on_live_inspector_motion(
+        self, event: MouseEvent, ax: plt.Axes, canvas: Any = None
+    ) -> None:
         if (
             self._live_fit_inspector is None
             or not self._live_fit_inspector.isVisible()
@@ -7107,6 +7331,14 @@ class Polarimetry(QMainWindow):
             or event.xdata is None
             or event.ydata is None
         ):
+            return
+        target_canvas = (
+            canvas
+            if canvas is not None
+            else getattr(getattr(ax, "figure", None), "canvas", None)
+        )
+        if self._is_canvas_nav_mode_active(target_canvas):
+            self._hide_live_inspector_crosshair(ax)
             return
         x_disp, y_disp = float(event.xdata), float(event.ydata)
         self._update_live_inspector_crosshair(ax, x_disp, y_disp, locked=False)
@@ -7127,38 +7359,34 @@ class Polarimetry(QMainWindow):
             or event.ydata is None
         ):
             return
-        toolbar = getattr(canvas, "toolbar", None)
-        mode_name = str(getattr(getattr(toolbar, "mode", None), "name", "NONE"))
-        if mode_name != "NONE":
+        if self._is_canvas_nav_mode_active(canvas):
             return
         now = time.monotonic()
         x_disp, y_disp = float(event.xdata), float(event.ydata)
-        cursor_xy, data = self._extract_hover_modulation(x_disp, y_disp)
         is_double_click = bool(getattr(event, "dblclick", False))
         if not is_double_click and self._live_fit_last_click is not None:
             last_ax_id, last_t, last_x, last_y = self._live_fit_last_click
             x0, x1 = ax.get_xlim()
             y0, y1 = ax.get_ylim()
-            tol = max(4.0, 0.04 * max(abs(x1 - x0), abs(y1 - y0)))
+            tol = max(6.0, 0.05 * max(abs(x1 - x0), abs(y1 - y0)))
             if (
                 last_ax_id == id(ax)
-                and (now - last_t) <= 0.75
+                and (now - last_t) <= 1.0
                 and math.hypot(x_disp - last_x, y_disp - last_y) <= tol
             ):
                 is_double_click = True
 
         if is_double_click:
-            self._live_fit_last_click = None
-            if data is not None:
-                self._live_fit_inspector.update_pixel(
-                    data, cursor_xy=cursor_xy, force=True
-                )
-                self._live_fit_inspector.lock_switch.setChecked(True)
-                self._update_live_inspector_crosshair(ax, x_disp, y_disp, locked=True)
+            self._lock_live_inspector_at(ax, canvas, x_disp, y_disp)
+            return
+
+        # Ignore a trailing press right after Qt double-click locked the inspector
+        if self._live_fit_inspector.is_locked and (now - self._live_fit_locked_at) < 0.35:
             return
 
         self._live_fit_last_click = (id(ax), now, x_disp, y_disp)
         if self._live_fit_inspector.is_locked:
+            cursor_xy, data = self._extract_hover_modulation(x_disp, y_disp)
             self._live_fit_inspector.lock_switch.setChecked(False)
             self._update_live_inspector_crosshair(ax, x_disp, y_disp, locked=False)
             self._live_fit_inspector.update_pixel(
@@ -7533,7 +7761,7 @@ class Polarimetry(QMainWindow):
     ) -> None:
         self.batch_progress.setRange(0, max(1, total))
         self.batch_progress.setValue(current)
-        self._update_status_bar(message)
+        self._update_status_bar(message, timeout_ms=0)
 
     def _on_stack_processed(self, result: ProcessedStackResult) -> None:
         self.datastack = result.datastack
@@ -7807,6 +8035,7 @@ class Polarimetry(QMainWindow):
             and self._live_fit_inspector.isVisible()
         ):
             self._attach_live_inspector_hooks()
+            self._update_status_bar()
 
     def _save_all_outputs(
         self,
@@ -7944,6 +8173,8 @@ class Polarimetry(QMainWindow):
             self._show_drop_overlay()
 
     def closeEvent(self, event: Any) -> None:
+        if hasattr(self, "_status_reset_timer"):
+            self._status_reset_timer.stop()
         if self.calib_window is not None:
             self.calib_window.close()
             self.calib_window = None

@@ -1172,6 +1172,36 @@ QToolBar#PyPOLARToolbar QToolButton:checked {{
     border-color: {p.orange[0]};
 }}
 
+/* Right-aligned Toolbar Cursor Readout Capsule */
+QFrame#CursorHudOverlay {{
+    background-color: {p.bg_input};
+    border: 1px solid {p.border_color};
+    border-radius: 9px;
+}}
+QFrame#CursorHudOverlay QLabel {{
+    background: transparent;
+    border: none;
+}}
+QLabel#CursorHudKey {{
+    color: {p.text_secondary};
+    font-size: 11px;
+    font-weight: 700;
+}}
+QLabel#CursorHudVal {{
+    color: {p.text_primary};
+    font-size: 12px;
+    font-weight: 700;
+}}
+QLabel#CursorHudValAccent {{
+    color: {p.orange[0]};
+    font-size: 12px;
+    font-weight: 700;
+}}
+QFrame#CursorHudSep {{
+    background-color: {p.border_color};
+    border: none;
+}}
+
 /* Tooltips */
 QToolTip {{
     background-color: {p.bg_sidebar};

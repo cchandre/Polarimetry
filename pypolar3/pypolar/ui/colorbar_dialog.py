@@ -50,6 +50,11 @@ from pypolar.ui.widgets import (
 )
 
 
+def _default_axis_text_color() -> str:
+    """Return the axis/text color opposite to the active Light/Dark theme."""
+    return "black" if get_palette().mode == "light" else "white"
+
+
 def _save_dialog_filter(extension: str) -> str:
     ext = extension.lower()
     mapping = {
@@ -257,9 +262,10 @@ class ColorbarDialog(QDialog):
         self.color_combo = QComboBox(layout_card)
         self.color_combo.setEditable(True)
         self.color_combo.addItems(list(COLORBAR_COLORS))
-        self.color_combo.setCurrentText("k")
+        self._last_theme_default_color: str = _default_axis_text_color()
+        self.color_combo.setCurrentText(self._last_theme_default_color)
         self.color_combo.setToolTip(
-            "Axis, tick, and label color ('k' = black, 'w' = white, or any Matplotlib color/hex)"
+            "Axis, tick, and label color ('black', 'white', or any Matplotlib color/hex)"
         )
         layout_form.addRow("Axis / text color:", self.color_combo)
 
@@ -307,7 +313,7 @@ class ColorbarDialog(QDialog):
         left_form.setSpacing(10)
         self.font_combo = QComboBox(typo_card)
         self.font_combo.addItems(list(COLORBAR_FONTS))
-        self.font_combo.setCurrentText("STIXGeneral")
+        self.font_combo.setCurrentText("Nunito")
         left_form.addRow("Font family:", self.font_combo)
 
         self.font_style_combo = QComboBox(typo_card)
@@ -535,16 +541,17 @@ class ColorbarDialog(QDialog):
         return True
 
     def reset_defaults(self) -> None:
-        """Restore all controls to the notebook defaults."""
+        """Restore all controls to the PyPOLAR defaults."""
         self.variable_combo.setCurrentText("Rho")
         self.type_combo.setCurrentText("horizontal")
-        self.color_combo.setCurrentText("k")
+        self._last_theme_default_color = _default_axis_text_color()
+        self.color_combo.setCurrentText(self._last_theme_default_color)
         self.label_side_combo.setCurrentText("bottom")
         self.colorblind_switch.setChecked(self._initial_colorblind)
         self.ticks_spin.setValue(10)
         self.figsize_spin.setValue(5.0)
         self.aspect_spin.setValue(20)
-        self.font_combo.setCurrentText("STIXGeneral")
+        self.font_combo.setCurrentText("Nunito")
         self.font_style_combo.setCurrentText("bold")
         self.font_size_spin.setValue(12)
         self.extension_combo.setCurrentText(".tif")
@@ -557,7 +564,9 @@ class ColorbarDialog(QDialog):
             dpi = max(36, int(float(self.resolution_combo.currentText().strip())))
         except ValueError:
             dpi = 150
-        color_text = self.color_combo.currentText().strip() or "k"
+        color_text = (
+            self.color_combo.currentText().strip() or _default_axis_text_color()
+        )
         vmin = float(self.vmin_spin.value())
         vmax = float(self.vmax_spin.value())
         if vmax <= vmin:
@@ -581,7 +590,17 @@ class ColorbarDialog(QDialog):
         )
 
     def apply_theme_palette(self) -> None:
-        """Refresh Live Preview and any open colorbar windows to match the active theme."""
+        """Refresh Live Preview, default axis color, and open colorbar windows to match the active theme."""
+        new_default = _default_axis_text_color()
+        if (
+            self.color_combo.currentText().strip().lower()
+            == self._last_theme_default_color
+        ):
+            self.color_combo.blockSignals(True)
+            self.color_combo.setCurrentText(new_default)
+            self.color_combo.blockSignals(False)
+        self._last_theme_default_color = new_default
+
         self.refresh_preview()
         bg = get_palette().plot_bg
         for win in list(self._open_windows):

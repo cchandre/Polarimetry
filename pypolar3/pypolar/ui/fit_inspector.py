@@ -44,12 +44,12 @@ class LiveFitInspectorDialog(QDialog):
         self._current_data: Optional[PixelModulationData] = None
         self._last_pixel: Optional[Tuple[int, int]] = None
 
-        self.setWindowTitle("Live Fit Inspector")
+        self.setWindowTitle("PyPOLAR Live Fit Inspector")
         self.setWindowFlag(Qt.WindowType.Window, True)
         self.setModal(False)
         self.setWindowModality(Qt.WindowModality.NonModal)
-        self.resize(560, 440)
-        self.setMinimumSize(460, 340)
+        self.resize(740, 620)
+        self.setMinimumSize(600, 480)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
@@ -98,6 +98,7 @@ class LiveFitInspectorDialog(QDialog):
             self,
         )
         self.metrics_label.setObjectName("MutedLabel")
+        self.metrics_label.setWordWrap(True)
         self.metrics_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
@@ -110,7 +111,7 @@ class LiveFitInspectorDialog(QDialog):
         frame_layout.setContentsMargins(0, 0, 0, 0)
         frame_layout.setSpacing(0)
 
-        self.figure = Figure(figsize=(5.4, 3.6))
+        self.figure = Figure(figsize=(7.0, 4.8))
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.canvas.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
@@ -182,7 +183,7 @@ class LiveFitInspectorDialog(QDialog):
         self.figure.set_facecolor(p.bg_card)
         for ax in (self._ax_signal, self._ax_resid):
             ax.set_facecolor(p.plot_bg)
-            ax.tick_params(colors=p.text_secondary, labelsize=9)
+            ax.tick_params(colors=p.text_secondary, labelsize=9.5)
             ax.xaxis.label.set_color(p.text_primary)
             ax.yaxis.label.set_color(p.text_primary)
             for spine in ax.spines.values():
@@ -196,33 +197,35 @@ class LiveFitInspectorDialog(QDialog):
         self._line_sig_lo.set_color(p.orange[0])
         self._zero_line.set_color(p.text_secondary)
 
-        self._ax_signal.set_ylabel("Counts", fontsize=9.5)
-        self._ax_resid.set_ylabel("Residuals", fontsize=9.5)
-        self._ax_resid.set_xlabel(_ALPHA_XLABEL, fontsize=9.5)
+        self._ax_signal.set_ylabel("Counts", fontsize=10.5)
+        self._ax_resid.set_ylabel("Residuals", fontsize=10.5)
+        self._ax_resid.set_xlabel(_ALPHA_XLABEL, fontsize=10.5)
 
-        leg = self._ax_signal.legend(
-            loc="upper right",
-            frameon=True,
-            fontsize=8.5,
-            facecolor=p.bg_card,
-            edgecolor=p.border_color,
-        )
-        for text in leg.get_texts():
-            text.set_color(p.text_primary)
+        for ax, ncol in ((self._ax_signal, 2), (self._ax_resid, 2)):
+            leg = ax.legend(
+                loc="upper right",
+                ncol=ncol,
+                frameon=True,
+                fontsize=8.5,
+                facecolor=p.bg_card,
+                edgecolor=p.border_color,
+            )
+            for text in leg.get_texts():
+                text.set_color(p.text_primary)
         self.canvas.draw_idle()
 
     def _update_axes_layout(self) -> None:
         show_res = self.residuals_switch.isChecked()
         self._ax_resid.set_visible(show_res)
         if show_res:
-            self._ax_signal.set_position([0.14, 0.48, 0.82, 0.46])
-            self._ax_resid.set_position([0.14, 0.13, 0.82, 0.27])
+            self._ax_signal.set_position([0.14, 0.50, 0.82, 0.44])
+            self._ax_resid.set_position([0.14, 0.14, 0.82, 0.28])
             self._ax_signal.set_xlabel("")
             self._ax_signal.tick_params(labelbottom=False)
-            self._ax_resid.set_xlabel(_ALPHA_XLABEL, fontsize=9.5)
+            self._ax_resid.set_xlabel(_ALPHA_XLABEL, fontsize=10.5)
         else:
-            self._ax_signal.set_position([0.14, 0.16, 0.82, 0.78])
-            self._ax_signal.set_xlabel(_ALPHA_XLABEL, fontsize=9.5)
+            self._ax_signal.set_position([0.14, 0.15, 0.82, 0.79])
+            self._ax_signal.set_xlabel(_ALPHA_XLABEL, fontsize=10.5)
             self._ax_signal.tick_params(labelbottom=True)
         self.canvas.draw_idle()
 
@@ -271,11 +274,35 @@ class LiveFitInspectorDialog(QDialog):
             return False
 
         if data is None:
+            already_empty = (
+                self._current_data is None
+                and cursor_xy is not None
+                and cursor_xy == self._last_pixel
+                and not force
+            )
+            if already_empty:
+                return False
+            self._current_data = None
+            self._last_pixel = cursor_xy
+            self.pop_out_btn.setEnabled(False)
             if cursor_xy is not None:
-                self._last_pixel = cursor_xy
                 self.coord_label.setText(
-                    f"Pixel ({cursor_xy[0]}, {cursor_xy[1]}) \u2014 masked / no fit"
+                    f"Pixel ({cursor_xy[0]}, {cursor_xy[1]}) \u2014 NaN / no fit"
                 )
+            else:
+                self.coord_label.setText("No valid pixel (NaN / masked)")
+            self.metrics_label.setText(
+                "No fit available at this pixel (NaN / masked)."
+            )
+            for line in (
+                self._line_meas,
+                self._line_fit,
+                self._line_res,
+                self._line_sig_hi,
+                self._line_sig_lo,
+            ):
+                line.set_data([], [])
+            self.canvas.draw_idle()
             return False
 
         pixel_key = (data.x, data.y)
@@ -353,5 +380,6 @@ class LiveFitInspectorDialog(QDialog):
             self._on_pop_out(self._current_data.x, self._current_data.y)
 
     def closeEvent(self, event: Any) -> None:
-        self.closed.emit()
         super().closeEvent(event)
+        self.hide()
+        self.closed.emit()

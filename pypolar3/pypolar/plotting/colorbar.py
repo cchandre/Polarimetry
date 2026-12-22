@@ -16,7 +16,26 @@ import numpy as np
 from matplotlib.colors import to_rgb
 from matplotlib.figure import Figure
 
+from pypolar.config import FONTS_DIR
 from pypolar.core.models import COLORWHEEL_TOKEN, resolve_colormap
+
+_BUNDLED_FONTS_REGISTERED: bool = False
+
+
+def _ensure_bundled_fonts_registered() -> None:
+    """Register bundled PyPOLAR fonts (e.g. Nunito) with Matplotlib once per process."""
+    global _BUNDLED_FONTS_REGISTERED
+    if _BUNDLED_FONTS_REGISTERED:
+        return
+    _BUNDLED_FONTS_REGISTERED = True
+    try:
+        from matplotlib import font_manager
+
+        if FONTS_DIR.is_dir():
+            for font_path in sorted(FONTS_DIR.glob("*.ttf")):
+                font_manager.fontManager.addfont(str(font_path))
+    except Exception:
+        pass
 
 
 @dataclass(frozen=True)
@@ -90,15 +109,15 @@ COLORBAR_VARIABLES: Dict[str, ColorbarVariableInfo] = {
 }
 
 COLORBAR_TYPES: Tuple[str, ...] = ("vertical", "horizontal", "polar90", "polar180")
-COLORBAR_COLORS: Tuple[str, ...] = ("k", "w")
+COLORBAR_COLORS: Tuple[str, ...] = ("black", "white")
 COLORBAR_LABEL_SIDES: Tuple[str, ...] = ("bottom", "top", "left", "right", "none")
 COLORBAR_FONTS: Tuple[str, ...] = (
+    "Nunito",
     "STIXGeneral",
     "DejaVu Sans",
     "DejaVu Sans Mono",
     "Liberation Sans",
     "Liberation Sans Narrow",
-    "Nunito",
 )
 COLORBAR_FONT_STYLES: Tuple[str, ...] = ("bold", "normal")
 COLORBAR_EXTENSIONS: Tuple[str, ...] = (".tif", ".png", ".pdf", ".svg")
@@ -111,14 +130,14 @@ class ColorbarSpec:
 
     variable: str = "Rho"
     colorbar_type: str = "horizontal"
-    color: str = "k"
+    color: str = "black"
     label_side: str = "bottom"
     colorblind: bool = True
     nbr_ticks: int = 10
     figsize: float = 5.0
     aspect_ratio: int = 20
     font_size: int = 12
-    font: str = "STIXGeneral"
+    font: str = "Nunito"
     font_style: str = "bold"
     save_extension: str = ".tif"
     resolution: int = 150
@@ -209,6 +228,8 @@ def build_colorbar_figure(
 
     if preview_bg is None:
         preview_bg = "#1B1E24" if _is_light_color(spec.color) else "#FFFFFF"
+
+    _ensure_bundled_fonts_registered()
 
     rc_overrides = {
         "axes.linewidth": 2.0,

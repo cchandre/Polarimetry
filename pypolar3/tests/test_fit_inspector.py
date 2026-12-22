@@ -214,23 +214,130 @@ class TestLiveFitInspector(unittest.TestCase):
 
             # Single-click while locked unlocks and resumes live hover
             win._live_fit_last_click = None
+            win._live_fit_locked_at = 0.0
             win._on_live_inspector_click(single_click, fig.axes[0], fig.canvas)  # type: ignore[arg-type]
             self.assertFalse(win._live_fit_inspector.is_locked)
 
-            # Native dblclick=True also locks immediately
+            # Native dblclick=True also locks immediately and debounce prevents instant unlock
             win._live_fit_last_click = None
             double_click = SimpleNamespace(
                 inaxes=fig.axes[0], xdata=7.0, ydata=8.0, button=1, dblclick=True
             )
             win._on_live_inspector_click(double_click, fig.axes[0], fig.canvas)  # type: ignore[arg-type]
             self.assertTrue(win._live_fit_inspector.is_locked)
+            # Immediate stray press within debounce window does not unlock
+            win._on_live_inspector_click(single_click, fig.axes[0], fig.canvas)  # type: ignore[arg-type]
+            self.assertTrue(win._live_fit_inspector.is_locked)
 
-            # Closing inspector cleans up hooks, crosshairs, and unchecks toggle
+            # Native Qt MouseButtonDblClick event filter on canvas also locks directly
+            win._live_fit_inspector.lock_switch.setChecked(False)
+            win._live_fit_locked_at = 0.0
+            from PySide6.QtCore import QEvent, QPointF, Qt
+            from PySide6.QtGui import QMouseEvent
+
+            fig.canvas.draw()
+            x_px, y_px = fig.axes[0].transData.transform((8.0, 8.0))
+            dpr = float(getattr(fig.canvas, "device_pixel_ratio", 1.0) or 1.0)
+            qt_pos = QPointF(
+                x_px / dpr, (fig.bbox.height - y_px) / dpr
+            )
+            qt_dbl = QMouseEvent(
+                QEvent.Type.MouseButtonDblClick,
+                qt_pos,
+                qt_pos,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            self.assertEqual(len(win._live_fit_event_filters), 1)
+            _, ev_filter = win._live_fit_event_filters[0]
+            ev_filter.eventFilter(fig.canvas, qt_dbl)
+            self.assertTrue(win._live_fit_inspector.is_locked)
+            self.assertEqual(
+                (
+                    win._live_fit_inspector.current_data.x,  # type: ignore[union-attr]
+                    win._live_fit_inspector.current_data.y,  # type: ignore[union-attr]
+                ),
+                (8, 8),
+            )
+
+            # Hovering a NaN / masked pixel clears all curves into empty figures
+            win._live_fit_inspector.lock_switch.setChecked(False)
+            fake_nan_move = SimpleNamespace(inaxes=fig.axes[0], xdata=0.0, ydata=0.0)
+            win._on_live_inspector_motion(fake_nan_move, fig.axes[0], fig.canvas)  # type: ignore[arg-type]
+            self.assertIsNone(win._live_fit_inspector.current_data)
+            self.assertFalse(win._live_fit_inspector.pop_out_btn.isEnabled())
+            for line in (
+                win._live_fit_inspector._line_meas,
+                win._live_fit_inspector._line_fit,
+                win._live_fit_inspector._line_res,
+                win._live_fit_inspector._line_sig_hi,
+                win._live_fit_inspector._line_sig_lo,
+            ):
+                self.assertEqual(len(line.get_xdata()), 0)
+
+            # Valid hover repopulates; activating Zoom stops hover updates and hides crosshair
+            win._on_live_inspector_motion(fake_move, fig.axes[0], fig.canvas)  # type: ignore[arg-type]
+            self.assertIsNotNone(win._live_fit_inspector.current_data)
+            self.assertEqual(
+                (
+                    win._live_fit_inspector.current_data.x,  # type: ignore[union-attr]
+                    win._live_fit_inspector.current_data.y,  # type: ignore[union-attr]
+                ),
+                (7, 8),
+            )
+            tb = getattr(fig.canvas, "toolbar", None)
+            assert tb is not None
+            tb.zoom()
+            try:
+                fake_move_other = SimpleNamespace(
+                    inaxes=fig.axes[0], xdata=9.0, ydata=9.0
+                )
+                win._on_live_inspector_motion(
+                    fake_move_other, fig.axes[0], fig.canvas  # type: ignore[arg-type]
+                )
+                # Still on (7, 8), not updated to (9, 9), and crosshair hidden
+                self.assertEqual(
+                    (
+                        win._live_fit_inspector.current_data.x,  # type: ignore[union-attr]
+                        win._live_fit_inspector.current_data.y,  # type: ignore[union-attr]
+                    ),
+                    (7, 8),
+                )
+                self.assertFalse(vline.get_visible())
+                # Double-click while Zoom is active does not lock
+                win._on_live_inspector_click(double_click, fig.axes[0], fig.canvas)  # type: ignore[arg-type]
+                self.assertFalse(win._live_fit_inspector.is_locked)
+            finally:
+                tb.reset_mode()
+
+            # Closing inspector cleans up hooks, event filters, crosshairs, unchecks toggle, and refreshes status bar
+            self.assertIn("Live Fit Inspector", win.status_label.text())
             win.toggle_live_fit_inspector(False)
             app.processEvents()
             self.assertFalse(win.live_inspector_btn.isChecked())
             self.assertEqual(len(win._live_fit_cids), 0)
+            self.assertEqual(len(win._live_fit_event_filters), 0)
             self.assertEqual(len(win._live_fit_crosshairs), 0)
+            self.assertNotIn("Live Fit Inspector", win.status_label.text())
+            self.assertEqual(win.status_label.text(), win._default_status_message())
+
+            # Closing via window X (closeEvent -> closed signal) also refreshes status bar
+            win.toggle_live_fit_inspector(True)
+            app.processEvents()
+            self.assertIn("Live Fit Inspector", win.status_label.text())
+            assert win._live_fit_inspector is not None
+            win._live_fit_inspector.close()
+            app.processEvents()
+            self.assertNotIn("Live Fit Inspector", win.status_label.text())
+            self.assertEqual(win.status_label.text(), win._default_status_message())
+
+            # Transient status messages automatically revert to the default status
+            win._update_status_bar("Temporary notice", timeout_ms=25)
+            self.assertEqual(win.status_label.text(), "Temporary notice")
+            self.assertTrue(win._status_reset_timer.isActive())
+            win._status_reset_timer.timeout.emit()
+            self.assertEqual(win.status_label.text(), win._default_status_message())
 
             # Live Fit Inspector is enabled only for 1PF
             self.assertTrue(win.live_inspector_btn.isEnabled())
