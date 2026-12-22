@@ -41,7 +41,7 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: installer-macos
-          path: pypolar3/dist/PyPOLAR-*-macOS.dmg
+          path: pypolar3/dist/PyPOLAR-*-macOS-*.dmg
           if-no-files-found: error
 
   build-windows:
@@ -142,8 +142,8 @@ jobs:
         with:
           name: installer-linux
           path: |
-            pypolar3/dist/pypolar_*.deb
-            pypolar3/dist/PyPOLAR-*.AppImage
+            pypolar3/dist/PyPOLAR-*-Linux-*.deb
+            pypolar3/dist/PyPOLAR-*-Linux-*.AppImage
           if-no-files-found: error
 
   attach-to-release:

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -23,6 +24,11 @@ from pypolar.core.math_utils import (
     rotate_roi,
     scale_roi,
     translate_roi,
+)
+from pypolar.ui.widgets import (
+    IconRegistry,
+    _resolve_icon_registry,
+    apply_uniform_icon_spacing,
 )
 
 
@@ -110,16 +116,22 @@ class SpecifyROIDialog(QDialog):
         opts_row.addStretch(1)
         layout.addLayout(opts_row)
 
+        icons: IconRegistry = _resolve_icon_registry(parent)
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
         btn_row.addStretch(1)
         cancel_btn = QPushButton("Cancel", self)
+        cancel_btn.setIcon(icons.get("close", size=18))
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         cancel_btn.clicked.connect(self.reject)
         ok_btn = QPushButton("Create ROI", self)
-        ok_btn.setProperty("variant", "accent")
+        ok_btn.setIcon(icons.get("roi", size=18))
+        ok_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         ok_btn.clicked.connect(self.accept)
         btn_row.addWidget(cancel_btn)
         btn_row.addWidget(ok_btn)
         layout.addLayout(btn_row)
+        apply_uniform_icon_spacing(self)
 
     def build_roi_geometry(self) -> Tuple[np.ndarray, Tuple[float, float], float]:
         """Return ``(vertices, label_pos, angle_deg)`` matching the dialog values."""
@@ -174,16 +186,22 @@ class _LiveROITransformDialog(QDialog):
 
     def _finish_layout(self, ok_label: str = "OK") -> None:
         self._layout.addWidget(self.preview_check)
+        icons: IconRegistry = _resolve_icon_registry(self.parentWidget())
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
         btn_row.addStretch(1)
         cancel_btn = QPushButton("Cancel", self)
+        cancel_btn.setIcon(icons.get("close", size=18))
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         cancel_btn.clicked.connect(self.reject)
         ok_btn = QPushButton(ok_label, self)
-        ok_btn.setProperty("variant", "accent")
+        ok_btn.setIcon(icons.get("check_circle", size=18))
+        ok_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         ok_btn.clicked.connect(self.accept)
         btn_row.addWidget(cancel_btn)
         btn_row.addWidget(ok_btn)
         self._layout.addLayout(btn_row)
+        apply_uniform_icon_spacing(self)
 
     def _restore_snapshots(self) -> None:
         for roi, (verts, label, angle) in zip(self._rois, self._snapshots):

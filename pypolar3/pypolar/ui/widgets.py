@@ -627,6 +627,88 @@ class CardFrame(QFrame):
         outer.addLayout(self.body_layout)
 
 
+class SidebarToggleWedge(QPushButton):
+    """Slim rounded-right wedge handle for collapsing and reopening the left sidebar."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._sidebar_open: bool = True
+        self._hovered: bool = False
+        self.setObjectName("SidebarToggleWedge")
+        self.setFixedSize(14, 56)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    @property
+    def sidebar_open(self) -> bool:
+        return self._sidebar_open
+
+    def set_sidebar_open(self, is_open: bool) -> None:
+        self._sidebar_open = bool(is_open)
+        self.update()
+
+    def enterEvent(self, event: Any) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: Any) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event: Any) -> None:
+        p = get_palette()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        w = float(self.width())
+        h = float(self.height())
+        r = 6.0
+
+        # Flat left edge flush with sidebar/window border, softly rounded right edge
+        path = QPainterPath()
+        path.moveTo(0.0, 0.5)
+        path.lineTo(w - r - 0.5, 0.5)
+        path.quadTo(w - 0.5, 0.5, w - 0.5, r + 0.5)
+        path.lineTo(w - 0.5, h - r - 0.5)
+        path.quadTo(w - 0.5, h - 0.5, w - r - 0.5, h - 0.5)
+        path.lineTo(0.0, h - 0.5)
+        path.closeSubpath()
+
+        fill_color = QColor(p.bg_hover if self._hovered else p.bg_card)
+        border_color = QColor(p.orange[0] if self._hovered else p.border_color)
+        painter.setBrush(fill_color)
+        painter.setPen(QPen(border_color, 1.0))
+        painter.drawPath(path)
+
+        # Draw crisp directional triangle wedge (points left to collapse, right to expand)
+        cy = h / 2.0
+        cx = w / 2.0
+        half_h = 4.6
+        half_w = 2.8
+        if self._sidebar_open:
+            tri = QPolygonF(
+                [
+                    QPointF(cx - half_w, cy),
+                    QPointF(cx + half_w, cy - half_h),
+                    QPointF(cx + half_w, cy + half_h),
+                ]
+            )
+        else:
+            tri = QPolygonF(
+                [
+                    QPointF(cx + half_w, cy),
+                    QPointF(cx - half_w, cy - half_h),
+                    QPointF(cx - half_w, cy + half_h),
+                ]
+            )
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(p.orange[1] if self._hovered else p.orange[0]))
+        painter.drawPolygon(tri)
+        painter.end()
+
+
 class IconToolButton(QPushButton):
     """Compact square icon button for vertical tool rails and compact toolbars."""
 
@@ -882,8 +964,42 @@ class IntensityHistogramWidget(QWidget):
         painter.end()
 
 
+_SHARED_ICON_REGISTRY: Optional[IconRegistry] = None
+
+
+def _resolve_icon_registry(parent: Optional[QWidget] = None) -> IconRegistry:
+    """Return an :class:`IconRegistry` from ``parent`` if available, else a shared instance."""
+    for candidate in (
+        parent,
+        getattr(parent, "app", None),
+        parent.window() if isinstance(parent, QWidget) else None,
+    ):
+        for attr in ("icons", "_icons"):
+            reg = getattr(candidate, attr, None)
+            if isinstance(reg, IconRegistry):
+                return reg
+    global _SHARED_ICON_REGISTRY
+    if _SHARED_ICON_REGISTRY is None:
+        _SHARED_ICON_REGISTRY = IconRegistry()
+    return _SHARED_ICON_REGISTRY
+
+
 class ActionPromptDialog(QDialog):
     """Styled action dialog supporting an icon, message, and arbitrary action buttons."""
+
+    _DEFAULT_BUTTON_ICON_MAP: Dict[str, str] = {
+        "OK": "check_circle",
+        "Cancel": "close",
+        "Close": "close",
+        "Later": "close",
+        "Download": "download",
+        "Open Releases": "open_in_new",
+        "Delete": "delete",
+        "Validate": "check_circle",
+        "Save": "save",
+        "Perform": "play",
+        "Load": "download_file",
+    }
 
     def __init__(
         self,
@@ -932,22 +1048,30 @@ class ActionPromptDialog(QDialog):
         btn_row.addStretch(1)
         disabled_set = set(disabled_labels)
         icons_map = button_icons or {}
+        registry = _resolve_icon_registry(parent)
+        any_icon = False
         for idx, label in enumerate(button_labels):
             btn = QPushButton(label, self)
             btn.setMinimumWidth(90)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             if label in icons_map:
                 btn.setIcon(icons_map[label])
+                any_icon = True
+            else:
+                default_stem = self._DEFAULT_BUTTON_ICON_MAP.get(label)
+                if default_stem:
+                    btn.setIcon(registry.get(default_stem, size=18))
+                    any_icon = True
             if label in disabled_set:
                 btn.setEnabled(False)
-            if primary_label is not None and label == primary_label:
+            if primary_label is not None and label == primary_label and label != "OK":
                 btn.setProperty("variant", "accent")
-            elif primary_label is None and idx == 0 and label != "Cancel":
+            elif primary_label is None and idx == 0 and label not in ("OK", "Cancel"):
                 btn.setProperty("variant", "accent")
             btn.clicked.connect(lambda _checked=False, lbl=label: self._choose(lbl))
             btn_row.addWidget(btn)
         layout.addLayout(btn_row)
-        if icons_map:
+        if any_icon:
             apply_uniform_icon_spacing(self)
 
     def _choose(self, label: str) -> None:

@@ -71,6 +71,8 @@ APP_DIR: Path = Path.home() / ".pypolar"
 # External links & contacts
 URL_GITHUB: str = "https://github.com/cchandre/Polarimetry"
 URL_WIKI: str = f"{URL_GITHUB}/wiki"
+URL_CITE: str = f"{URL_WIKI}/cite-pypolar"
+URL_PUBLICATIONS: str = f"{URL_WIKI}/Publications"
 URL_RELEASES_API: str = (
     "https://api.github.com/repos/cchandre/Polarimetry/releases/latest"
 )

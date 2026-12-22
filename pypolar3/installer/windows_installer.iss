@@ -1,4 +1,4 @@
-; Inno Setup script for building PyPOLAR_installer.exe on Windows.
+; Inno Setup script for building PyPOLAR-<version>-Windows-Setup.exe on Windows.
 ; Prerequisites: run `python installer/build_app.py` on Windows to generate dist\PyPOLAR\
 ; Then compile this script with Inno Setup 6 (`iscc installer\windows_installer.iss`).
 

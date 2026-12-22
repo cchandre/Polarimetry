@@ -15,9 +15,9 @@
 ### 🚀 Getting Started (v3.0.0)
 
 **Desktop Installers (no Python required):** Download the standalone installer for your OS from [GitHub Releases](https://github.com/cchandre/Polarimetry/releases):
-* **macOS:** `PyPOLAR-3.0.0-macOS.dmg` (drag `PyPOLAR.app` to Applications)
+* **macOS:** `PyPOLAR-3.0.0-macOS-Silicon.dmg` (Apple Silicon) or `PyPOLAR-3.0.0-macOS-Intel.dmg` (Intel) — drag `PyPOLAR.app` to Applications
 * **Windows:** `PyPOLAR-3.0.0-Windows-Setup.exe` (or portable `PyPOLAR-3.0.0-Windows.zip`)
-* **Linux:** `PyPOLAR-3.0.0-x86_64.AppImage` or `pypolar_3.0.0_amd64.deb`
+* **Linux:** `PyPOLAR-3.0.0-Linux-x86_64.AppImage` or `PyPOLAR-3.0.0-Linux-amd64.deb`
 
 **Via PyPI (Python 3.9+):**
 ```bash

@@ -90,7 +90,7 @@ class CropManagerDialog(QDialog):
     def __init__(self, app: Any, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent or app)
         self.app = app
-        self.setWindowTitle("Crop Manager")
+        self.setWindowTitle("PyPOLAR Crop Manager")
         self.setMinimumWidth(620)
 
         layout = QVBoxLayout(self)

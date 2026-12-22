@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.metadata
 import logging
+import platform
 import shutil
 import subprocess
 import sys
 import webbrowser
 from pathlib import Path
-from typing import Any, Optional, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 from urllib.parse import quote
 
 import requests
@@ -38,6 +41,90 @@ FONT_VARIANTS = (
     "Nunito-Bold.ttf",
     "Nunito-Italic.ttf",
 )
+
+
+def _package_version(dist_name: str, module_name: Optional[str] = None) -> str:
+    """Return the installed version of ``dist_name`` (source or frozen build)."""
+    mod_name = module_name or dist_name
+    loaded = sys.modules.get(mod_name)
+    if loaded is not None:
+        ver = getattr(loaded, "__version__", None)
+        if ver:
+            return str(ver)
+    try:
+        return importlib.metadata.version(dist_name)
+    except importlib.metadata.PackageNotFoundError:
+        pass
+    try:
+        mod = importlib.import_module(mod_name)
+        ver = getattr(mod, "__version__", None)
+        if ver:
+            return str(ver)
+    except Exception:
+        pass
+    return "n/a"
+
+
+def collect_system_info() -> List[Tuple[str, str]]:
+    """Collect runtime OS, Python, GUI, and scientific library version pairs."""
+    sys_name = platform.system()
+    machine = platform.machine() or "unknown"
+    if sys_name == "Darwin":
+        mac_ver = platform.mac_ver()[0]
+        chip = "Apple Silicon" if machine.lower() in ("arm64", "aarch64") else "Intel"
+        os_str = (
+            f"macOS {mac_ver} ({chip}, {machine})"
+            if mac_ver
+            else f"macOS ({chip}, {machine})"
+        )
+    elif sys_name == "Windows":
+        os_str = f"Windows {platform.release()} ({machine})"
+    else:
+        os_str = f"{sys_name} {platform.release()} ({machine})"
+
+    pyside_ver = _package_version("PySide6")
+    try:
+        from PySide6.QtCore import qVersion
+
+        qt_ver = qVersion()
+    except Exception:
+        qt_ver = "n/a"
+    gui_str = f"PySide6 {pyside_ver} (Qt {qt_ver})"
+
+    dist_mode = "Standalone App" if getattr(sys, "frozen", False) else "Python Package"
+    return [
+        ("PyPOLAR", f"v{__version__} ({__version_date__})"),
+        ("Distribution", dist_mode),
+        ("Operating System", os_str),
+        ("Python", platform.python_version()),
+        ("GUI", gui_str),
+        ("NumPy", _package_version("numpy")),
+        ("SciPy", _package_version("scipy")),
+        ("OpenCV", _package_version("opencv-python", "cv2")),
+        ("Matplotlib", _package_version("matplotlib")),
+        ("scikit-image", _package_version("scikit-image", "skimage")),
+        ("tifffile", _package_version("tifffile")),
+    ]
+
+
+def format_system_info(entries: Optional[Sequence[Tuple[str, str]]] = None) -> str:
+    """Format :func:`collect_system_info` as a clean plain-text block for bug reports."""
+    rows = list(entries) if entries is not None else collect_system_info()
+    return "\n".join(f"{label}: {value}" for label, value in rows)
+
+
+def format_citation_text() -> str:
+    """Return the recommended Materials & Methods citation and reference for PyPOLAR."""
+    return (
+        "Materials & Methods:\n"
+        "Analysis and data representation, including color-coded stick representations "
+        "of the measured angles per pixel and histograms, were done with PyPOLAR "
+        f"(v{__version__}, RRID:SCR_024681; {URL_GITHUB}).\n\n"
+        "Reference:\n"
+        "Silva Martins, C., Iv, F., Suman, S. K., et al. "
+        "\"Genetically encoded reporters of actin filament organization in living cells "
+        "and tissues.\" Cell 188(9), 2540\u20132559 (2025)."
+    )
 
 
 def format_shortcut(sequence: str, *, platform_name: Optional[str] = None) -> str:
@@ -409,7 +496,7 @@ def show_update_dialog(parent: Any) -> None:
             button_labels=("Download", "Later"),
             title="Update Available",
             pixmap=pixmap,
-            primary_label="Download",
+            primary_label="",
         )
         if choice == "Download":
             open_web(f"{URL_GITHUB}/releases")
@@ -424,6 +511,7 @@ def show_update_dialog(parent: Any) -> None:
             button_labels=("Open Releases", "OK"),
             title="Check for Updates",
             pixmap=pixmap,
+            primary_label="",
         )
         if choice == "Open Releases":
             open_web(f"{URL_GITHUB}/releases")
@@ -487,11 +575,19 @@ def show_about_dialog(parent: Any) -> None:
     info.setAlignment(Qt.AlignmentFlag.AlignCenter)
     layout.addWidget(info)
 
+    from pypolar.ui.widgets import IconRegistry, apply_uniform_icon_spacing
+
+    icons = getattr(parent, "icons", None)
+    if not isinstance(icons, IconRegistry):
+        icons = IconRegistry()
+
     ok_btn = QPushButton("OK", dlg)
-    ok_btn.setProperty("variant", "accent")
-    ok_btn.setFixedWidth(100)
+    ok_btn.setIcon(icons.get("check_circle", size=18))
+    ok_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    ok_btn.setMinimumWidth(100)
     ok_btn.clicked.connect(dlg.accept)
     layout.addWidget(ok_btn, alignment=Qt.AlignmentFlag.AlignCenter)
+    apply_uniform_icon_spacing(dlg)
     dlg.exec()
 
 
@@ -615,6 +711,15 @@ def setup_menubar(window: Any) -> None:
     window._light_theme_action = act_light
 
     view_menu.addSeparator()
+    act_toggle_sidebar = view_menu.addAction("Show Left Panel")
+    act_toggle_sidebar.setCheckable(True)
+    act_toggle_sidebar.setChecked(True)
+    act_toggle_sidebar.setShortcut("Ctrl+B")
+    act_toggle_sidebar.triggered.connect(
+        lambda checked=False: window.toggle_sidebar(checked)
+    )
+    window._act_toggle_sidebar = act_toggle_sidebar
+
     act_toggle_theme = _add(view_menu, "Toggle Dark / Light Theme", "contrast")
     act_toggle_theme.setShortcut("Ctrl+Shift+T")
     act_toggle_theme.triggered.connect(lambda _c=False: window.toggle_theme_mode())

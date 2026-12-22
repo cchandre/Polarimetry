@@ -380,7 +380,7 @@ QMenu::separator {{
 }}
 
 /* Sidebar */
-QFrame#Sidebar {{
+QFrame#Sidebar, QFrame#MiniSidebar {{
     background-color: {p.bg_sidebar};
     border-right: 1px solid {p.border_color};
 }}
@@ -729,6 +729,31 @@ QPushButton[variant="tool-blue"]:hover {{
 QPushButton[variant="tool-blue"]:checked {{
     background-color: {p.blue[0]};
     border-color: {p.blue[1]};
+}}
+QPushButton[variant="tool-primary"] {{
+    background-color: {p.green[0]};
+    border: none;
+    border-radius: 7px;
+    padding: 0px;
+}}
+QPushButton[variant="tool-primary"]:hover {{
+    background-color: {p.green[1]};
+}}
+QPushButton[variant="tool-primary"]:disabled {{
+    background-color: {p.bg_card};
+}}
+QPushButton[variant="tool-danger"] {{
+    background-color: transparent;
+    border: 1px solid {p.red[0]};
+    border-radius: 7px;
+    padding: 0px;
+}}
+QPushButton[variant="tool-danger"]:hover {{
+    background-color: {p.red[0]};
+}}
+QPushButton[variant="tool-danger"]:disabled {{
+    background-color: transparent;
+    border-color: {p.bg_input};
 }}
 
 QPushButton[variant="ghost"] {{

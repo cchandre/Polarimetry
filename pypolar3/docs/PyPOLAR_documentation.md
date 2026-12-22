@@ -8,9 +8,9 @@ PyPOLAR is a Python-based desktop and command-line application designed to analy
 ## Getting Started
 
 - **Desktop Installers (no Python required):** Download the standalone installer for your OS from the [Latest Release](https://github.com/cchandre/Polarimetry/releases):
-  - **macOS:** `PyPOLAR-3.0.0-macOS.dmg` — double-click to mount `PyPOLAR_installer`, drag `PyPOLAR.app` onto **Applications**, and eject the disk. Document icons (`.pyroi`, `.pyreg`, `.pyfig`) are registered automatically via `pyroi.icns`, `pyreg.icns`, and `pyfig.icns`.
+  - **macOS:** `PyPOLAR-3.0.0-macOS-Silicon.dmg` (Apple Silicon) or `PyPOLAR-3.0.0-macOS-Intel.dmg` (Intel) — double-click to mount `PyPOLAR_installer`, drag `PyPOLAR.app` onto **Applications**, and eject the disk. Document icons (`.pyroi`, `.pyreg`, `.pyfig`) are registered automatically via `pyroi.icns`, `pyreg.icns`, and `pyfig.icns`.
   - **Windows:** `PyPOLAR-3.0.0-Windows-Setup.exe` (or portable `PyPOLAR-3.0.0-Windows.zip`) — registers Start Menu/Desktop shortcuts and associates `.pyroi`, `.pyreg`, and `.pyfig` with `pyroi.ico`, `pyreg.ico`, and `pyfig.ico`.
-  - **Linux:** `PyPOLAR-3.0.0-x86_64.AppImage` (universal single-file app: `chmod +x` and run, no sudo) or `pypolar_3.0.0_amd64.deb` (Debian/Ubuntu/Mint native installer: `sudo apt install ./pypolar_3.0.0_amd64.deb`).
+  - **Linux:** `PyPOLAR-3.0.0-Linux-x86_64.AppImage` (universal single-file app: `chmod +x` and run, no sudo) or `PyPOLAR-3.0.0-Linux-amd64.deb` (Debian/Ubuntu/Mint native installer: `sudo apt install ./PyPOLAR-3.0.0-Linux-amd64.deb`).
 - **Via PyPI:** Install on any OS (Windows, macOS, Linux) with `pip install Polarimetry`. See [Install and Run PyPOLAR with PyPI](#install-and-run-pypolar-with-pypi) for details.
 - **Website:** [fresnel.fr/polarimetry](https://www.fresnel.fr/polarimetry)
 - **Source Code:** [github.com/cchandre/Polarimetry](https://github.com/cchandre/Polarimetry)
@@ -471,16 +471,16 @@ Key CLI flags: `--batch PATH [PATH ...]`, `--parameters FILE.json`, `--dump-para
 
 ### Desktop Installers (No Python Required)
 
-- **macOS:** Open `PyPOLAR-3.0.0-macOS.dmg`, drag `PyPOLAR.app` onto **Applications**, and eject `PyPOLAR_installer`.
+- **macOS:** Open `PyPOLAR-3.0.0-macOS-Silicon.dmg` (Apple Silicon) or `PyPOLAR-3.0.0-macOS-Intel.dmg` (Intel), drag `PyPOLAR.app` onto **Applications**, and eject `PyPOLAR_installer`.
 - **Windows:** Run `PyPOLAR-3.0.0-Windows-Setup.exe` (or extract `PyPOLAR-3.0.0-Windows.zip` and run `PyPOLAR\PyPOLAR.exe`).
 - **Linux (AppImage — any distro):**
   ```bash
-  chmod +x PyPOLAR-3.0.0-x86_64.AppImage
-  ./PyPOLAR-3.0.0-x86_64.AppImage
+  chmod +x PyPOLAR-3.0.0-Linux-x86_64.AppImage
+  ./PyPOLAR-3.0.0-Linux-x86_64.AppImage
   ```
 - **Linux (`.deb` — Ubuntu / Debian / Mint):**
   ```bash
-  sudo apt install ./pypolar_3.0.0_amd64.deb
+  sudo apt install ./PyPOLAR-3.0.0-Linux-amd64.deb
   pypolar
   ```
 
@@ -524,7 +524,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[build]"
 python installer/build_app.py --check
-python installer/build_app.py --dmg         # builds dist/PyPOLAR.app + dist/PyPOLAR-3.0.0-macOS.dmg
+python installer/build_app.py --dmg         # builds dist/PyPOLAR.app + dist/PyPOLAR-3.0.0-macOS-Silicon.dmg (or -Intel.dmg)
 # python installer/build_app.py --dmg-only  # repackage .dmg only from existing dist/PyPOLAR.app
 ```
 

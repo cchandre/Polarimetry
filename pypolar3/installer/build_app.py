@@ -715,14 +715,61 @@ def _detach_dmg(device: str, mount_point: Path) -> None:
     time.sleep(1.0)
 
 
+def macos_arch_label(
+    app_path: Optional[Path] = None,
+    *,
+    machine: Optional[str] = None,
+) -> str:
+    """Return ``'Silicon'``, ``'Intel'``, or ``'Universal'`` for a macOS bundle/host."""
+    if machine is None and app_path is not None and sys.platform == "darwin":
+        lipo_bin = shutil.which("lipo")
+        exe_path = Path(app_path) / "Contents" / "MacOS" / "PyPOLAR"
+        if lipo_bin and exe_path.is_file():
+            res = subprocess.run(
+                [lipo_bin, "-archs", str(exe_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0:
+                archs = set(res.stdout.strip().split())
+                if {"arm64", "x86_64"} <= archs:
+                    return "Universal"
+                if "arm64" in archs:
+                    return "Silicon"
+                if "x86_64" in archs:
+                    return "Intel"
+
+    raw = (machine if machine is not None else platform.machine()).strip().lower()
+    if raw in ("arm64", "aarch64", "silicon", "apple-silicon"):
+        return "Silicon"
+    if raw in ("x86_64", "amd64", "i386", "x64", "intel"):
+        return "Intel"
+    if raw in ("universal", "universal2"):
+        return "Universal"
+    return raw or "Intel"
+
+
+def macos_dmg_filename(
+    version: str,
+    app_path: Optional[Path] = None,
+    *,
+    machine: Optional[str] = None,
+) -> str:
+    """Return the macOS DMG filename including OS and architecture (Silicon/Intel)."""
+    arch_label = macos_arch_label(app_path, machine=machine)
+    return f"PyPOLAR-{version}-macOS-{arch_label}.dmg"
+
+
 def create_macos_dmg(
     app_path: Path,
     version: str,
     *,
     pkg_dir: Path = PKG_DIR,
+    arch: Optional[str] = None,
 ) -> Path:
     """Package ``dist/PyPOLAR.app`` into a styled drag-to-Applications macOS ``.dmg``."""
-    dmg_path = DIST_DIR / f"PyPOLAR-{version}-macOS.dmg"
+    dmg_path = DIST_DIR / macos_dmg_filename(version, app_path, machine=arch)
     if dmg_path.exists():
         dmg_path.unlink()
 
@@ -911,14 +958,44 @@ def _linux_mime_xml(ext: str, mime: str, comment: str) -> str:
     )
 
 
-def _linux_arch_tags() -> Tuple[str, str]:
-    """Return ``(appimage_arch, deb_arch)`` for the current host machine."""
-    machine = platform.machine().lower()
-    if machine in ("x86_64", "amd64"):
+def _linux_arch_tags(machine: Optional[str] = None) -> Tuple[str, str]:
+    """Return ``(appimage_arch, deb_arch)`` for the given or current host machine."""
+    raw = (machine if machine is not None else platform.machine()).strip().lower()
+    if raw in ("x86_64", "amd64"):
         return "x86_64", "amd64"
-    if machine in ("aarch64", "arm64"):
+    if raw in ("aarch64", "arm64"):
         return "aarch64", "arm64"
-    return machine or "x86_64", machine or "amd64"
+    return raw or "x86_64", raw or "amd64"
+
+
+def linux_appimage_filename(version: str, *, machine: Optional[str] = None) -> str:
+    """Return the Linux AppImage filename including OS and architecture."""
+    appimage_arch, _ = _linux_arch_tags(machine)
+    return f"PyPOLAR-{version}-Linux-{appimage_arch}.AppImage"
+
+
+def linux_deb_filename(version: str, *, machine: Optional[str] = None) -> str:
+    """Return the Linux Debian installer filename including OS and architecture."""
+    _, deb_arch = _linux_arch_tags(machine)
+    return f"PyPOLAR-{version}-Linux-{deb_arch}.deb"
+
+
+def zip_archive_stem(
+    version: str,
+    target_dir: Optional[Path] = None,
+    *,
+    platform_name: Optional[str] = None,
+    machine: Optional[str] = None,
+) -> str:
+    """Return the portable ZIP archive stem including OS (and architecture on macOS/Linux)."""
+    plat = platform_name if platform_name is not None else sys.platform
+    if plat.startswith("win"):
+        return f"PyPOLAR-{version}-Windows"
+    if plat == "darwin":
+        arch_label = macos_arch_label(target_dir, machine=machine)
+        return f"PyPOLAR-{version}-macOS-{arch_label}"
+    appimage_arch, _ = _linux_arch_tags(machine)
+    return f"PyPOLAR-{version}-Linux-{appimage_arch}"
 
 
 def stage_linux_appdir(
@@ -994,7 +1071,7 @@ def create_linux_appimage(
             "Download it from https://github.com/AppImage/appimagetool/releases"
         )
     appimage_arch, _ = _linux_arch_tags()
-    out_path = DIST_DIR / f"PyPOLAR-{version}-{appimage_arch}.AppImage"
+    out_path = DIST_DIR / linux_appimage_filename(version)
     if out_path.exists():
         out_path.unlink()
 
@@ -1123,7 +1200,7 @@ def create_linux_deb(
             "dpkg-deb not found on PATH. Run on Debian/Ubuntu to build a .deb package."
         )
     _, deb_arch = _linux_arch_tags()
-    out_path = DIST_DIR / f"pypolar_{version}_{deb_arch}.deb"
+    out_path = DIST_DIR / linux_deb_filename(version)
     if out_path.exists():
         out_path.unlink()
 
@@ -1142,14 +1219,16 @@ def create_linux_deb(
     return out_path
 
 
-def create_zip_archive(target_dir: Path, version: str) -> Path:
+def create_zip_archive(
+    target_dir: Path,
+    version: str,
+    *,
+    arch: Optional[str] = None,
+) -> Path:
     """Create a distributable ``.zip`` archive of the built bundle directory."""
-    platform_tag = (
-        "Windows"
-        if sys.platform.startswith("win")
-        else ("macOS" if sys.platform == "darwin" else "Linux")
+    archive_base = DIST_DIR / zip_archive_stem(
+        version, target_dir, machine=arch
     )
-    archive_base = DIST_DIR / f"PyPOLAR-{version}-{platform_tag}"
     out = shutil.make_archive(
         str(archive_base),
         "zip",

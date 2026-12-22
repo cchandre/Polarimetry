@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QMainWindow,
-    QMessageBox,
     QPushButton,
     QScrollArea,
     QStackedWidget,
@@ -31,7 +30,7 @@ from PySide6.QtWidgets import (
 from pypolar.core.analysis import format_summary_tsv
 from pypolar.plotting.toolbar import PyPOLARCanvasWidget
 from pypolar.ui.platform_integration import format_shortcut
-from pypolar.ui.widgets import IconRegistry, IconToolButton
+from pypolar.ui.widgets import IconRegistry, IconToolButton, prompt_action
 
 
 def _is_numeric_cell(val: Any) -> bool:
@@ -285,10 +284,12 @@ class SummaryTableWidget(QWidget):
                 writer.writerows(self._rows)
             self.status_message.emit(f"Exported summary table to {out.name}")
         except OSError as exc:
-            QMessageBox.critical(
+            prompt_action(
                 self,
-                "Export CSV Failed",
                 f"Could not save summary statistics to {out}:\n{exc}",
+                ("OK",),
+                title="Export CSV Failed",
+                pixmap=self._icons.pixmap("blur_circular", size=32),
             )
 
 

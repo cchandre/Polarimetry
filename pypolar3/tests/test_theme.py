@@ -193,6 +193,149 @@ class TestTheme(unittest.TestCase):
             toolbar.deleteLater()
             canvas.deleteLater()
 
+    def test_ok_buttons_use_standard_icon_and_text_format(self) -> None:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import numpy as np
+        from PySide6.QtWidgets import QApplication, QPushButton
+
+        from pypolar.ui.roi_dialogs import RotateROIDialog
+        from pypolar.ui.widgets import ActionPromptDialog
+
+        QApplication.instance() or QApplication([])
+
+        # 1. ActionPromptDialog OK button has an icon and standard (non-accent) style
+        prompt_dlg = ActionPromptDialog("Test message", ("OK",), title="Info")
+        try:
+            ok_btns = [
+                b for b in prompt_dlg.findChildren(QPushButton) if b.text() == "OK"
+            ]
+            self.assertEqual(len(ok_btns), 1)
+            self.assertFalse(ok_btns[0].icon().isNull())
+            self.assertNotEqual(ok_btns[0].property("variant"), "accent")
+        finally:
+            prompt_dlg.close()
+
+        # 2. ROI transform dialogs (Rotate/Translate/Scale/Enlarge) OK & Cancel buttons have icons & standard style
+        dummy_roi = {
+            "indx": 1,
+            "label": (5.0, 5.0),
+            "vertices": np.array([[0.0, 10.0, 10.0, 0.0], [0.0, 0.0, 10.0, 10.0]]),
+            "angle": 0.0,
+        }
+        rot_dlg = RotateROIDialog([dummy_roi], image_size=(20, 20))
+        try:
+            for label in ("OK", "Cancel"):
+                btns = [
+                    b for b in rot_dlg.findChildren(QPushButton) if b.text() == label
+                ]
+                self.assertEqual(len(btns), 1)
+                self.assertFalse(btns[0].icon().isNull())
+                self.assertNotEqual(btns[0].property("variant"), "accent")
+        finally:
+            rot_dlg.close()
+
+    def test_sidebar_toggle_wedge_collapses_and_reopens_left_panel(self) -> None:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        from pypolar.ui.app import Polarimetry
+
+        app = QApplication.instance() or QApplication([])
+        win = Polarimetry()
+        try:
+            win.show()
+            app.processEvents()
+            self.assertFalse(win.sidebar.isHidden())
+            self.assertTrue(win.mini_sidebar.isHidden())
+            self.assertTrue(win.sidebar_toggle_btn.sidebar_open)
+            self.assertIn("Hide left panel", win.sidebar_toggle_btn.toolTip())
+
+            full_ys = (
+                win._sidebar_brand_btn.y(),
+                win._sidebar_roi_split.y(),
+                win._sidebar_roi_mgr_btn.y(),
+                win._sidebar_crop_mgr_btn.y(),
+                win.analysis_button.y(),
+                win._sidebar_close_figs_btn.y(),
+            )
+
+            # Click wedge to collapse left panel -> shows compact 6-icon mini rail aligned with full mode
+            win.sidebar_toggle_btn.click()
+            app.processEvents()
+            self.assertTrue(win.sidebar.isHidden())
+            self.assertFalse(win.mini_sidebar.isHidden())
+            self.assertFalse(win.sidebar_toggle_btn.sidebar_open)
+            self.assertFalse(win._act_toggle_sidebar.isChecked())
+            self.assertIn("Show left panel", win.sidebar_toggle_btn.toolTip())
+            mini_btns = (
+                win.mini_logo_btn,
+                win.mini_add_roi_btn,
+                win.mini_roi_mgr_btn,
+                win.mini_crop_mgr_btn,
+                win.mini_analysis_btn,
+                win.mini_close_figs_btn,
+            )
+            for mini_btn, expected_y in zip(mini_btns, full_ys):
+                self.assertFalse(mini_btn.icon().isNull())
+                self.assertLessEqual(
+                    abs(mini_btn.y() - expected_y),
+                    2,
+                    f"Mini sidebar button y={mini_btn.y()} did not align with full y={expected_y}",
+                )
+
+            # Click wedge again to reopen left panel -> hides mini rail
+            win.sidebar_toggle_btn.click()
+            self.assertFalse(win.sidebar.isHidden())
+            self.assertTrue(win.mini_sidebar.isHidden())
+            self.assertTrue(win.sidebar_toggle_btn.sidebar_open)
+            self.assertTrue(win._act_toggle_sidebar.isChecked())
+
+            # Card buttons have bounded maximum widths and do not stretch across the card
+            from PySide6.QtWidgets import QPushButton
+
+            from pypolar.ui.widgets import CardFrame
+
+            for card in win.findChildren(CardFrame):
+                for btn in card.findChildren(QPushButton):
+                    self.assertLessEqual(
+                        btn.maximumWidth(),
+                        260,
+                        f"Card button '{btn.text()}' lacks a bounded maximumWidth",
+                    )
+
+            # About tab uses CardFrames and includes Citation, Shortcuts, Formats & System Info
+            from pypolar.ui.platform_integration import (
+                collect_system_info,
+                format_citation_text,
+                format_system_info,
+            )
+
+            sys_info = dict(collect_system_info())
+            for expected_key in (
+                "PyPOLAR",
+                "Distribution",
+                "Operating System",
+                "Python",
+                "GUI",
+                "NumPy",
+                "SciPy",
+                "Matplotlib",
+            ):
+                self.assertIn(expected_key, sys_info)
+                self.assertTrue(sys_info[expected_key])
+            self.assertIn("PyPOLAR:", format_system_info())
+            self.assertIn("RRID:SCR_024681", format_citation_text())
+            self.assertTrue(hasattr(win, "copy_sysinfo_btn"))
+            self.assertFalse(win.copy_sysinfo_btn.icon().isNull())
+            self.assertTrue(hasattr(win, "copy_citation_btn"))
+            self.assertFalse(win.copy_citation_btn.icon().isNull())
+        finally:
+            win.close()
+
 
 if __name__ == "__main__":
     unittest.main()

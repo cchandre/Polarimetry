@@ -174,6 +174,10 @@ class TestPackaging(unittest.TestCase):
             "--deb --appimage",
             "windows_installer.iss",
             "gh release upload",
+            "PyPOLAR-*-macOS-*.dmg",
+            "PyPOLAR-*-Windows-Setup.exe",
+            "PyPOLAR-*-Linux-*.deb",
+            "PyPOLAR-*-Linux-*.AppImage",
         ):
             self.assertIn(token, wf_text)
 
@@ -450,6 +454,69 @@ class TestPackaging(unittest.TestCase):
         self.assertEqual(
             format_shortcut("Ctrl+Shift+W", platform_name="linux"), "Ctrl+Shift+W"
         )
+
+    def test_installer_filenames_specify_os_and_macos_architecture(self) -> None:
+        from installer.build_app import (
+            linux_appimage_filename,
+            linux_deb_filename,
+            macos_arch_label,
+            macos_dmg_filename,
+            zip_archive_stem,
+        )
+
+        # macOS DMG specifies OS + Silicon / Intel
+        self.assertEqual(macos_arch_label(machine="arm64"), "Silicon")
+        self.assertEqual(macos_arch_label(machine="aarch64"), "Silicon")
+        self.assertEqual(macos_arch_label(machine="x86_64"), "Intel")
+        self.assertEqual(macos_arch_label(machine="AMD64"), "Intel")
+        self.assertEqual(
+            macos_dmg_filename("3.0.0", machine="arm64"),
+            "PyPOLAR-3.0.0-macOS-Silicon.dmg",
+        )
+        self.assertEqual(
+            macos_dmg_filename("3.0.0", machine="x86_64"),
+            "PyPOLAR-3.0.0-macOS-Intel.dmg",
+        )
+
+        # Linux AppImage & DEB specify Linux + architecture
+        self.assertEqual(
+            linux_appimage_filename("3.0.0", machine="x86_64"),
+            "PyPOLAR-3.0.0-Linux-x86_64.AppImage",
+        )
+        self.assertEqual(
+            linux_appimage_filename("3.0.0", machine="aarch64"),
+            "PyPOLAR-3.0.0-Linux-aarch64.AppImage",
+        )
+        self.assertEqual(
+            linux_deb_filename("3.0.0", machine="x86_64"),
+            "PyPOLAR-3.0.0-Linux-amd64.deb",
+        )
+        self.assertEqual(
+            linux_deb_filename("3.0.0", machine="aarch64"),
+            "PyPOLAR-3.0.0-Linux-arm64.deb",
+        )
+
+        # Portable ZIP stems specify OS (and Silicon/Intel on macOS)
+        self.assertEqual(
+            zip_archive_stem("3.0.0", platform_name="darwin", machine="arm64"),
+            "PyPOLAR-3.0.0-macOS-Silicon",
+        )
+        self.assertEqual(
+            zip_archive_stem("3.0.0", platform_name="darwin", machine="x86_64"),
+            "PyPOLAR-3.0.0-macOS-Intel",
+        )
+        self.assertEqual(
+            zip_archive_stem("3.0.0", platform_name="win32"),
+            "PyPOLAR-3.0.0-Windows",
+        )
+        self.assertEqual(
+            zip_archive_stem("3.0.0", platform_name="linux", machine="x86_64"),
+            "PyPOLAR-3.0.0-Linux-x86_64",
+        )
+
+        # Windows Inno Setup output filename specifies Windows
+        iss_text = (SPEC_FILE.parent / "windows_installer.iss").read_text(encoding="utf-8")
+        self.assertIn("OutputBaseFilename=PyPOLAR-{#MyAppVersion}-Windows-Setup", iss_text)
 
 
 if __name__ == "__main__":

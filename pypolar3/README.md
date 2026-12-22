@@ -59,22 +59,22 @@ All asset paths are resolved centrally via `pypolar.config`.
 
 Download the installer for your OS from the [GitHub Releases](https://github.com/cchandre/Polarimetry/releases) page:
 
-- **macOS (`PyPOLAR-3.0.0-macOS.dmg`):**
-  1. Double-click `PyPOLAR-3.0.0-macOS.dmg` to mount `PyPOLAR_installer`.
+- **macOS (`PyPOLAR-3.0.0-macOS-Silicon.dmg` for Apple Silicon or `PyPOLAR-3.0.0-macOS-Intel.dmg` for Intel):**
+  1. Double-click the `.dmg` file to mount `PyPOLAR_installer`.
   2. Drag `PyPOLAR.app` onto the **Applications** folder shortcut and eject `PyPOLAR_installer`.
   3. `.pyroi`, `.pyreg`, and `.pyfig` files automatically use `pyroi.icns`, `pyreg.icns`, and `pyfig.icns` via macOS LaunchServices.
 - **Windows (`PyPOLAR-3.0.0-Windows-Setup.exe` or portable `PyPOLAR-3.0.0-Windows.zip`):**
   - **Installer:** Run `PyPOLAR-3.0.0-Windows-Setup.exe` (installs Start Menu/Desktop shortcuts and associates `.pyroi`, `.pyreg`, and `.pyfig` with `pyroi.ico`, `pyreg.ico`, and `pyfig.ico`).
   - **Portable ZIP:** Extract `PyPOLAR-3.0.0-Windows.zip` and run `PyPOLAR\PyPOLAR.exe` (registers file icons for the current user automatically on first launch).
-- **Linux (`PyPOLAR-3.0.0-x86_64.AppImage` or `pypolar_3.0.0_amd64.deb`):**
+- **Linux (`PyPOLAR-3.0.0-Linux-x86_64.AppImage` or `PyPOLAR-3.0.0-Linux-amd64.deb`):**
   - **Universal AppImage (any distro, no sudo):**
     ```bash
-    chmod +x PyPOLAR-3.0.0-x86_64.AppImage
-    ./PyPOLAR-3.0.0-x86_64.AppImage
+    chmod +x PyPOLAR-3.0.0-Linux-x86_64.AppImage
+    ./PyPOLAR-3.0.0-Linux-x86_64.AppImage
     ```
   - **Debian / Ubuntu / Mint (`.deb` installer):**
     ```bash
-    sudo apt install ./pypolar_3.0.0_amd64.deb
+    sudo apt install ./PyPOLAR-3.0.0-Linux-amd64.deb
     pypolar
     ```
 
@@ -165,7 +165,7 @@ pip install -e ".[build]"
 # Validate assets (icons, fonts, diskcones, calibration, document .icns)
 python installer/build_app.py --check
 
-# Build dist/PyPOLAR.app + styled dist/PyPOLAR-3.0.0-macOS.dmg
+# Build dist/PyPOLAR.app + styled dist/PyPOLAR-3.0.0-macOS-Silicon.dmg (or -Intel.dmg)
 python installer/build_app.py --dmg
 
 # Repackage only the .dmg if dist/PyPOLAR.app is already built

@@ -58,8 +58,10 @@ from pypolar.config import (
     POLARIMETRY_METHODS,
     SIDEBAR_WIDTH,
     TOOL_RAIL_WIDTH,
+    URL_CITE,
     URL_FRESNEL,
     URL_GITHUB,
+    URL_PUBLICATIONS,
     URL_WIKI,
     __version__,
     __version_date__,
@@ -194,8 +196,11 @@ from pypolar.ui.dialogs import (
     RegistrationQualityDialog,
 )
 from pypolar.ui.platform_integration import (
+    collect_system_info,
     configure_windows_app_id,
+    format_citation_text,
     format_shortcut,
+    format_system_info,
     load_bundled_fonts,
     open_pdf_guide,
     open_web,
@@ -232,6 +237,7 @@ from pypolar.ui.widgets import (
     IconToolButton,
     IntensityHistogramWidget,
     SectionLabel,
+    SidebarToggleWedge,
     ToggleSwitch,
     apply_uniform_icon_spacing,
     prompt_action,
@@ -427,7 +433,27 @@ class Polarimetry(QMainWindow):
         root_layout.setSpacing(0)
 
         background = self._load_background_image()
-        root_layout.addWidget(self._build_sidebar())
+        self.sidebar = self._build_sidebar()
+        root_layout.addWidget(self.sidebar)
+
+        self.mini_sidebar = self._build_mini_sidebar()
+        self.mini_sidebar.setVisible(False)
+        root_layout.addWidget(self.mini_sidebar)
+
+        # Slim edge rail hosting the collapsible sidebar toggle wedge
+        wedge_rail = QWidget(central)
+        wedge_rail.setObjectName("SidebarWedgeRail")
+        wedge_rail.setFixedWidth(14)
+        wedge_layout = QVBoxLayout(wedge_rail)
+        wedge_layout.setContentsMargins(0, 0, 0, 0)
+        wedge_layout.setSpacing(0)
+        wedge_layout.addStretch(1)
+        self.sidebar_toggle_btn = SidebarToggleWedge(wedge_rail)
+        self.sidebar_toggle_btn.clicked.connect(lambda _c=False: self.toggle_sidebar())
+        wedge_layout.addWidget(self.sidebar_toggle_btn)
+        wedge_layout.addStretch(1)
+        self._update_sidebar_toggle_ui(True)
+        root_layout.addWidget(wedge_rail)
 
         self.tabs = QTabWidget(central)
         self.tabs.setDocumentMode(True)
@@ -581,6 +607,7 @@ class Polarimetry(QMainWindow):
 
         # Brand header
         brand_btn = QPushButton(sidebar)
+        self._sidebar_brand_btn = brand_btn
         brand_btn.setProperty("variant", "ghost")
         brand_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         brand_btn.setToolTip(
@@ -609,13 +636,14 @@ class Polarimetry(QMainWindow):
         layout.addWidget(brand_btn)
         layout.addSpacing(6)
 
-        def _add_section_divider() -> None:
+        def _add_section_divider() -> QFrame:
             layout.addSpacing(8)
             div = QFrame(sidebar)
             div.setObjectName("CardDivider")
             div.setFrameShape(QFrame.Shape.HLine)
             layout.addWidget(div)
             layout.addSpacing(2)
+            return div
 
         # Workflow section
         layout.addWidget(SectionLabel("Workflow", sidebar))
@@ -683,10 +711,11 @@ class Polarimetry(QMainWindow):
         layout.addWidget(self.option_combo)
 
         # Regions of interest section
-        _add_section_divider()
+        self._sidebar_div_roi = _add_section_divider()
         layout.addWidget(SectionLabel("Regions of interest", sidebar))
 
         roi_split = QFrame(sidebar)
+        self._sidebar_roi_split = roi_split
         roi_split.setObjectName("SplitButtonGroup")
         roi_split_layout = QHBoxLayout(roi_split)
         roi_split_layout.setContentsMargins(0, 0, 0, 0)
@@ -704,6 +733,7 @@ class Polarimetry(QMainWindow):
         self.add_roi_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self._update_add_roi_tooltip()
         self.add_roi_button.clicked.connect(self.add_roi_callback)
+        self.add_roi_button.toggled.connect(self._sync_mini_add_roi_state)
         roi_split_layout.addWidget(self.add_roi_button, stretch=1)
 
         split_divider = QFrame(roi_split)
@@ -803,6 +833,7 @@ class Polarimetry(QMainWindow):
         layout.addWidget(roi_split)
 
         roi_mgr_btn = QPushButton("ROI Manager", sidebar)
+        self._sidebar_roi_mgr_btn = roi_mgr_btn
         roi_mgr_btn.setIcon(self.icons.get("format_list", size=18))
         roi_mgr_btn.setIconSize(QSize(18, 18))
         roi_mgr_btn.setProperty("variant", "sidebar")
@@ -814,10 +845,11 @@ class Polarimetry(QMainWindow):
         layout.addWidget(roi_mgr_btn)
 
         # Figures section
-        _add_section_divider()
+        self._sidebar_div_figures = _add_section_divider()
         layout.addWidget(SectionLabel("Figures", sidebar))
 
         crop_mgr_btn = QPushButton("Crop Manager", sidebar)
+        self._sidebar_crop_mgr_btn = crop_mgr_btn
         crop_mgr_btn.setIcon(self.icons.get("crop", size=18))
         crop_mgr_btn.setIconSize(QSize(18, 18))
         crop_mgr_btn.setProperty("variant", "sidebar")
@@ -827,6 +859,7 @@ class Polarimetry(QMainWindow):
         )
         crop_mgr_btn.clicked.connect(self.crop_figures_callback)
         layout.addWidget(crop_mgr_btn)
+        self._sidebar_div_after_figures = _add_section_divider()
 
         layout.addStretch(1)
 
@@ -847,6 +880,7 @@ class Polarimetry(QMainWindow):
         layout.addWidget(self.analysis_button)
 
         close_figs_btn = QPushButton("Close Figures", sidebar)
+        self._sidebar_close_figs_btn = close_figs_btn
         close_figs_btn.setIcon(self.icons.get("close", color="#E3786C", size=18))
         close_figs_btn.setIconSize(QSize(18, 18))
         close_figs_btn.setProperty("variant", "danger")
@@ -858,6 +892,216 @@ class Polarimetry(QMainWindow):
         layout.addWidget(close_figs_btn)
 
         return sidebar
+
+    def _make_mini_gap_with_divider(
+        self, parent: QWidget, default_height: int
+    ) -> Tuple[QWidget, QFrame]:
+        """Create a transparent vertical spacer container holding an optional divider line."""
+        gap = QWidget(parent)
+        gap.setStyleSheet("background: transparent;")
+        gap.setFixedHeight(max(0, default_height))
+        div = QFrame(gap)
+        div.setObjectName("CardDivider")
+        div.setFrameShape(QFrame.Shape.HLine)
+        div.setFixedSize(36, 1)
+        return gap, div
+
+    def _build_mini_sidebar(self) -> QFrame:
+        """Compact single-column icon rail aligned vertically with the full left sidebar."""
+        rail = QFrame(self)
+        rail.setObjectName("MiniSidebar")
+        rail.setFixedWidth(68)
+
+        layout = QVBoxLayout(rail)
+        layout.setContentsMargins(0, 16, 0, 16)
+        layout.setSpacing(0)
+
+        # 1. PyPOLAR Logo (aligned with brand header)
+        self.mini_logo_btn = IconToolButton(
+            self.icons.get("blur_circular", color=ORANGE[0], size=28),
+            tooltip=f"PyPOLAR v{self.__version__} — click to open About tab",
+            parent=rail,
+            variant="ghost-icon",
+            size=44,
+        )
+        self.mini_logo_btn.setIconSize(QSize(28, 28))
+        self.mini_logo_btn.clicked.connect(self.toggle_about_tab)
+        layout.addWidget(self.mini_logo_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        # Gap matching Workflow section + Regions of interest header
+        self._mini_gap_workflow, self._mini_div_roi = self._make_mini_gap_with_divider(
+            rail, 252
+        )
+        layout.addWidget(self._mini_gap_workflow)
+
+        # 2. Add ROI
+        self.mini_add_roi_btn = IconToolButton(
+            self.icons.get("roi", size=18, active_color=TEXT_ON_ACCENT),
+            tooltip=self.add_roi_button.toolTip(),
+            parent=rail,
+            checkable=True,
+            variant="tool",
+            size=38,
+        )
+        self.mini_add_roi_btn.setFixedSize(42, 38)
+        self.mini_add_roi_btn.setIconSize(QSize(18, 18))
+        self.mini_add_roi_btn.clicked.connect(
+            lambda _c=False: self.add_roi_button.click()
+        )
+        layout.addWidget(
+            self.mini_add_roi_btn, alignment=Qt.AlignmentFlag.AlignHCenter
+        )
+
+        self._mini_gap_between_rois = QWidget(rail)
+        self._mini_gap_between_rois.setStyleSheet("background: transparent;")
+        self._mini_gap_between_rois.setFixedHeight(10)
+        layout.addWidget(self._mini_gap_between_rois)
+
+        # 3. ROI Manager
+        self.mini_roi_mgr_btn = IconToolButton(
+            self.icons.get("format_list", size=18),
+            tooltip=f"ROI Manager ({format_shortcut('Ctrl+M')})",
+            parent=rail,
+            variant="tool",
+            size=38,
+        )
+        self.mini_roi_mgr_btn.setFixedSize(42, 38)
+        self.mini_roi_mgr_btn.setIconSize(QSize(18, 18))
+        self.mini_roi_mgr_btn.clicked.connect(self.roimanager_callback)
+        layout.addWidget(
+            self.mini_roi_mgr_btn, alignment=Qt.AlignmentFlag.AlignHCenter
+        )
+
+        # Gap matching divider + Figures section header
+        self._mini_gap_figures, self._mini_div_figures = self._make_mini_gap_with_divider(
+            rail, 48
+        )
+        layout.addWidget(self._mini_gap_figures)
+
+        # 4. Crop Manager
+        self.mini_crop_mgr_btn = IconToolButton(
+            self.icons.get("crop", size=18),
+            tooltip="Crop Manager — crop, resize, reset, or create ROIs from figures",
+            parent=rail,
+            variant="tool",
+            size=38,
+        )
+        self.mini_crop_mgr_btn.setFixedSize(42, 38)
+        self.mini_crop_mgr_btn.setIconSize(QSize(18, 18))
+        self.mini_crop_mgr_btn.clicked.connect(self.crop_figures_callback)
+        layout.addWidget(
+            self.mini_crop_mgr_btn, alignment=Qt.AlignmentFlag.AlignHCenter
+        )
+
+        # Divider below Crop Manager (end of Figures section)
+        self._mini_gap_after_crop, self._mini_div_after_figures = (
+            self._make_mini_gap_with_divider(rail, 20)
+        )
+        self._mini_div_after_figures.move(16, 18)
+        layout.addWidget(self._mini_gap_after_crop)
+
+        layout.addStretch(1)
+
+        # 5. Run Analysis (aligned with full Run Analysis button at bottom)
+        self.mini_analysis_btn = IconToolButton(
+            self.icons.get("play", color="#FFFFFF", size=18),
+            tooltip=f"Run Analysis ({format_shortcut('Ctrl+R')})",
+            parent=rail,
+            variant="tool-primary",
+            size=40,
+        )
+        self.mini_analysis_btn.setFixedSize(42, 40)
+        self.mini_analysis_btn.setIconSize(QSize(18, 18))
+        self.mini_analysis_btn.clicked.connect(self.analysis_callback)
+        layout.addWidget(
+            self.mini_analysis_btn, alignment=Qt.AlignmentFlag.AlignHCenter
+        )
+
+        self._mini_gap_between_actions = QWidget(rail)
+        self._mini_gap_between_actions.setStyleSheet("background: transparent;")
+        self._mini_gap_between_actions.setFixedHeight(10)
+        layout.addWidget(self._mini_gap_between_actions)
+
+        # 6. Close Figures (aligned with full Close Figures button at bottom)
+        self.mini_close_figs_btn = IconToolButton(
+            self.icons.get("close", color="#E3786C", size=18),
+            tooltip=f"Close Figures ({format_shortcut('Ctrl+Shift+W')})",
+            parent=rail,
+            variant="tool-danger",
+            size=36,
+        )
+        self.mini_close_figs_btn.setFixedSize(42, 36)
+        self.mini_close_figs_btn.setIconSize(QSize(18, 18))
+        self.mini_close_figs_btn.clicked.connect(self.close_all_figures)
+        layout.addWidget(
+            self.mini_close_figs_btn, alignment=Qt.AlignmentFlag.AlignHCenter
+        )
+
+        return rail
+
+    def _sync_mini_sidebar_alignment(self) -> None:
+        """Match compact mini-sidebar icon y-positions and heights to the full sidebar."""
+        if not (hasattr(self, "sidebar") and hasattr(self, "mini_sidebar")):
+            return
+        sb_layout = self.sidebar.layout()
+        if sb_layout is not None:
+            sb_layout.activate()
+
+        brand = self._sidebar_brand_btn
+        roi_split = self._sidebar_roi_split
+        roi_mgr = self._sidebar_roi_mgr_btn
+        crop_mgr = self._sidebar_crop_mgr_btn
+        analysis = self.analysis_button
+        close_figs = self._sidebar_close_figs_btn
+
+        def _h(widget: QWidget, fallback: int) -> int:
+            h = widget.height()
+            if h <= 0:
+                h = widget.sizeHint().height()
+            return max(24, h or fallback)
+
+        brand_h = _h(brand, 44)
+        roi_h = _h(roi_split, 38)
+        roi_mgr_h = _h(roi_mgr, 38)
+        crop_h = _h(crop_mgr, 38)
+        analysis_h = _h(analysis, 40)
+        close_h = _h(close_figs, 36)
+
+        self.mini_logo_btn.setFixedSize(44, brand_h)
+        self.mini_add_roi_btn.setFixedSize(42, roi_h)
+        self.mini_roi_mgr_btn.setFixedSize(42, roi_mgr_h)
+        self.mini_crop_mgr_btn.setFixedSize(42, crop_h)
+        self.mini_analysis_btn.setFixedSize(42, analysis_h)
+        self.mini_close_figs_btn.setFixedSize(42, close_h)
+
+        # Only override spacer heights when full sidebar has been laid out with real y coords
+        if roi_split.y() > brand.y() + brand_h:
+            gap1 = max(0, roi_split.y() - (brand.y() + brand_h))
+            gap_rois = max(0, roi_mgr.y() - (roi_split.y() + roi_h))
+            gap2 = max(0, crop_mgr.y() - (roi_mgr.y() + roi_mgr_h))
+            gap_actions = max(0, close_figs.y() - (analysis.y() + analysis_h))
+
+            self._mini_gap_workflow.setFixedHeight(gap1)
+            self._mini_gap_between_rois.setFixedHeight(gap_rois)
+            self._mini_gap_figures.setFixedHeight(gap2)
+            self._mini_gap_between_actions.setFixedHeight(gap_actions)
+
+            div_x = (self.mini_sidebar.width() - self._mini_div_roi.width()) // 2
+            div1_y = max(0, min(gap1 - 1, self._sidebar_div_roi.y() - (brand.y() + brand_h)))
+            self._mini_div_roi.move(div_x, div1_y)
+
+            div2_y = max(0, min(gap2 - 1, self._sidebar_div_figures.y() - (roi_mgr.y() + roi_mgr_h)))
+            self._mini_div_figures.move(div_x, div2_y)
+
+            div3_y = max(0, self._sidebar_div_after_figures.y() - (crop_mgr.y() + crop_h))
+            self._mini_gap_after_crop.setFixedHeight(max(div3_y + 2, 18))
+            self._mini_div_after_figures.move(div_x, div3_y)
+
+    def _sync_mini_add_roi_state(self, checked: bool) -> None:
+        if hasattr(self, "mini_add_roi_btn"):
+            self.mini_add_roi_btn.blockSignals(True)
+            self.mini_add_roi_btn.setChecked(checked)
+            self.mini_add_roi_btn.blockSignals(False)
 
     def _build_intensity_tab(self, background: Optional[np.ndarray]) -> QWidget:
         tab = QWidget(self)
@@ -1474,8 +1718,11 @@ class Polarimetry(QMainWindow):
         tools_grid = QGridLayout()
         tools_grid.setHorizontalSpacing(8)
         tools_grid.setVerticalSpacing(8)
-        tools_grid.setColumnStretch(0, 1)
-        tools_grid.setColumnStretch(1, 1)
+        tools_grid.setColumnMinimumWidth(0, 184)
+        tools_grid.setColumnMinimumWidth(1, 184)
+        tools_grid.setColumnStretch(0, 0)
+        tools_grid.setColumnStretch(1, 0)
+        tools_grid.setColumnStretch(2, 1)
 
         self.live_inspector_btn = QPushButton("Live Fit Inspector")
         self.live_inspector_btn.setIcon(self.icons.get("live_fit", size=18))
@@ -1521,10 +1768,22 @@ class Polarimetry(QMainWindow):
         tools_divider.setObjectName("CardDivider")
         tools_divider.setFrameShape(QFrame.Shape.HLine)
 
+        for btn in (
+            self.live_inspector_btn,
+            merge_btn,
+            palette_btn,
+            save_preset_btn,
+            load_preset_btn,
+        ):
+            btn.setMaximumWidth(196)
+            btn.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+            )
+
         tools_grid.addWidget(self.live_inspector_btn, 0, 0)
         tools_grid.addWidget(merge_btn, 0, 1)
         tools_grid.addWidget(palette_btn, 1, 0)
-        tools_grid.addWidget(tools_divider, 2, 0, 1, 2)
+        tools_grid.addWidget(tools_divider, 2, 0, 1, 3)
         tools_grid.addWidget(save_preset_btn, 3, 0)
         tools_grid.addWidget(load_preset_btn, 3, 1)
         tools_card.body_layout.addLayout(tools_grid)
@@ -1597,9 +1856,15 @@ class Polarimetry(QMainWindow):
 
         self.polarization_button = QPushButton("Direction: Clockwise")
         self.polarization_button.setIcon(self.icons.get("clockwise", size=18))
+        self.polarization_button.setMaximumWidth(240)
+        self.polarization_button.setSizePolicy(
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
+        )
         self.polarization_button.setToolTip("Toggle incident polarization rotation direction")
         self.polarization_button.clicked.connect(self.change_polarization_direction)
-        polar_card.body_layout.addWidget(self.polarization_button)
+        polar_card.body_layout.addWidget(
+            self.polarization_button, alignment=Qt.AlignmentFlag.AlignHCenter
+        )
         polar_card.body_layout.addStretch(1)
         grid.addWidget(polar_card, 1, 0)
 
@@ -1723,6 +1988,10 @@ class Polarimetry(QMainWindow):
 
         pick_btn = QPushButton("Pick Center on Intensity Image")
         pick_btn.setIcon(self.icons.get("removal", size=18))
+        pick_btn.setMaximumWidth(250)
+        pick_btn.setSizePolicy(
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
+        )
         pick_btn.setToolTip(
             "Click then select a background region on the Intensity image"
         )
@@ -1733,7 +2002,9 @@ class Polarimetry(QMainWindow):
                 "click background",
             )
         )
-        rem_card.body_layout.addWidget(pick_btn)
+        rem_card.body_layout.addWidget(
+            pick_btn, alignment=Qt.AlignmentFlag.AlignHCenter
+        )
 
         self.intensity_removal_label = QLabel("Removed intensity value = 0")
         self.intensity_removal_label.setObjectName("MutedLabel")
@@ -1763,13 +2034,31 @@ class Polarimetry(QMainWindow):
         grid.setRowStretch(3, 1)
         return scroll
 
-    def _build_about_tab(self) -> QWidget:
-        tab = QWidget(self)
-        layout = QVBoxLayout(tab)
-        layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(16)
+    def _copy_system_info(self) -> None:
+        text = format_system_info(self._about_system_info)
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(text)
+        self._update_status_bar("Copied system information to clipboard")
 
+    def _copy_citation(self) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(format_citation_text())
+        self._update_status_bar("Copied PyPOLAR citation to clipboard")
+
+    def _build_about_tab(self) -> QWidget:
+        scroll, grid = self._build_scrollable_grid_tab()
+
+        # Row 0 (full width): Hero & Quick Links card
         hero = CardFrame(f"PyPOLAR  v{self.__version__}  ({self.__version_date__})")
+        tagline = QLabel(
+            "Polarization-resolved microscopy analysis (1PF, CARS, SRS, SHG, 2PF, 4POLAR 2D & 3D)."
+        )
+        tagline.setObjectName("MutedLabel")
+        tagline.setWordWrap(True)
+        hero.body_layout.addWidget(tagline)
+
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
         links = (
@@ -1787,33 +2076,238 @@ class Polarimetry(QMainWindow):
         for icon_key, label, handler in links:
             btn = QPushButton(label)
             btn.setIcon(self.icons.get(icon_key, size=18))
+            btn.setMaximumWidth(180)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(handler)
             btn_row.addWidget(btn)
         btn_row.addStretch(1)
         hero.body_layout.addLayout(btn_row)
-        layout.addWidget(hero)
+        grid.addWidget(hero, 0, 0, 1, 2)
 
-        credits_box = QPlainTextEdit(tab)
-        credits_box.setReadOnly(True)
-        credits_box.setPlainText(
+        # Row 1, Col 0: How to Cite PyPOLAR card
+        cite_card = CardFrame("How to Cite PyPOLAR")
+        rrid_lbl = QLabel("RRID: SCR_024681")
+        rrid_lbl.setStyleSheet(
+            f"color: {ORANGE[0]}; font-weight: 700; background: transparent;"
+        )
+        rrid_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        cite_card.body_layout.addWidget(rrid_lbl)
+
+        cite_methods_lbl = QLabel(
+            "Materials & Methods: \"Analysis and data representation, including "
+            "color-coded stick representations of the measured angles per pixel and "
+            "histograms, were done with PyPOLAR (RRID:SCR_024681; "
+            f"{URL_GITHUB}).\""
+        )
+        cite_methods_lbl.setWordWrap(True)
+        cite_methods_lbl.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        cite_card.body_layout.addWidget(cite_methods_lbl)
+
+        cite_ref_lbl = QLabel(
+            "Primary reference: Silva Martins, C., Iv, F., Suman, S. K., et al. "
+            "\"Genetically encoded reporters of actin filament organization in living "
+            "cells and tissues.\" Cell 188(9), 2540\u20132559 (2025)."
+        )
+        cite_ref_lbl.setObjectName("MutedLabel")
+        cite_ref_lbl.setWordWrap(True)
+        cite_ref_lbl.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        cite_card.body_layout.addWidget(cite_ref_lbl)
+
+        cite_card.body_layout.addStretch(1)
+        cite_btn_row = QHBoxLayout()
+        cite_btn_row.setSpacing(8)
+        self.copy_citation_btn = QPushButton("Copy Citation")
+        self.copy_citation_btn.setIcon(self.icons.get("copy_table", size=18))
+        self.copy_citation_btn.setMaximumWidth(170)
+        self.copy_citation_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.copy_citation_btn.setToolTip(
+            "Copy the recommended Materials & Methods citation and reference to clipboard"
+        )
+        self.copy_citation_btn.clicked.connect(self._copy_citation)
+        cite_btn_row.addWidget(self.copy_citation_btn)
+
+        cite_guide_btn = QPushButton("Citation Guide")
+        cite_guide_btn.setIcon(self.icons.get("open_in_new", size=18))
+        cite_guide_btn.setMaximumWidth(170)
+        cite_guide_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cite_guide_btn.setToolTip("Open the PyPOLAR Citation Guide on GitHub Wiki")
+        cite_guide_btn.clicked.connect(lambda _c=False: open_web(URL_CITE))
+        cite_btn_row.addWidget(cite_guide_btn)
+
+        pubs_btn = QPushButton("Publications")
+        pubs_btn.setIcon(self.icons.get("web", size=18))
+        pubs_btn.setMaximumWidth(160)
+        pubs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        pubs_btn.setToolTip("Browse publications using PyPOLAR")
+        pubs_btn.clicked.connect(lambda _c=False: open_web(URL_PUBLICATIONS))
+        cite_btn_row.addWidget(pubs_btn)
+        cite_btn_row.addStretch(1)
+        cite_card.body_layout.addLayout(cite_btn_row)
+        grid.addWidget(cite_card, 1, 0)
+
+        # Row 1, Col 1: System Information card (with Copy System Info button)
+        sys_card = CardFrame("System Information")
+        self._about_system_info = collect_system_info()
+        sys_form = QFormLayout()
+        sys_form.setSpacing(5)
+        sys_form.setLabelAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+        for key, value in self._about_system_info:
+            k_lbl = QLabel(f"{key}:")
+            k_lbl.setObjectName("MutedLabel")
+            v_lbl = QLabel(value)
+            v_lbl.setWordWrap(True)
+            v_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            sys_form.addRow(k_lbl, v_lbl)
+        sys_card.body_layout.addLayout(sys_form)
+
+        sys_card.body_layout.addStretch(1)
+        self.copy_sysinfo_btn = QPushButton("Copy System Info")
+        self.copy_sysinfo_btn.setIcon(self.icons.get("copy_table", size=18))
+        self.copy_sysinfo_btn.setMaximumWidth(190)
+        self.copy_sysinfo_btn.setSizePolicy(
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
+        )
+        self.copy_sysinfo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.copy_sysinfo_btn.setToolTip(
+            "Copy OS, Python, Qt, and scientific library versions to clipboard for bug reports"
+        )
+        self.copy_sysinfo_btn.clicked.connect(self._copy_system_info)
+        sys_card.body_layout.addWidget(
+            self.copy_sysinfo_btn, alignment=Qt.AlignmentFlag.AlignLeft
+        )
+        grid.addWidget(sys_card, 1, 1)
+
+        # Row 2, Col 0: Keyboard Shortcuts card (OS-adapted)
+        shortcuts_card = CardFrame("Keyboard Shortcuts")
+        shortcuts_form = QFormLayout()
+        shortcuts_form.setHorizontalSpacing(14)
+        shortcuts_form.setVerticalSpacing(6)
+        shortcuts_form.setLabelAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+        shortcut_rows = (
+            (
+                f"{format_shortcut('Ctrl+O')} / {format_shortcut('Ctrl+Shift+O')}",
+                "Open TIFF file / Open folder",
+            ),
+            (format_shortcut("Ctrl+R"), "Run Analysis"),
+            (format_shortcut("Ctrl+M"), "Open ROI Manager"),
+            (format_shortcut("Ctrl+I"), "Toggle Live Fit Inspector (1PF)"),
+            (
+                f"{format_shortcut('Ctrl+Z')} / {format_shortcut('Ctrl+Shift+Z')}",
+                "Undo / Redo ROI change",
+            ),
+            (format_shortcut("Ctrl+B"), "Show / Hide Left Panel"),
+            (format_shortcut("Ctrl+Shift+T"), "Toggle Dark / Light Theme"),
+            (format_shortcut("Ctrl+Shift+W"), "Close All Figures"),
+            ("\u2190 / \u2192", "Step through stack slices"),
+            ("Esc / Backspace", "Cancel ROI / Undo last polygon vertex"),
+        )
+        for keys_text, desc_text in shortcut_rows:
+            key_lbl = QLabel(keys_text)
+            key_lbl.setStyleSheet(
+                f"color: {ORANGE[0]}; font-weight: 700; background: transparent;"
+            )
+            desc_lbl = QLabel(desc_text)
+            desc_lbl.setWordWrap(True)
+            shortcuts_form.addRow(key_lbl, desc_lbl)
+        shortcuts_card.body_layout.addLayout(shortcuts_form)
+        shortcuts_card.body_layout.addStretch(1)
+        grid.addWidget(shortcuts_card, 2, 0)
+
+        # Row 2, Col 1: Supported File Formats & Drag-and-Drop card
+        formats_card = CardFrame("Supported File Formats")
+        formats_form = QFormLayout()
+        formats_form.setHorizontalSpacing(14)
+        formats_form.setVerticalSpacing(6)
+        formats_form.setLabelAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+        format_rows = (
+            ("TIFF Stacks:", ".tif, .tiff (8 / 16 / 32-bit; single file or folder)"),
+            ("ROIs:", ".pyroi, ImageJ / Fiji .roi and .zip ROI sets"),
+            ("Masks:", ".png binary segmentation masks (matching stack name)"),
+            ("4POLAR Reg.:", ".pyreg alignment files (plus whitelight TIFF)"),
+            ("Saved Figures:", ".pyfig interactive Matplotlib figures"),
+            ("Parameters:", ".json shareable analysis parameter files"),
+            ("Calibration:", ".mat (1PF disk cones) and .txt (4POLAR K-matrices)"),
+        )
+        for fmt_label, fmt_desc in format_rows:
+            k_lbl = QLabel(fmt_label)
+            k_lbl.setObjectName("MutedLabel")
+            v_lbl = QLabel(fmt_desc)
+            v_lbl.setWordWrap(True)
+            v_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            formats_form.addRow(k_lbl, v_lbl)
+        formats_card.body_layout.addLayout(formats_form)
+
+        dnd_tip = QLabel(
+            "Tip: Drag and drop TIFF files, folders, .pyfig, .pyroi / .roi / .zip, "
+            "or .pyreg files directly onto the workspace."
+        )
+        dnd_tip.setObjectName("MutedLabel")
+        dnd_tip.setWordWrap(True)
+        formats_card.body_layout.addWidget(dnd_tip)
+        formats_card.body_layout.addStretch(1)
+        grid.addWidget(formats_card, 2, 1)
+
+        # Row 3, Col 0: Developers & Credits card
+        dev_card = CardFrame("Developers & Credits")
+        origin_lbl = QLabel(
             "Based on code originally developed by Sophie Brasselet "
-            "(Institut Fresnel, CNRS).\n\n"
-            "Developers:\n"
-            f"\u2022 Cristel Chandre (Institut de Math\u00E9matiques de Marseille, CNRS): {CONTACT_EMAIL}\n"
-            "\u2022 Manos Mavrakis (Institut Fresnel, CNRS): manos.mavrakis@cnrs.fr\n"
-            "\u2022 Sophie Brasselet (Institut Fresnel, CNRS): sophie.brasselet@fresnel.fr\n\n"
-            "Technical Stack:\n"
+            "(Institut Fresnel, CNRS)."
+        )
+        origin_lbl.setWordWrap(True)
+        origin_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        dev_card.body_layout.addWidget(origin_lbl)
+
+        devs_lbl = QLabel(
+            f"\u2022 Cristel Chandre \u2014 Institut de Math\u00E9matiques de Marseille, CNRS ({CONTACT_EMAIL})\n"
+            "\u2022 Manos Mavrakis \u2014 Institut Fresnel, CNRS (manos.mavrakis@cnrs.fr)\n"
+            "\u2022 Sophie Brasselet \u2014 Institut Fresnel, CNRS (sophie.brasselet@fresnel.fr)"
+        )
+        devs_lbl.setWordWrap(True)
+        devs_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        dev_card.body_layout.addWidget(devs_lbl)
+        dev_card.body_layout.addStretch(1)
+        grid.addWidget(dev_card, 3, 0)
+
+        # Row 3, Col 1: License & Acknowledgments card
+        lic_card = CardFrame("License & Acknowledgments")
+        stack_lbl = QLabel(
             "Built with Python using PySide6 (Qt 6), NumPy, SciPy, OpenCV, scikit-image, "
             "Matplotlib, Pillow, tifffile, roifile, openpyxl, colorcet, joblib, "
             "requests, and packaging.\n"
-            "UI assets include Google Material Design icons and the Nunito typeface.\n\n"
-            "License:\n"
-            "BSD 2-Clause License\n"
-            "Copyright (c) 2021\u20132026, Cristel Chandre. All rights reserved."
+            "UI assets include Google Material Design icons and the Nunito typeface."
         )
-        layout.addWidget(credits_box, stretch=1)
-        return tab
+        stack_lbl.setObjectName("MutedLabel")
+        stack_lbl.setWordWrap(True)
+        stack_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lic_card.body_layout.addWidget(stack_lbl)
+
+        lic_divider = QFrame()
+        lic_divider.setObjectName("CardDivider")
+        lic_divider.setFrameShape(QFrame.Shape.HLine)
+        lic_card.body_layout.addWidget(lic_divider)
+
+        lic_lbl = QLabel(
+            "BSD 2-Clause License\n"
+            "Copyright \u00A9 2021\u20132026, Cristel Chandre. All rights reserved."
+        )
+        lic_lbl.setWordWrap(True)
+        lic_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lic_card.body_layout.addWidget(lic_lbl)
+        lic_card.body_layout.addStretch(1)
+        grid.addWidget(lic_card, 3, 1)
+
+        grid.setRowStretch(4, 1)
+        return scroll
 
     # ------------------------------------------------------------------
     # Startup, state helpers, and parameter builders
@@ -2026,7 +2520,38 @@ class Polarimetry(QMainWindow):
             )
         for sw in self.findChildren(ToggleSwitch):
             sw.update()
+        if hasattr(self, "sidebar_toggle_btn"):
+            self.sidebar_toggle_btn.update()
         self._refresh_status_hud()
+
+    def _update_sidebar_toggle_ui(self, is_open: bool) -> None:
+        shortcut = format_shortcut("Ctrl+B")
+        if hasattr(self, "sidebar_toggle_btn"):
+            self.sidebar_toggle_btn.set_sidebar_open(is_open)
+            self.sidebar_toggle_btn.setToolTip(
+                f"Hide left panel ({shortcut})"
+                if is_open
+                else f"Show left panel ({shortcut})"
+            )
+        if hasattr(self, "_act_toggle_sidebar"):
+            self._act_toggle_sidebar.blockSignals(True)
+            self._act_toggle_sidebar.setChecked(is_open)
+            self._act_toggle_sidebar.blockSignals(False)
+
+    def toggle_sidebar(self, visible: Optional[bool] = None) -> bool:
+        """Collapse or reopen the left workflow sidebar and return its new state."""
+        if not hasattr(self, "sidebar"):
+            return True
+        target = self.sidebar.isHidden() if visible is None else bool(visible)
+        if not target:
+            self._sync_mini_sidebar_alignment()
+        self.sidebar.setVisible(target)
+        if hasattr(self, "mini_sidebar"):
+            self.mini_sidebar.setVisible(not target)
+        self._update_sidebar_toggle_ui(target)
+        if hasattr(self, "_drop_overlay") and self._drop_overlay.isVisible():
+            self._show_drop_overlay()
+        return target
 
     def _make_rail_divider(self, parent: QWidget) -> QFrame:
         """Create a subtle centered 1 px horizontal divider for vertical tool rails."""
@@ -3672,7 +4197,6 @@ class Polarimetry(QMainWindow):
             ("OK",),
             title=title,
             pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=34),
-            primary_label="OK",
         )
 
     def perform_registration(self) -> None:
@@ -3864,6 +4388,8 @@ class Polarimetry(QMainWindow):
         self._reg_worker.finished.connect(self._reg_worker.deleteLater)
 
         self.analysis_button.setEnabled(False)
+        if hasattr(self, "mini_analysis_btn"):
+            self.mini_analysis_btn.setEnabled(False)
         self.batch_progress.setRange(0, 100)
         self.batch_progress.setValue(0)
         self.batch_progress.setVisible(True)
@@ -3875,6 +4401,8 @@ class Polarimetry(QMainWindow):
     def _on_registration_optimized(self, result: AlignmentResult) -> None:
         self._reg_worker = None
         self.analysis_button.setEnabled(True)
+        if hasattr(self, "mini_analysis_btn"):
+            self.mini_analysis_btn.setEnabled(True)
         self.batch_progress.setVisible(False)
         self.cancel_batch_button.setVisible(False)
         ims, beadstack, prev_metrics = self._reg_context
@@ -3898,6 +4426,8 @@ class Polarimetry(QMainWindow):
     def _on_registration_opt_failed(self, error_msg: str) -> None:
         self._reg_worker = None
         self.analysis_button.setEnabled(True)
+        if hasattr(self, "mini_analysis_btn"):
+            self.mini_analysis_btn.setEnabled(True)
         self.batch_progress.setVisible(False)
         self.cancel_batch_button.setVisible(False)
         self._update_status_bar(f"4POLAR optimization failed: {error_msg}")
@@ -3914,6 +4444,8 @@ class Polarimetry(QMainWindow):
     def _on_registration_opt_cancelled(self) -> None:
         self._reg_worker = None
         self.analysis_button.setEnabled(True)
+        if hasattr(self, "mini_analysis_btn"):
+            self.mini_analysis_btn.setEnabled(True)
         self.batch_progress.setVisible(False)
         self.cancel_batch_button.setVisible(False)
         self._update_status_bar("4POLAR registration optimization cancelled.")
@@ -4566,7 +5098,7 @@ class Polarimetry(QMainWindow):
     def _update_add_roi_tooltip(self) -> None:
         if not hasattr(self, "add_roi_button"):
             return
-        self.add_roi_button.setToolTip(
+        tip = (
             f"Draw a region of interest on Thresholding / Mask (Shape: {self.roi_shape}):\n"
             "\u2022 Polygon: left-click vertices, Backspace to undo, double-click to finish\n"
             "\u2022 Freeform: right-drag contour\n"
@@ -4574,6 +5106,9 @@ class Polarimetry(QMainWindow):
             "\u2022 Tip: Hover an ROI center to move it, or its top-right corner to rotate it\n"
             "\u2022 Esc: cancel"
         )
+        self.add_roi_button.setToolTip(tip)
+        if hasattr(self, "mini_add_roi_btn"):
+            self.mini_add_roi_btn.setToolTip(tip)
 
     def set_roi_shape(self, shape: str) -> None:
         """Select active ROI drawing shape and synchronize all shape menus."""
@@ -6885,6 +7420,12 @@ class Polarimetry(QMainWindow):
                 )
             )
             self.analysis_button.setText("Cancel Analysis")
+            if hasattr(self, "mini_analysis_btn"):
+                self.mini_analysis_btn.setProperty("variant", "tool-danger")
+                self.mini_analysis_btn.setIcon(
+                    self.icons.get("close", color="#E3786C", size=18)
+                )
+                self.mini_analysis_btn.setToolTip("Cancel Analysis")
             self.batch_progress.setRange(0, max(1, total))
             self.batch_progress.setValue(0)
             self.batch_progress.setVisible(True)
@@ -6902,10 +7443,22 @@ class Polarimetry(QMainWindow):
             )
             self.analysis_button.setText("Run Analysis")
             self.analysis_button.setEnabled(True)
+            if hasattr(self, "mini_analysis_btn"):
+                self.mini_analysis_btn.setProperty("variant", "tool-primary")
+                self.mini_analysis_btn.setIcon(
+                    self.icons.get("play", color="#FFFFFF", size=18)
+                )
+                self.mini_analysis_btn.setToolTip(
+                    f"Run Analysis ({format_shortcut('Ctrl+R')})"
+                )
+                self.mini_analysis_btn.setEnabled(True)
             self.batch_progress.setVisible(False)
             self.cancel_batch_button.setVisible(False)
         self.analysis_button.style().unpolish(self.analysis_button)
         self.analysis_button.style().polish(self.analysis_button)
+        if hasattr(self, "mini_analysis_btn"):
+            self.mini_analysis_btn.style().unpolish(self.mini_analysis_btn)
+            self.mini_analysis_btn.style().polish(self.mini_analysis_btn)
 
     def cancel_analysis(self) -> None:
         """Request cooperative cancellation of the active background analysis or optimization job."""
@@ -6914,6 +7467,9 @@ class Polarimetry(QMainWindow):
             self.cancel_batch_button.setEnabled(False)
             self.analysis_button.setEnabled(False)
             self.analysis_button.setText("Cancelling...")
+            if hasattr(self, "mini_analysis_btn"):
+                self.mini_analysis_btn.setEnabled(False)
+                self.mini_analysis_btn.setToolTip("Cancelling analysis...")
             self._update_status_bar("Cancelling analysis after current stack...")
         elif self._reg_worker is not None and self._reg_worker.isRunning():
             self._reg_worker.cancel()
