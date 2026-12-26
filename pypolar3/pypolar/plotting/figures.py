@@ -231,6 +231,57 @@ def fit_axes_to_image(ax: plt.Axes, width: int, height: int) -> None:
     ax.set_autoscale_on(False)
 
 
+def _compute_roi_label_placement(
+    vertices: np.ndarray,
+    img_width: float,
+    img_height: float,
+    *,
+    offset_pts: float = 2.5,
+) -> Tuple[Tuple[float, float], Tuple[float, float], str, str]:
+    """Compute ``((anchor_x, anchor_y), (dx_pt, dy_pt), ha, va)`` strictly outside an ROI.
+
+    Places the label just outside the ROI's outer boundary so it sits close to the
+    ROI while never touching or overlapping its outline at any image size or zoom.
+    """
+    pts = np.asarray(vertices, dtype=float)
+    if pts.ndim != 2 or pts.shape[0] == 0:
+        return (0.0, 0.0), (0.0, offset_pts), "center", "bottom"
+
+    xs = pts[:, 0]
+    ys = pts[:, 1]
+    xmin, xmax = float(np.min(xs)), float(np.max(xs))
+    ymin, ymax = float(np.min(ys)), float(np.max(ys))
+    h_span = max(1.0, ymax - ymin)
+    tol = max(1e-6, 0.01 * h_span)
+
+    def _horizontal_align(ax_x: float) -> str:
+        if img_width > 0:
+            if ax_x < 0.06 * img_width:
+                return "left"
+            if ax_x > 0.94 * img_width:
+                return "right"
+        return "center"
+
+    # Prefer just above the topmost boundary (in image coords, smaller y is higher)
+    if img_height <= 0 or ymin >= 0.08 * img_height:
+        top_xs = xs[ys <= ymin + tol]
+        anchor_x = float(np.mean(top_xs)) if top_xs.size else 0.5 * (xmin + xmax)
+        return (anchor_x, ymin), (0.0, offset_pts), _horizontal_align(anchor_x), "bottom"
+
+    side_offset = max(offset_pts, 3.5)
+    # If the ROI sits right against the top edge, place just below the bottommost boundary
+    if ymax <= 0.92 * img_height:
+        bot_xs = xs[ys >= ymax - tol]
+        anchor_x = float(np.mean(bot_xs)) if bot_xs.size else 0.5 * (xmin + xmax)
+        return (anchor_x, ymax), (0.0, -side_offset), _horizontal_align(anchor_x), "top"
+
+    # Full-height ROI: place outside the left or right boundary with more room
+    mid_y = 0.5 * (ymin + ymax)
+    if xmin >= max(0.0, img_width - xmax):
+        return (xmin, mid_y), (-side_offset, 0.0), "right", "center"
+    return (xmax, mid_y), (side_offset, 0.0), "left", "center"
+
+
 def add_roi_patches(
     datastack: DataStack,
     ax: plt.Axes,
@@ -240,7 +291,7 @@ def add_roi_patches(
     highlighted_roi_indx: Optional[int] = None,
     color: str = "white",
 ) -> None:
-    """Draw selected ROI polygon outlines and index labels onto ``ax``."""
+    """Draw selected ROI polygon outlines and non-overlapping index labels onto ``ax``."""
     selected_rois = [r for r in datastack.rois if r.get("select")]
     if not selected_rois:
         return
@@ -250,10 +301,8 @@ def add_roi_patches(
     ax.set_autoscale_on(False)
     for roi in selected_rois:
         vertices = np.asarray(roi["vertices"], dtype=float).T
-        label_pos = np.asarray(roi["label"], dtype=float)
         if do_rotate:
             vertices = rotate_points(vertices, rotation_deg, center)
-            label_pos = rotate_points(label_pos, rotation_deg, center)
         is_highlighted = (
             highlighted_roi_indx is not None
             and roi.get("indx") == highlighted_roi_indx
@@ -281,17 +330,23 @@ def add_roi_patches(
                     zorder=z_ord + 1,
                 )
             )
-        ax.text(
-            label_pos[0],
-            label_pos[1],
+        anchor_xy, offset_xy, ha, va = _compute_roi_label_placement(
+            vertices, float(datastack.width), float(datastack.height)
+        )
+        ax.annotate(
             str(roi["indx"]),
+            xy=anchor_xy,
+            xytext=offset_xy,
+            textcoords="offset points",
             color=(ORANGE[0] if is_highlighted else color),
-            ha="center",
-            va="center",
+            ha=ha,
+            va=va,
             fontweight="bold",
+            clip_on=True,
             zorder=z_ord + 2,
         )
-    canvas.draw_idle()
+    if canvas is not None:
+        canvas.draw_idle()
 
 
 def _make_pixel_coord_formatter(
@@ -746,31 +801,12 @@ def plot_intensity(
         handle = datastack.plot_intensity(
             ax, contrast=options.contrast, rotation=options.figure_rotation
         )
-        if not use_docked:
-            add_roi_patches(
-                datastack, ax, fig.canvas, rotation_deg=options.figure_rotation
-            )
-        else:
-            # Docked Figure has no canvas yet until embedded in PyPOLARCanvasWidget
-            selected_rois = [r for r in datastack.rois if r.get("select")]
-            do_rotate = options.figure_rotation != 0
-            center = np.array([datastack.width / 2.0, datastack.height / 2.0])
-            for roi in selected_rois:
-                vertices = np.asarray(roi["vertices"], dtype=float).T
-                label_pos = np.asarray(roi["label"], dtype=float)
-                if do_rotate:
-                    vertices = rotate_points(vertices, options.figure_rotation, center)
-                    label_pos = rotate_points(label_pos, options.figure_rotation, center)
-                ax.add_patch(Polygon(vertices, facecolor="none", edgecolor="white"))
-                ax.text(
-                    label_pos[0],
-                    label_pos[1],
-                    str(roi["indx"]),
-                    color="w",
-                    ha="center",
-                    va="center",
-                    fontweight="bold",
-                )
+        add_roi_patches(
+            datastack,
+            ax,
+            None if use_docked else fig.canvas,
+            rotation_deg=options.figure_rotation,
+        )
         handle.format_cursor_data = lambda _val: ""
         ax.format_coord = _make_pixel_coord_formatter(
             datastack, figure_rotation=options.figure_rotation

@@ -123,12 +123,7 @@ from pypolar.core.registration import (
     format_registration_error,
     slice_4polar_stack,
 )
-from pypolar.core.thresholding import (
-    AUTO_THRESHOLD_METHODS,
-    compute_auto_threshold,
-    compute_intensity_histogram,
-    compute_retained_fraction,
-)
+from pypolar.core.thresholding import compute_auto_threshold
 from pypolar.io.readers import (
     classify_dropped_paths,
     list_tiff_files,
@@ -239,7 +234,6 @@ from pypolar.ui.widgets import (
     FlowLayout,
     IconRegistry,
     IconToolButton,
-    IntensityHistogramWidget,
     SectionLabel,
     SidebarToggleWedge,
     ToggleSwitch,
@@ -399,6 +393,80 @@ class _DropOverlay(QFrame):
         self.hide()
 
 
+class _HScrollStrip(QScrollArea):
+    """Single-row horizontal scroll area that adds zero height unless narrowed."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setWidgetResizable(True)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.viewport().setAutoFillBackground(False)
+        self.horizontalScrollBar().rangeChanged.connect(
+            lambda _min, _max: self.updateGeometry()
+        )
+
+    def _desired_height(self) -> int:
+        inner = self.widget()
+        if inner is not None:
+            h = max(inner.sizeHint().height(), inner.minimumHeight())
+            if inner.maximumHeight() < 16777215:
+                h = min(h, inner.maximumHeight())
+        else:
+            h = 28
+        hbar = self.horizontalScrollBar()
+        if hbar.maximum() > 0:
+            h += max(10, hbar.sizeHint().height())
+        return max(24, h)
+
+    def sizeHint(self) -> QSize:
+        inner = self.widget()
+        w = inner.sizeHint().width() if inner is not None else 200
+        return QSize(w, self._desired_height())
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, self._desired_height())
+
+
+def _wrap_vertical_scroll(
+    parent: QWidget,
+    content_object_name: str,
+    *,
+    margins: Tuple[int, int, int, int],
+    spacing: int,
+) -> Tuple[QScrollArea, QWidget, QVBoxLayout]:
+    """Create a frameless vertical-only QScrollArea inside ``parent``."""
+    outer = QVBoxLayout(parent)
+    outer.setContentsMargins(0, 0, 0, 0)
+    outer.setSpacing(0)
+
+    scroll = QScrollArea(parent)
+    scroll.setFrameShape(QFrame.Shape.NoFrame)
+    scroll.setWidgetResizable(True)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    scroll.setMinimumHeight(0)
+    scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+    scroll.viewport().setAutoFillBackground(False)
+
+    content = QWidget(scroll)
+    content.setObjectName(content_object_name)
+    content.setStyleSheet(f"QWidget#{content_object_name} {{ background: transparent; }}")
+    layout = QVBoxLayout(content)
+    layout.setContentsMargins(*margins)
+    layout.setSpacing(spacing)
+
+    scroll.setWidget(content)
+    outer.addWidget(scroll)
+    return scroll, content, layout
+
+
 class Polarimetry(QMainWindow):
     """Main PyPOLAR PySide6 window for polarization-resolved microscopy analysis."""
 
@@ -413,8 +481,8 @@ class Polarimetry(QMainWindow):
     ) -> None:
         super().__init__()
         self.setWindowTitle("PyPOLAR")
-        self.resize(*DEFAULT_WINDOW_SIZE)
-        self.setMinimumSize(940, 760)
+        self.setMinimumSize(520, 380)
+        self.resize(*self._compute_initial_window_size())
         self.setAcceptDrops(True)
 
         self.icons = IconRegistry(ICONS_DIR)
@@ -551,6 +619,8 @@ class Polarimetry(QMainWindow):
 
         self.tabs = QTabWidget(central)
         self.tabs.setDocumentMode(True)
+        self.tabs.setUsesScrollButtons(True)
+        self.tabs.setMinimumSize(0, 0)
         self.tabs.addTab(self._build_intensity_tab(background), "Intensity")
         self.tabs.addTab(
             self._build_thresholding_tab(background), "Thresholding / Mask"
@@ -595,6 +665,10 @@ class Polarimetry(QMainWindow):
     def _build_status_bar(self) -> None:
         sb = self.statusBar()
         self.status_label = QLabel(self._DEFAULT_READY_STATUS, self)
+        self.status_label.setMinimumWidth(0)
+        self.status_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
         sb.addWidget(self.status_label, stretch=1)
 
         self._status_reset_timer = QTimer(self)
@@ -702,13 +776,18 @@ class Polarimetry(QMainWindow):
         sidebar = QFrame(self)
         sidebar.setObjectName("Sidebar")
         sidebar.setFixedWidth(SIDEBAR_WIDTH)
+        sidebar.setMinimumHeight(0)
 
-        layout = QVBoxLayout(sidebar)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(9)
+        self._sidebar_scroll, self._sidebar_content, layout = _wrap_vertical_scroll(
+            sidebar,
+            "SidebarScrollContent",
+            margins=(16, 14, 16, 14),
+            spacing=9,
+        )
+        content = self._sidebar_content
 
         # Brand header
-        brand_btn = QPushButton(sidebar)
+        brand_btn = QPushButton(content)
         brand_btn.setObjectName("SidebarBrandButton")
         self._sidebar_brand_btn = brand_btn
         brand_btn.setProperty("variant", "ghost")
@@ -740,20 +819,20 @@ class Polarimetry(QMainWindow):
 
         def _add_section_divider() -> QFrame:
             layout.addSpacing(4)
-            div = QFrame(sidebar)
+            div = QFrame(content)
             div.setObjectName("CardDivider")
             div.setFrameShape(QFrame.Shape.HLine)
             layout.addWidget(div)
             return div
 
         # Workflow section
-        layout.addWidget(SectionLabel("Workflow", sidebar))
+        layout.addWidget(SectionLabel("Workflow", content))
 
-        method_lbl = QLabel("Polarimetry Method", sidebar)
+        method_lbl = QLabel("Polarimetry Method", content)
         method_lbl.setObjectName("MutedLabel")
         layout.addWidget(method_lbl)
 
-        self.method_combo = QComboBox(sidebar)
+        self.method_combo = QComboBox(content)
         self.method_combo.setIconSize(QSize(18, 18))
         microscope_icon = self.icons.get("microscope", size=18)
         for method_name in POLARIMETRY_METHODS:
@@ -770,11 +849,11 @@ class Polarimetry(QMainWindow):
         layout.addWidget(self.method_combo)
 
         # Data source selector (styled identically to Polarimetry Method & Analysis Mode)
-        open_lbl = QLabel("Open Data", sidebar)
+        open_lbl = QLabel("Open Data", content)
         open_lbl.setObjectName("MutedLabel")
         layout.addWidget(open_lbl)
 
-        self.open_combo = QComboBox(sidebar)
+        self.open_combo = QComboBox(content)
         self.open_combo.setIconSize(QSize(18, 18))
         self.open_combo.addItem(
             self.icons.get("photo_fill", size=18), "Open File...", "Open file"
@@ -791,11 +870,11 @@ class Polarimetry(QMainWindow):
         self.open_combo.activated.connect(self._on_open_combo_activated)
         layout.addWidget(self.open_combo)
 
-        mode_lbl = QLabel("Analysis Mode", sidebar)
+        mode_lbl = QLabel("Analysis Mode", content)
         mode_lbl.setObjectName("MutedLabel")
         layout.addWidget(mode_lbl)
 
-        self.option_combo = QComboBox(sidebar)
+        self.option_combo = QComboBox(content)
         self.option_combo.setIconSize(QSize(18, 18))
         for icon_stem, label in (
             ("threshold", "Thresholding"),
@@ -813,9 +892,9 @@ class Polarimetry(QMainWindow):
 
         # Regions of interest section
         self._sidebar_div_roi = _add_section_divider()
-        layout.addWidget(SectionLabel("Regions of interest", sidebar))
+        layout.addWidget(SectionLabel("Regions of interest", content))
 
-        roi_split = QFrame(sidebar)
+        roi_split = QFrame(content)
         self._sidebar_roi_split = roi_split
         roi_split.setObjectName("SplitButtonGroup")
         roi_split_layout = QHBoxLayout(roi_split)
@@ -933,7 +1012,7 @@ class Polarimetry(QMainWindow):
         roi_split_layout.addWidget(self.roi_options_button)
         layout.addWidget(roi_split)
 
-        roi_mgr_btn = QPushButton("ROI Manager", sidebar)
+        roi_mgr_btn = QPushButton("ROI Manager", content)
         self._sidebar_roi_mgr_btn = roi_mgr_btn
         roi_mgr_btn.setIcon(self.icons.get("format_list", size=18))
         roi_mgr_btn.setIconSize(QSize(18, 18))
@@ -947,9 +1026,9 @@ class Polarimetry(QMainWindow):
 
         # Figures section
         self._sidebar_div_figures = _add_section_divider()
-        layout.addWidget(SectionLabel("Figures", sidebar))
+        layout.addWidget(SectionLabel("Figures", content))
 
-        crop_mgr_btn = QPushButton("Crop Manager", sidebar)
+        crop_mgr_btn = QPushButton("Crop Manager", content)
         self._sidebar_crop_mgr_btn = crop_mgr_btn
         crop_mgr_btn.setIcon(self.icons.get("crop", size=18))
         crop_mgr_btn.setIconSize(QSize(18, 18))
@@ -966,9 +1045,9 @@ class Polarimetry(QMainWindow):
         layout.addStretch(1)
 
         # Actions pinned at bottom
-        layout.addWidget(SectionLabel("Actions", sidebar))
+        layout.addWidget(SectionLabel("Actions", content))
 
-        self.analysis_button = QPushButton("Run Analysis", sidebar)
+        self.analysis_button = QPushButton("Run Analysis", content)
         self.analysis_button.setIcon(
             self.icons.get("play", color="#FFFFFF", size=18)
         )
@@ -981,7 +1060,7 @@ class Polarimetry(QMainWindow):
         self.analysis_button.clicked.connect(self.analysis_callback)
         layout.addWidget(self.analysis_button)
 
-        close_figs_btn = QPushButton("Close Figures", sidebar)
+        close_figs_btn = QPushButton("Close Figures", content)
         self._sidebar_close_figs_btn = close_figs_btn
         close_figs_btn.setIcon(self.icons.get("close", color="#E3786C", size=18))
         close_figs_btn.setIconSize(QSize(18, 18))
@@ -1013,16 +1092,25 @@ class Polarimetry(QMainWindow):
         rail = QFrame(self)
         rail.setObjectName("MiniSidebar")
         rail.setFixedWidth(68)
+        rail.setMinimumHeight(0)
 
-        layout = QVBoxLayout(rail)
-        layout.setContentsMargins(0, 14, 0, 14)
-        layout.setSpacing(0)
+        (
+            self._mini_sidebar_scroll,
+            self._mini_sidebar_content,
+            layout,
+        ) = _wrap_vertical_scroll(
+            rail,
+            "MiniSidebarScrollContent",
+            margins=(0, 14, 0, 14),
+            spacing=0,
+        )
+        content = self._mini_sidebar_content
 
         # 1. PyPOLAR Logo (aligned with brand header)
         self.mini_logo_btn = IconToolButton(
             self.icons.get("blur_circular", color=ORANGE[0], size=28),
             tooltip=f"PyPOLAR v{self.__version__} — click to open About tab",
-            parent=rail,
+            parent=content,
             variant="ghost-icon",
             size=44,
         )
@@ -1032,7 +1120,7 @@ class Polarimetry(QMainWindow):
 
         # Gap matching Workflow section + Regions of interest header
         self._mini_gap_workflow, self._mini_div_roi = self._make_mini_gap_with_divider(
-            rail, 252
+            content, 252
         )
         layout.addWidget(self._mini_gap_workflow)
 
@@ -1040,12 +1128,12 @@ class Polarimetry(QMainWindow):
         self.mini_add_roi_btn = IconToolButton(
             self.icons.get("roi", size=18, active_color=TEXT_ON_ACCENT),
             tooltip=self.add_roi_button.toolTip(),
-            parent=rail,
+            parent=content,
             checkable=True,
             variant="tool",
-            size=38,
+            size=32,
         )
-        self.mini_add_roi_btn.setFixedSize(42, 38)
+        self.mini_add_roi_btn.setFixedSize(42, 32)
         self.mini_add_roi_btn.setIconSize(QSize(18, 18))
         self.mini_add_roi_btn.clicked.connect(
             lambda _c=False: self.add_roi_button.click()
@@ -1054,7 +1142,7 @@ class Polarimetry(QMainWindow):
             self.mini_add_roi_btn, alignment=Qt.AlignmentFlag.AlignHCenter
         )
 
-        self._mini_gap_between_rois = QWidget(rail)
+        self._mini_gap_between_rois = QWidget(content)
         self._mini_gap_between_rois.setStyleSheet("background: transparent;")
         self._mini_gap_between_rois.setFixedHeight(10)
         layout.addWidget(self._mini_gap_between_rois)
@@ -1063,11 +1151,11 @@ class Polarimetry(QMainWindow):
         self.mini_roi_mgr_btn = IconToolButton(
             self.icons.get("format_list", size=18),
             tooltip=f"ROI Manager ({format_shortcut('Ctrl+M')})",
-            parent=rail,
+            parent=content,
             variant="tool",
-            size=38,
+            size=32,
         )
-        self.mini_roi_mgr_btn.setFixedSize(42, 38)
+        self.mini_roi_mgr_btn.setFixedSize(42, 32)
         self.mini_roi_mgr_btn.setIconSize(QSize(18, 18))
         self.mini_roi_mgr_btn.clicked.connect(self.roimanager_callback)
         layout.addWidget(
@@ -1076,7 +1164,7 @@ class Polarimetry(QMainWindow):
 
         # Gap matching divider + Figures section header
         self._mini_gap_figures, self._mini_div_figures = self._make_mini_gap_with_divider(
-            rail, 48
+            content, 48
         )
         layout.addWidget(self._mini_gap_figures)
 
@@ -1084,11 +1172,11 @@ class Polarimetry(QMainWindow):
         self.mini_crop_mgr_btn = IconToolButton(
             self.icons.get("crop", size=18),
             tooltip="Crop Manager — crop, resize, reset, or create ROIs from figures",
-            parent=rail,
+            parent=content,
             variant="tool",
-            size=38,
+            size=32,
         )
-        self.mini_crop_mgr_btn.setFixedSize(42, 38)
+        self.mini_crop_mgr_btn.setFixedSize(42, 32)
         self.mini_crop_mgr_btn.setIconSize(QSize(18, 18))
         self.mini_crop_mgr_btn.clicked.connect(self.crop_figures_callback)
         layout.addWidget(
@@ -1097,43 +1185,43 @@ class Polarimetry(QMainWindow):
 
         # Divider below Crop Manager (end of Figures section)
         self._mini_gap_after_crop, self._mini_div_after_figures = (
-            self._make_mini_gap_with_divider(rail, 20)
+            self._make_mini_gap_with_divider(content, 20)
         )
         self._mini_div_after_figures.move(16, 18)
         layout.addWidget(self._mini_gap_after_crop)
 
         layout.addStretch(1)
 
-        # 5. Run Analysis (fixed square aligned with full Run Analysis button at bottom)
+        # 5. Run Analysis (same size as other compact sidebar buttons, aligned at bottom)
         self.mini_analysis_btn = IconToolButton(
             self.icons.get("play", color="#FFFFFF", size=18),
             tooltip=f"Run Analysis ({format_shortcut('Ctrl+R')})",
-            parent=rail,
+            parent=content,
             variant="tool-primary",
-            size=40,
+            size=32,
         )
         self.mini_analysis_btn.setObjectName("MiniAnalysisButton")
-        self.mini_analysis_btn.setFixedSize(40, 40)
+        self.mini_analysis_btn.setFixedSize(42, 32)
         self.mini_analysis_btn.setIconSize(QSize(18, 18))
         self.mini_analysis_btn.clicked.connect(self.analysis_callback)
         layout.addWidget(
             self.mini_analysis_btn, alignment=Qt.AlignmentFlag.AlignHCenter
         )
 
-        self._mini_gap_between_actions = QWidget(rail)
+        self._mini_gap_between_actions = QWidget(content)
         self._mini_gap_between_actions.setStyleSheet("background: transparent;")
         self._mini_gap_between_actions.setFixedHeight(10)
         layout.addWidget(self._mini_gap_between_actions)
 
-        # 6. Close Figures (aligned with full Close Figures button at bottom)
+        # 6. Close Figures (same size as other compact sidebar buttons, aligned at bottom)
         self.mini_close_figs_btn = IconToolButton(
             self.icons.get("close", color="#E3786C", size=18),
             tooltip=f"Close Figures ({format_shortcut('Ctrl+Shift+W')})",
-            parent=rail,
+            parent=content,
             variant="tool-danger",
-            size=36,
+            size=32,
         )
-        self.mini_close_figs_btn.setFixedSize(42, 36)
+        self.mini_close_figs_btn.setFixedSize(42, 32)
         self.mini_close_figs_btn.setIconSize(QSize(18, 18))
         self.mini_close_figs_btn.clicked.connect(self.close_all_figures)
         layout.addWidget(
@@ -1146,7 +1234,8 @@ class Polarimetry(QMainWindow):
         """Match compact mini-sidebar icon y-positions and heights to the full sidebar."""
         if not (hasattr(self, "sidebar") and hasattr(self, "mini_sidebar")):
             return
-        sb_layout = self.sidebar.layout()
+        sb_content = getattr(self, "_sidebar_content", self.sidebar)
+        sb_layout = sb_content.layout()
         if sb_layout is not None:
             sb_layout.activate()
 
@@ -1164,16 +1253,17 @@ class Polarimetry(QMainWindow):
             return max(24, h or fallback)
 
         brand_h = _h(brand, 44)
-        roi_h = _h(roi_split, 38)
-        roi_mgr_h = _h(roi_mgr, 38)
-        crop_h = _h(crop_mgr, 38)
-        close_h = _h(close_figs, 36)
+        roi_h = _h(roi_split, 32)
+        roi_mgr_h = _h(roi_mgr, 32)
+        crop_h = _h(crop_mgr, 32)
+        analysis_h = _h(analysis, roi_mgr_h)
+        close_h = _h(close_figs, roi_mgr_h)
 
         self.mini_logo_btn.setFixedSize(44, brand_h)
         self.mini_add_roi_btn.setFixedSize(42, roi_h)
         self.mini_roi_mgr_btn.setFixedSize(42, roi_mgr_h)
         self.mini_crop_mgr_btn.setFixedSize(42, crop_h)
-        self.mini_analysis_btn.setFixedSize(40, 40)
+        self.mini_analysis_btn.setFixedSize(42, analysis_h)
         self.mini_close_figs_btn.setFixedSize(42, close_h)
 
         # Only override spacer heights when full sidebar has been laid out with real y coords
@@ -1181,7 +1271,7 @@ class Polarimetry(QMainWindow):
             gap1 = max(0, roi_split.y() - (brand.y() + brand_h))
             gap_rois = max(0, roi_mgr.y() - (roi_split.y() + roi_h))
             gap2 = max(0, crop_mgr.y() - (roi_mgr.y() + roi_mgr_h))
-            gap_actions = max(0, close_figs.y() - (analysis.y() + 40))
+            gap_actions = max(0, close_figs.y() - (analysis.y() + analysis_h))
 
             self._mini_gap_workflow.setFixedHeight(gap1)
             self._mini_gap_between_rois.setFixedHeight(gap_rois)
@@ -1229,13 +1319,17 @@ class Polarimetry(QMainWindow):
         self._bind_roi_canvas_events(self.intensity_canvas_widget, self.intensity_axis)
         body.addWidget(self.intensity_canvas_widget, stretch=1)
 
-        # Right tool rail
+        # Right tool rail (vertically scrollable on compact window heights)
         rail = QFrame(tab)
         rail.setObjectName("ToolRail")
         rail.setFixedWidth(TOOL_RAIL_WIDTH)
-        rail_layout = QVBoxLayout(rail)
-        rail_layout.setContentsMargins(8, 14, 8, 14)
-        rail_layout.setSpacing(10)
+        rail.setMinimumHeight(0)
+        _int_rail_scroll, rail_content, rail_layout = _wrap_vertical_scroll(
+            rail,
+            "ToolRailScrollContent",
+            margins=(8, 14, 8, 14),
+            spacing=10,
+        )
         rail_layout.setAlignment(Qt.AlignmentFlag.AlignHCenter)
 
         contrast_btn = IconToolButton(
@@ -1245,13 +1339,13 @@ class Polarimetry(QMainWindow):
                 "The chosen contrast will be the one used for the intensity images in figures.\n"
                 "Used for display only; does not affect analysis."
             ),
-            parent=rail,
+            parent=rail_content,
         )
         self.contrast_intensity_button = contrast_btn
         contrast_btn.clicked.connect(self.contrast_intensity_button_callback)
         rail_layout.addWidget(contrast_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
 
-        self.contrast_intensity_slider = QSlider(Qt.Orientation.Vertical, rail)
+        self.contrast_intensity_slider = QSlider(Qt.Orientation.Vertical, rail_content)
         self.contrast_intensity_slider.setRange(1, 100)
         self.contrast_intensity_slider.setValue(100)
         self.contrast_intensity_slider.setFixedSize(24, 140)
@@ -1265,7 +1359,7 @@ class Polarimetry(QMainWindow):
 
         rail_layout.addSpacing(4)
         rail_layout.addWidget(
-            self._make_rail_divider(rail), alignment=Qt.AlignmentFlag.AlignHCenter
+            self._make_rail_divider(rail_content), alignment=Qt.AlignmentFlag.AlignHCenter
         )
         rail_layout.addSpacing(4)
 
@@ -1276,7 +1370,7 @@ class Polarimetry(QMainWindow):
                 "Left-click start and end points on the intensity image.\n"
                 "The angle is computed counter-clockwise from the horizontal axis."
             ),
-            parent=rail,
+            parent=rail_content,
             checkable=True,
         )
         self.compute_angle_button.clicked.connect(self.compute_angle)
@@ -1284,15 +1378,16 @@ class Polarimetry(QMainWindow):
             self.compute_angle_button, alignment=Qt.AlignmentFlag.AlignHCenter
         )
 
-        px_lbl = QLabel("px (nm)", rail)
+        px_lbl = QLabel("px (nm)", rail_content)
         px_lbl.setObjectName("MutedLabel")
         px_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         rail_layout.addWidget(px_lbl)
 
-        self.pixel_size_spin = QSpinBox(rail)
+        self.pixel_size_spin = QSpinBox(rail_content)
         self.pixel_size_spin.setRange(0, 10000)
         self.pixel_size_spin.setValue(0)
         self.pixel_size_spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.pixel_size_spin.setProperty("nobuttons", True)
         self.pixel_size_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.pixel_size_spin.setFixedWidth(46)
         self.pixel_size_spin.setToolTip(
@@ -1306,23 +1401,35 @@ class Polarimetry(QMainWindow):
         body.addWidget(rail)
         outer.addLayout(body, stretch=1)
 
-        # Bottom control bar
+        # Bottom control bar (horizontally scrollable when window is narrowed)
         bar = QFrame(tab)
         bar.setObjectName("ControlBar")
-        bar_layout = QHBoxLayout(bar)
-        bar_layout.setContentsMargins(16, 10, 16, 10)
+        self._intensity_control_bar = bar
+        bar_outer = QVBoxLayout(bar)
+        bar_outer.setContentsMargins(16, 10, 16, 10)
+        bar_outer.setSpacing(0)
+
+        bar_strip = _HScrollStrip(bar)
+        bar_row_widget = QWidget(bar_strip)
+        bar_row_widget.setObjectName("ControlBarScrollContent")
+        bar_row_widget.setFixedHeight(32)
+        bar_row_widget.setStyleSheet(
+            "QWidget#ControlBarScrollContent { background: transparent; }"
+        )
+        bar_layout = QHBoxLayout(bar_row_widget)
+        bar_layout.setContentsMargins(0, 0, 0, 0)
         bar_layout.setSpacing(14)
 
-        self.filename_label = QLabel("No file loaded", bar)
+        self.filename_label = QLabel("No file loaded", bar_row_widget)
         self.filename_label.setToolTip("Name of the stack currently loaded")
         self.filename_label.setStyleSheet("font-weight: 700; background: transparent;")
         bar_layout.addWidget(self.filename_label, stretch=1)
 
-        stack_lbl = QLabel("Stack Slice:", bar)
+        stack_lbl = QLabel("Stack Slice:", bar_row_widget)
         stack_lbl.setObjectName("MutedLabel")
         bar_layout.addWidget(stack_lbl)
 
-        self.stack_slider = QSlider(Qt.Orientation.Horizontal, bar)
+        self.stack_slider = QSlider(Qt.Orientation.Horizontal, bar_row_widget)
         self.stack_slider.setRange(0, 18)
         self.stack_slider.setValue(0)
         self.stack_slider.setFixedSize(180, 24)
@@ -1334,13 +1441,15 @@ class Polarimetry(QMainWindow):
         self.stack_slider.valueChanged.connect(self.stack_slider_callback)
         bar_layout.addWidget(self.stack_slider)
 
-        self.stack_slider_label = QLabel("T", bar)
+        self.stack_slider_label = QLabel("T", bar_row_widget)
         self.stack_slider_label.setFixedWidth(36)
         self.stack_slider_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.stack_slider_label.setStyleSheet(
             f"color: {ORANGE[0]}; font-weight: 700; background: transparent;"
         )
         bar_layout.addWidget(self.stack_slider_label)
+        bar_strip.setWidget(bar_row_widget)
+        bar_outer.addWidget(bar_strip)
         outer.addWidget(bar)
         return tab
 
@@ -1366,13 +1475,17 @@ class Polarimetry(QMainWindow):
         self._bind_roi_canvas_events(self.thrsh_canvas_widget, self.thrsh_axis)
         body.addWidget(self.thrsh_canvas_widget, stretch=1)
 
-        # Right tool rail
+        # Right tool rail (vertically scrollable on compact window heights)
         rail = QFrame(tab)
         rail.setObjectName("ToolRail")
         rail.setFixedWidth(TOOL_RAIL_WIDTH)
-        rail_layout = QVBoxLayout(rail)
-        rail_layout.setContentsMargins(8, 14, 8, 14)
-        rail_layout.setSpacing(8)
+        rail.setMinimumHeight(0)
+        _thr_rail_scroll, rail_content, rail_layout = _wrap_vertical_scroll(
+            rail,
+            "ToolRailScrollContent",
+            margins=(8, 14, 8, 14),
+            spacing=8,
+        )
         rail_layout.setAlignment(Qt.AlignmentFlag.AlignHCenter)
 
         contrast_btn = IconToolButton(
@@ -1381,13 +1494,13 @@ class Polarimetry(QMainWindow):
                 "Toggle contrast (0.5 / 1.0) on thresholded display.\n"
                 "Does not affect analysis."
             ),
-            parent=rail,
+            parent=rail_content,
         )
         self.contrast_thrsh_button = contrast_btn
         contrast_btn.clicked.connect(self.contrast_thrsh_button_callback)
         rail_layout.addWidget(contrast_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
 
-        self.contrast_thrsh_slider = QSlider(Qt.Orientation.Vertical, rail)
+        self.contrast_thrsh_slider = QSlider(Qt.Orientation.Vertical, rail_content)
         self.contrast_thrsh_slider.setRange(1, 100)
         self.contrast_thrsh_slider.setValue(100)
         self.contrast_thrsh_slider.setFixedSize(24, 130)
@@ -1401,14 +1514,14 @@ class Polarimetry(QMainWindow):
 
         rail_layout.addSpacing(2)
         rail_layout.addWidget(
-            self._make_rail_divider(rail), alignment=Qt.AlignmentFlag.AlignHCenter
+            self._make_rail_divider(rail_content), alignment=Qt.AlignmentFlag.AlignHCenter
         )
         rail_layout.addSpacing(2)
 
         cmap_btn = IconToolButton(
             self.icons.get("colorize"),
             tooltip="Toggle thresholding colormap ('hot' or 'gray')",
-            parent=rail,
+            parent=rail_content,
         )
         cmap_btn.clicked.connect(self.change_colormap)
         rail_layout.addWidget(cmap_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
@@ -1416,7 +1529,7 @@ class Polarimetry(QMainWindow):
         self.no_background_button = IconToolButton(
             self.icons.get("photo_fill", active_color=TEXT_ON_ACCENT),
             tooltip="Toggle dark/black canvas background for visibility",
-            parent=rail,
+            parent=rail_content,
             checkable=True,
         )
         self.no_background_button.toggled.connect(self.no_background)
@@ -1426,14 +1539,14 @@ class Polarimetry(QMainWindow):
 
         rail_layout.addSpacing(2)
         rail_layout.addWidget(
-            self._make_rail_divider(rail), alignment=Qt.AlignmentFlag.AlignHCenter
+            self._make_rail_divider(rail_content), alignment=Qt.AlignmentFlag.AlignHCenter
         )
         rail_layout.addSpacing(2)
 
         export_btn = IconToolButton(
             self.icons.get("open_in_new"),
             tooltip="Export mask as .png (respects 'per ROI' when checked)",
-            parent=rail,
+            parent=rail_content,
         )
         export_btn.clicked.connect(self.export_mask)
         rail_layout.addWidget(export_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
@@ -1444,7 +1557,7 @@ class Polarimetry(QMainWindow):
                 "Detect edges of the thresholded image and compute orientations "
                 "relative to contours"
             ),
-            parent=rail,
+            parent=rail_content,
             checkable=True,
             variant="tool-blue",
         )
@@ -1456,105 +1569,35 @@ class Polarimetry(QMainWindow):
         body.addWidget(rail)
         outer.addLayout(body, stretch=1)
 
-        # Bottom control bar (collapsible histogram/filter drawer + always-on Ilow/Transparency)
+        # Bottom control bar (Ilow slider + numeric entry + Transparency slider)
         bar = QFrame(tab)
         bar.setObjectName("ControlBar")
+        self._thrsh_control_bar = bar
         bar_outer = QVBoxLayout(bar)
-        bar_outer.setContentsMargins(16, 4, 16, 8)
-        bar_outer.setSpacing(2)
+        bar_outer.setContentsMargins(16, 10, 16, 10)
+        bar_outer.setSpacing(0)
 
-        # Collapsible drawer handle (wedge/triangle above the Ilow -- Transparency bar)
-        handle_row = QHBoxLayout()
-        handle_row.setContentsMargins(0, 0, 0, 0)
-        handle_row.addStretch(1)
-        self.hist_toggle_btn = QPushButton(bar)
-        self.hist_toggle_btn.setObjectName("HistogramToggle")
-        self.hist_toggle_btn.setIconSize(QSize(12, 12))
-        self.hist_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.hist_toggle_btn.clicked.connect(self.toggle_histogram_panel)
-        handle_row.addWidget(self.hist_toggle_btn)
-        handle_row.addStretch(1)
-        bar_outer.addLayout(handle_row)
-
-        # Row 1 (collapsible, default lowered/hidden): live intensity histogram + auto-threshold
-        self.thrsh_hist_panel = QWidget(bar)
-        self.thrsh_hist_panel.setObjectName("ThrshHistPanel")
-        self.thrsh_hist_panel.setStyleSheet(
-            "QWidget#ThrshHistPanel { background: transparent; }"
+        bar_strip = _HScrollStrip(bar)
+        bar_row_widget = QWidget(bar_strip)
+        bar_row_widget.setObjectName("ControlBarScrollContent")
+        bar_row_widget.setFixedHeight(32)
+        bar_row_widget.setStyleSheet(
+            "QWidget#ControlBarScrollContent { background: transparent; }"
         )
-        hist_row = QHBoxLayout(self.thrsh_hist_panel)
-        hist_row.setContentsMargins(0, 4, 0, 4)
-        hist_row.setSpacing(10)
-
-        self.thrsh_histogram = IntensityHistogramWidget(self.thrsh_hist_panel)
-        self.thrsh_histogram.threshold_changed.connect(
-            self._on_histogram_threshold_changed
-        )
-        hist_row.addWidget(self.thrsh_histogram, stretch=1)
-
-        auto_col = QVBoxLayout()
-        auto_col.setContentsMargins(0, 0, 0, 0)
-        auto_col.setSpacing(4)
-
-        meta_row = QHBoxLayout()
-        meta_row.setSpacing(8)
-        self.hist_log_check = QCheckBox("Log", self.thrsh_hist_panel)
-        self.hist_log_check.setChecked(True)
-        self.hist_log_check.setToolTip(
-            "Use logarithmic counts so faint signal tails remain visible"
-        )
-        self.hist_log_check.toggled.connect(self._refresh_threshold_histogram)
-        meta_row.addWidget(self.hist_log_check)
-
-        meta_row.addStretch(1)
-        self.kept_pixels_label = QLabel("\u2014", self.thrsh_hist_panel)
-        self.kept_pixels_label.setObjectName("MutedLabel")
-        self.kept_pixels_label.setToolTip(
-            "Percentage of pixels above the current Ilow threshold"
-        )
-        meta_row.addWidget(self.kept_pixels_label)
-        auto_col.addLayout(meta_row)
-
-        auto_btn_row = QHBoxLayout()
-        auto_btn_row.setSpacing(6)
-        self.auto_thrsh_combo = QComboBox(self.thrsh_hist_panel)
-        self.auto_thrsh_combo.setIconSize(QSize(18, 18))
-        filter_icon = self.icons.get("filter", size=18)
-        for label in ("None", *AUTO_THRESHOLD_METHODS):
-            self.auto_thrsh_combo.addItem(filter_icon, label)
-        self.auto_thrsh_combo.setCurrentText("None")
-        self.auto_thrsh_combo.setFixedWidth(156)
-        self.auto_thrsh_combo.setToolTip(
-            "Automatic thresholding algorithm (applied immediately on selection):\n"
-            "\u2022 None: manual Ilow thresholding\n"
-            "\u2022 Otsu: optimal bimodal separation\n"
-            "\u2022 Triangle: sparse bright filaments on dark background\n"
-            "\u2022 Li: minimum cross-entropy\n"
-            "\u2022 P75 / P85 / P90 / P95: intensity percentiles"
-        )
-        self.auto_thrsh_combo.activated.connect(self._on_auto_threshold_selected)
-        auto_btn_row.addWidget(self.auto_thrsh_combo)
-        auto_col.addLayout(auto_btn_row)
-
-        hist_row.addLayout(auto_col)
-        bar_outer.addWidget(self.thrsh_hist_panel)
-        self.set_histogram_panel_expanded(False)
-
-        # Row 2: Ilow slider + numeric entry + Transparency slider
-        bar_layout = QHBoxLayout()
-        bar_layout.setContentsMargins(0, 6, 0, 0)
+        bar_layout = QHBoxLayout(bar_row_widget)
+        bar_layout.setContentsMargins(0, 0, 0, 0)
         bar_layout.setSpacing(12)
 
         ilow_tip = (
             "Intensity threshold below which pixels are masked.\n"
             "Use the slider or enter the value manually."
         )
-        ilow_lbl = QLabel("Ilow:", bar)
+        ilow_lbl = QLabel("Ilow:", bar_row_widget)
         ilow_lbl.setObjectName("MutedLabel")
         ilow_lbl.setToolTip(ilow_tip)
         bar_layout.addWidget(ilow_lbl)
 
-        self.ilow_slider = QSlider(Qt.Orientation.Horizontal, bar)
+        self.ilow_slider = QSlider(Qt.Orientation.Horizontal, bar_row_widget)
         self.ilow_slider.setRange(0, 1000)
         self.ilow_slider.setValue(0)
         self.ilow_slider.setFixedSize(180, 24)
@@ -1563,8 +1606,8 @@ class Polarimetry(QMainWindow):
         self.ilow_slider.valueChanged.connect(self.ilow_slider_callback)
         bar_layout.addWidget(self.ilow_slider)
 
-        self.ilow_input = QLineEdit("0", bar)
-        self.ilow_input.setFixedWidth(86)
+        self.ilow_input = QLineEdit("0", bar_row_widget)
+        self.ilow_input.setFixedSize(86, 32)
         self.ilow_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.ilow_input.setToolTip(
             "Use the slider or enter the value manually (press Enter to apply)"
@@ -1574,11 +1617,11 @@ class Polarimetry(QMainWindow):
 
         bar_layout.addStretch(1)
 
-        trans_lbl = QLabel("Transparency:", bar)
+        trans_lbl = QLabel("Transparency:", bar_row_widget)
         trans_lbl.setObjectName("MutedLabel")
         bar_layout.addWidget(trans_lbl)
 
-        self.transparency_slider = QSlider(Qt.Orientation.Horizontal, bar)
+        self.transparency_slider = QSlider(Qt.Orientation.Horizontal, bar_row_widget)
         self.transparency_slider.setRange(0, 100)
         self.transparency_slider.setValue(0)
         self.transparency_slider.setFixedSize(150, 24)
@@ -1589,13 +1632,14 @@ class Polarimetry(QMainWindow):
         )
         bar_layout.addWidget(self.transparency_slider)
 
-        self.transparency_value_label = QLabel("0%", bar)
+        self.transparency_value_label = QLabel("0%", bar_row_widget)
         self.transparency_value_label.setFixedWidth(38)
         self.transparency_value_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.transparency_value_label.setObjectName("MutedLabel")
         bar_layout.addWidget(self.transparency_value_label)
 
-        bar_outer.addLayout(bar_layout)
+        bar_strip.setWidget(bar_row_widget)
+        bar_outer.addWidget(bar_strip)
         outer.addWidget(bar)
         return tab
 
@@ -2590,25 +2634,63 @@ class Polarimetry(QMainWindow):
         self._update_live_inspector_availability(method)
         self._update_status_bar()
 
+    def _compute_initial_window_size(
+        self, screen: Optional[Any] = None
+    ) -> Tuple[int, int]:
+        """Compute initial window size always anchored to 2/3 of the screen height."""
+        target_screen = screen or self.screen() or QGuiApplication.primaryScreen()
+        aspect = DEFAULT_WINDOW_SIZE[0] / DEFAULT_WINDOW_SIZE[1]
+        if target_screen is None:
+            return DEFAULT_WINDOW_SIZE
+        geom = target_screen.geometry()
+        avail = target_screen.availableGeometry()
+        target_h = int(round(geom.height() * (2.0 / 3.0)))
+        target_h = max(self.minimumHeight(), min(avail.height(), target_h))
+        base_min_w = min(940, avail.width())
+        target_w = max(base_min_w, int(round(target_h * aspect)))
+        target_w = max(self.minimumWidth(), min(avail.width(), target_w))
+        return target_w, target_h
+
     def _restore_settings(self) -> None:
         settings = self.settings_store.load()
         defaults = AppSettings()
 
-        # Restore only desktop shell preferences (window geometry, paths, theme)
-        self.resize(settings.window_width, settings.window_height)
+        # Always open at 2/3 of the active screen height (restoring saved position when on-screen)
+        target_screen = self.screen() or QGuiApplication.primaryScreen()
         if settings.window_x is not None and settings.window_y is not None:
-            saved_rect = QRect(
-                settings.window_x,
-                settings.window_y,
-                max(200, settings.window_width),
-                max(150, settings.window_height),
-            )
+            saved_pt = QPoint(settings.window_x, settings.window_y)
+            for scr in QGuiApplication.screens():
+                if scr.availableGeometry().contains(saved_pt):
+                    target_screen = scr
+                    break
+        init_w, init_h = self._compute_initial_window_size(target_screen)
+        self.resize(init_w, init_h)
+        if settings.window_x is not None and settings.window_y is not None:
+            saved_rect = QRect(settings.window_x, settings.window_y, init_w, init_h)
             screens = QGuiApplication.screens()
             if not screens or any(
                 screen.availableGeometry().intersects(saved_rect)
                 for screen in screens
             ):
-                self.move(settings.window_x, settings.window_y)
+                if target_screen is not None:
+                    avail = target_screen.availableGeometry()
+                    clamped_x = max(
+                        avail.left(),
+                        min(settings.window_x, avail.right() - init_w + 1),
+                    )
+                    clamped_y = max(
+                        avail.top(),
+                        min(settings.window_y, avail.bottom() - init_h + 1),
+                    )
+                    self.move(clamped_x, clamped_y)
+                else:
+                    self.move(settings.window_x, settings.window_y)
+        elif target_screen is not None:
+            avail = target_screen.availableGeometry()
+            self.move(
+                avail.left() + max(0, (avail.width() - init_w) // 2),
+                avail.top() + max(0, (avail.height() - init_h) // 2),
+            )
 
         if settings.last_dir and Path(settings.last_dir).is_dir():
             self.last_opened_dir = Path(settings.last_dir)
@@ -2650,10 +2732,6 @@ class Polarimetry(QMainWindow):
         self.stick_x_spin.setValue(defaults.stick_x)
         self.stick_y_spin.setValue(defaults.stick_y)
         self.histo_nbins_spin.setValue(defaults.histo_nbins)
-        self.auto_thrsh_combo.blockSignals(True)
-        self.auto_thrsh_combo.setCurrentText(defaults.auto_threshold_method)
-        self.auto_thrsh_combo.blockSignals(False)
-        self.hist_log_check.setChecked(defaults.hist_log_scale)
         self.set_roi_shape(defaults.roi_shape)
         self.set_theme_mode(self._initial_theme_mode or detect_desktop_theme_mode())
 
@@ -2744,8 +2822,6 @@ class Polarimetry(QMainWindow):
         for fig in self._all_output_figures():
             apply_figure_theme(fig, normalized)
 
-        if hasattr(self, "thrsh_histogram"):
-            self.thrsh_histogram.update()
         if self._live_fit_inspector is not None:
             self._live_fit_inspector.apply_theme_palette()
         if self._colorbar_dialog is not None:
@@ -2786,6 +2862,15 @@ class Polarimetry(QMainWindow):
         self.sidebar.setVisible(target)
         if hasattr(self, "mini_sidebar"):
             self.mini_sidebar.setVisible(not target)
+            if hasattr(self, "_sidebar_scroll") and hasattr(self, "_mini_sidebar_scroll"):
+                if not target:
+                    self._mini_sidebar_scroll.verticalScrollBar().setValue(
+                        self._sidebar_scroll.verticalScrollBar().value()
+                    )
+                else:
+                    self._sidebar_scroll.verticalScrollBar().setValue(
+                        self._mini_sidebar_scroll.verticalScrollBar().value()
+                    )
         self._update_sidebar_toggle_ui(target)
         if hasattr(self, "_drop_overlay") and self._drop_overlay.isVisible():
             self._show_drop_overlay()
@@ -3180,11 +3265,7 @@ class Polarimetry(QMainWindow):
             registration_path=self.registration_path,
             analysis_option=self.option_combo.currentText(),
             ilow=ilow_val,
-            auto_threshold_method=(
-                ""
-                if self.auto_thrsh_combo.currentText() == "None"
-                else self.auto_thrsh_combo.currentText()
-            ),
+            auto_threshold_method="",
             pixel_size=int(self.pixel_size_spin.value()),
             per_roi=self.per_roi_check.isChecked(),
             edge_detection=self.edge_button.isChecked(),
@@ -3339,11 +3420,13 @@ class Polarimetry(QMainWindow):
 
         if hasattr(self, "stack"):
             self.intensity_callback()
-        self.auto_thrsh_combo.blockSignals(True)
-        self.auto_thrsh_combo.setCurrentText(preset.auto_threshold_method or "None")
-        self.auto_thrsh_combo.blockSignals(False)
         if preset.auto_threshold_method and hasattr(self, "datastack"):
-            self.apply_auto_threshold()
+            thrsh = compute_auto_threshold(
+                self.datastack.intensity,
+                method=preset.auto_threshold_method,
+                mask=self._active_threshold_mask(),
+            )
+            self._apply_ilow_value(thrsh)
         elif hasattr(self, "datastack"):
             self._apply_ilow_value(preset.ilow)
         else:
@@ -4495,8 +4578,10 @@ class Polarimetry(QMainWindow):
             self.datastack.rois = loaded
             if self.roi_manager is not None:
                 self.roi_manager.set_rois(self.datastack.rois)
+            self._reset_ilow_to_zero()
             self.ontab_intensity()
             self.ontab_thrsh()
+            self.tabs.setCurrentIndex(1)
             self._update_status_bar(
                 f"Loaded {len(loaded)} ROI(s) from {payload.source.name}"
             )
@@ -4533,9 +4618,9 @@ class Polarimetry(QMainWindow):
             self.option_combo.blockSignals(False)
             self._last_analysis_option = "Mask"
             self._sync_roi_manager_context()
+            self._reset_ilow_to_zero()
             self.ontab_intensity(update=False)
             self.ontab_thrsh(update=False)
-            self._refresh_threshold_histogram()
             self.tabs.setCurrentIndex(1)
             self._update_status_bar(f"Loaded mask from {payload.source.name}")
         elif payload.kind == "pyreg" and payload.source is not None:
@@ -4707,13 +4792,21 @@ class Polarimetry(QMainWindow):
                 self._seg_mask = np.ones((self.datastack.height, self.datastack.width))
 
         self._last_analysis_option = option
-        if hasattr(self, "datastack"):
-            self.update_file_data()
-        if hasattr(self, "stack"):
-            self.ilow_input.setText(
-                self.stack.display.format(np.amin(self.stack.intensity))
-            )
-            self.ontab_thrsh()
+        if option.startswith("Mask") or option.startswith("ROI"):
+            self._reset_ilow_to_zero()
+            if hasattr(self, "datastack"):
+                self.update_file_data()
+            self.tabs.setCurrentIndex(1)
+        else:
+            if hasattr(self, "stack"):
+                self.ilow_input.setText(
+                    self.stack.display.format(np.amin(self.stack.intensity))
+                )
+                self.ilow_slider.blockSignals(True)
+                self.ilow_slider.setValue(0)
+                self.ilow_slider.blockSignals(False)
+            if hasattr(self, "datastack"):
+                self.update_file_data()
 
     # ------------------------------------------------------------------
     # 4POLAR Registration
@@ -5019,7 +5112,6 @@ class Polarimetry(QMainWindow):
                 self._seg_mask = self.get_mask(self.datastack)
             self.ontab_intensity(update=False)
             self.ontab_thrsh(update=False)
-            self._refresh_threshold_histogram()
 
     # ------------------------------------------------------------------
     # Stack Loading, Controls & Tab Rendering
@@ -5073,9 +5165,6 @@ class Polarimetry(QMainWindow):
             self.ilow_slider.blockSignals(True)
             self.ilow_slider.setValue(0)
             self.ilow_slider.blockSignals(False)
-            self.auto_thrsh_combo.blockSignals(True)
-            self.auto_thrsh_combo.setCurrentText("None")
-            self.auto_thrsh_combo.blockSignals(False)
 
         self.datastack = self.define_datastack(self.stack)
         self._seg_mask = np.ones((self.datastack.height, self.datastack.width))
@@ -5094,7 +5183,6 @@ class Polarimetry(QMainWindow):
             )
         self.ontab_intensity(update=False)
         self.ontab_thrsh(update=False)
-        self._refresh_threshold_histogram()
         self._update_status_bar()
 
     def update_file_data(self) -> None:
@@ -5107,7 +5195,6 @@ class Polarimetry(QMainWindow):
         self._sync_roi_manager_context()
         self.ontab_intensity(update=False)
         self.ontab_thrsh(update=False)
-        self._refresh_threshold_histogram()
 
     def get_mask(self, datastack: DataStack, display: bool = True) -> np.ndarray:
         mask = np.ones((datastack.height, datastack.width))
@@ -5245,6 +5332,13 @@ class Polarimetry(QMainWindow):
             return self._seg_mask
         return None
 
+    def _reset_ilow_to_zero(self) -> None:
+        """Reset both the Ilow numeric input and slider to 0."""
+        self.ilow_input.setText("0")
+        self.ilow_slider.blockSignals(True)
+        self.ilow_slider.setValue(0)
+        self.ilow_slider.blockSignals(False)
+
     def _current_ilow_float(self) -> float:
         try:
             return float(self.ilow_input.text())
@@ -5255,37 +5349,12 @@ class Polarimetry(QMainWindow):
                 else 0.0
             )
 
-    def _update_kept_pixels_badge(self, ilow_val: float) -> None:
-        if not hasattr(self, "datastack"):
-            self.kept_pixels_label.setText("\u2014")
-            return
-        frac = compute_retained_fraction(
-            self.datastack.intensity, ilow_val, mask=self._active_threshold_mask()
-        )
-        self.kept_pixels_label.setText(f"{frac * 100.0:.1f}% px")
-
-    def _refresh_threshold_histogram(self) -> None:
-        if not hasattr(self, "datastack"):
-            self.thrsh_histogram.set_histogram(None, 0.0)
-            self.kept_pixels_label.setText("\u2014")
-            return
-        hist = compute_intensity_histogram(
-            self.datastack.intensity,
-            nbins=128,
-            log_scale=self.hist_log_check.isChecked(),
-            mask=self._active_threshold_mask(),
-        )
-        ilow_val = self._current_ilow_float()
-        self.thrsh_histogram.set_histogram(hist, ilow_val)
-        self._update_kept_pixels_badge(ilow_val)
-
     def _apply_ilow_value(
         self,
         ilow_val: float,
         *,
         update_slider: bool = True,
         update_input: bool = True,
-        update_histogram: bool = True,
     ) -> None:
         if not hasattr(self, "datastack"):
             return
@@ -5300,81 +5369,19 @@ class Polarimetry(QMainWindow):
             self.ilow_slider.blockSignals(True)
             self.ilow_slider.setValue(int(round(frac * 1000)))
             self.ilow_slider.blockSignals(False)
-        if update_histogram:
-            self.thrsh_histogram.set_threshold(clamped)
-        self._update_kept_pixels_badge(clamped)
         if hasattr(self, "edge_contours"):
             self.compute_edges()
         self.ontab_thrsh()
 
-    def set_histogram_panel_expanded(self, expanded: bool) -> None:
-        """Expand or collapse the intensity histogram & auto-thresholding drawer."""
-        self.thrsh_hist_panel.setVisible(bool(expanded))
-        if expanded:
-            self.hist_toggle_btn.setIcon(self.icons.get("spin_down", size=12))
-            self.hist_toggle_btn.setToolTip(
-                "Hide intensity histogram and automatic thresholding"
-            )
-        else:
-            self.hist_toggle_btn.setIcon(self.icons.get("spin_up", size=12))
-            self.hist_toggle_btn.setToolTip(
-                "Show intensity histogram and automatic thresholding"
-            )
-
-    def toggle_histogram_panel(self) -> None:
-        """Toggle visibility of the intensity histogram & auto-thresholding drawer."""
-        self.set_histogram_panel_expanded(not self.thrsh_hist_panel.isVisible())
-
-    def _reset_auto_threshold_combo_to_none(self) -> None:
-        if self.auto_thrsh_combo.currentText() != "None":
-            self.auto_thrsh_combo.blockSignals(True)
-            self.auto_thrsh_combo.setCurrentText("None")
-            self.auto_thrsh_combo.blockSignals(False)
-
-    def _on_histogram_threshold_changed(self, value: float) -> None:
-        self._reset_auto_threshold_combo_to_none()
-        self._apply_ilow_value(
-            value, update_slider=True, update_input=True, update_histogram=False
-        )
-
-    def _on_auto_threshold_selected(self, _index: int = 0) -> None:
-        method = self.auto_thrsh_combo.currentText()
-        if method == "None":
-            if hasattr(self, "datastack"):
-                min_v = float(self.datastack.intensity.min())
-                self._apply_ilow_value(min_v)
-                self._update_status_bar("Auto-threshold: None (manual)")
-            return
-        self.apply_auto_threshold()
-
-    def apply_auto_threshold(self) -> None:
-        if not hasattr(self, "datastack"):
-            return
-        method = self.auto_thrsh_combo.currentText()
-        if method == "None":
-            return
-        thrsh = compute_auto_threshold(
-            self.datastack.intensity,
-            method=method,
-            mask=self._active_threshold_mask(),
-        )
-        self._apply_ilow_value(thrsh)
-        self._update_status_bar(
-            f"Auto-threshold ({method}): Ilow = {self.stack.display.format(thrsh)}"
-        )
-
     def ilow_slider_callback(self, value: int) -> None:
         if not hasattr(self, "datastack"):
             return
-        self._reset_auto_threshold_combo_to_none()
         frac = value / 1000.0
         ilow_val = (
             frac * float(np.ptp(self.datastack.intensity))
             + float(self.datastack.intensity.min())
         )
-        self._apply_ilow_value(
-            ilow_val, update_slider=False, update_input=True, update_histogram=True
-        )
+        self._apply_ilow_value(ilow_val, update_slider=False, update_input=True)
 
     def ilow2slider_callback(self) -> None:
         if not hasattr(self, "datastack"):
@@ -5383,10 +5390,7 @@ class Polarimetry(QMainWindow):
             ilow_val = float(self.ilow_input.text())
         except ValueError:
             return
-        self._reset_auto_threshold_combo_to_none()
-        self._apply_ilow_value(
-            ilow_val, update_slider=True, update_input=False, update_histogram=True
-        )
+        self._apply_ilow_value(ilow_val, update_slider=True, update_input=False)
 
     def transparency_slider_callback(self, value: int) -> None:
         self.transparency_value_label.setText(f"{value}%")
@@ -5416,7 +5420,6 @@ class Polarimetry(QMainWindow):
             self.ilow_input.setText(self.stack.display.format(ilow_val))
         self.ontab_intensity(update=False)
         self.ontab_thrsh(update=False)
-        self._refresh_threshold_histogram()
         self._update_status_bar()
 
     def rotation_callback(self, *_args: Any) -> None:
@@ -5697,7 +5700,7 @@ class Polarimetry(QMainWindow):
             "\u2022 If thresholding, always threshold before adding an ROI\n"
             "\u2022 Polygon: left-click vertices, Backspace to undo, double-click to finish\n"
             "\u2022 Freeform: right-drag contour\n"
-            "\u2022 Rectangle / Ellipse: left-drag to draw; scroll wheel or [ / ] to rotate\n"
+            "\u2022 Rectangle / Ellipse: left-drag to draw; scroll wheel or [ / ] to rotate while drawing\n"
             "\u2022 Tip: Hover an ROI center to move it, or its top-right corner to rotate it\n"
             "\u2022 Esc: cancel"
         )
@@ -8103,7 +8106,6 @@ class Polarimetry(QMainWindow):
             if params.method in ("1PF", "4POLAR 2D", "4POLAR 3D")
             else None
         )
-        auto_thrsh = self.auto_thrsh_combo.currentText()
         return BatchJobConfig(
             params=params,
             analysis_option=self.option_combo.currentText(),
@@ -8131,7 +8133,7 @@ class Polarimetry(QMainWindow):
             is_folder_batch=is_folder_batch,
             gif_contrast=max(0.01, self.contrast_intensity_slider.value() / 100.0),
             crop_limits=self.crop_limits,
-            auto_threshold_method=None if auto_thrsh == "None" else auto_thrsh,
+            auto_threshold_method=None,
         )
 
     def _set_analysis_running_ui(self, running: bool, total: int = 1) -> None:
@@ -8185,7 +8187,12 @@ class Polarimetry(QMainWindow):
         if hasattr(self, "mini_analysis_btn"):
             self.mini_analysis_btn.style().unpolish(self.mini_analysis_btn)
             self.mini_analysis_btn.style().polish(self.mini_analysis_btn)
-            self.mini_analysis_btn.setFixedSize(40, 40)
+            mini_h = (
+                self.mini_roi_mgr_btn.height()
+                if hasattr(self, "mini_roi_mgr_btn") and self.mini_roi_mgr_btn.height() > 0
+                else 32
+            )
+            self.mini_analysis_btn.setFixedSize(42, mini_h)
 
     def cancel_analysis(self) -> None:
         """Request cooperative cancellation of the active background analysis or optimization job."""

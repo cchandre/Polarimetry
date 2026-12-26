@@ -6,7 +6,17 @@ import csv
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from PySide6.QtCore import QEvent, QObject, QSize, Qt, Signal
+from PySide6.QtCore import (
+    QByteArray,
+    QEvent,
+    QMimeData,
+    QObject,
+    QPoint,
+    QSize,
+    Qt,
+    Signal,
+)
+from PySide6.QtGui import QDrag, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -412,6 +422,119 @@ class UndockedFigureWindow(QMainWindow):
         super().closeEvent(event)
 
 
+_DOCKED_CARD_MIME = "application/x-pypolar-docked-figure"
+
+
+def _decode_card_mime(mime_data: Any) -> str:
+    """Extract the ASCII card-id payload from ``mime_data`` (or ``""`` if absent)."""
+    if mime_data is None or not mime_data.hasFormat(_DOCKED_CARD_MIME):
+        return ""
+    raw_ba = mime_data.data(_DOCKED_CARD_MIME)
+    raw_bytes = bytes(raw_ba.data()) if hasattr(raw_ba, "data") else bytes(raw_ba)
+    return raw_bytes.decode("ascii", errors="ignore").strip()
+
+
+class _DockedCardHeader(QWidget):
+    """Draggable card header bar for rearranging docked figures in :class:`DockedFiguresWidget`."""
+
+    def __init__(
+        self,
+        card: QFrame,
+        owner: "DockedFiguresWidget",
+        title: str,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent or card)
+        self._card = card
+        self._owner = owner
+        self._press_pos: Optional[QPoint] = None
+        self.setObjectName("DockedCardHeader")
+        self.setStyleSheet("QWidget#DockedCardHeader { background: transparent; border: none; }")
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setToolTip("Drag to rearrange this figure in the Figures tab")
+
+        hdr = QHBoxLayout(self)
+        hdr.setContentsMargins(6, 2, 2, 2)
+        hdr.setSpacing(6)
+
+        grip = QLabel("\u22EE\u22EE", self)
+        grip.setObjectName("DragGripLabel")
+        grip.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        hdr.addWidget(grip)
+
+        lbl = QLabel(title, self)
+        lbl.setStyleSheet("font-weight: 700; border: none; background: transparent;")
+        lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        hdr.addWidget(lbl, stretch=1)
+        self.header_layout = hdr
+
+    def mousePressEvent(self, event: Any) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            self._press_pos = pos
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: Any) -> None:
+        if (
+            self._press_pos is not None
+            and (event.buttons() & Qt.MouseButton.LeftButton)
+        ):
+            pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            if (pos - self._press_pos).manhattanLength() >= QApplication.startDragDistance():
+                self._press_pos = None
+                self._owner._start_card_drag(self._card)
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+                event.accept()
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: Any) -> None:
+        self._press_pos = None
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        super().mouseReleaseEvent(event)
+
+
+class _DockedGridContainer(QWidget):
+    """Drop-target grid container coordinating card drag-and-drop reordering."""
+
+    def __init__(
+        self, owner: "DockedFiguresWidget", parent: Optional[QWidget] = None
+    ) -> None:
+        super().__init__(parent)
+        self._owner = owner
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event: Any) -> None:
+        if event.mimeData().hasFormat(_DOCKED_CARD_MIME):
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dragMoveEvent(self, event: Any) -> None:
+        if event.mimeData().hasFormat(_DOCKED_CARD_MIME):
+            pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            self._owner._handle_card_drag_move(pos)
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dragLeaveEvent(self, event: Any) -> None:
+        self._owner._clear_drag_highlights()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: Any) -> None:
+        raw = _decode_card_mime(event.mimeData())
+        if not raw:
+            event.ignore()
+            return
+        pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+        self._owner._handle_card_drop(raw, pos)
+        event.acceptProposedAction()
+
+
 class DockedFiguresWidget(QWidget):
     """Scrollable multi-column container hosting docked Matplotlib output figures."""
 
@@ -465,11 +588,13 @@ class DockedFiguresWidget(QWidget):
         self._scroll = QScrollArea(self)
         self._scroll.setWidgetResizable(True)
         self._wheel_scroll_filter = _DockedWheelScrollFilter(self._scroll, parent=self)
-        self._container = QWidget(self._scroll)
+        self._container = _DockedGridContainer(self, self._scroll)
         self._grid = QGridLayout(self._container)
         self._grid.setContentsMargins(4, 4, 4, 4)
         self._grid.setSpacing(12)
         self._scroll.setWidget(self._container)
+        self._drag_source_card: Optional[QFrame] = None
+        self._drop_target_card: Optional[QFrame] = None
         outer.addWidget(self._scroll, stretch=1)
 
     @property
@@ -491,17 +616,13 @@ class DockedFiguresWidget(QWidget):
         card_layout.setContentsMargins(6, 6, 6, 6)
         card_layout.setSpacing(4)
 
-        hdr = QHBoxLayout()
-        hdr.setContentsMargins(6, 2, 2, 2)
-        hdr.setSpacing(4)
-        lbl = QLabel(title, card)
-        lbl.setStyleSheet("font-weight: 700; border: none; background: transparent;")
-        hdr.addWidget(lbl, stretch=1)
+        header_bar = _DockedCardHeader(card, self, title, parent=card)
+        hdr = header_bar.header_layout
 
         undock_btn = IconToolButton(
             self._icons.get("open_in_new", size=16),
             tooltip="Undock figure into a separate window",
-            parent=card,
+            parent=header_bar,
             variant="ghost-icon",
             size=26,
         )
@@ -515,7 +636,7 @@ class DockedFiguresWidget(QWidget):
         close_btn = IconToolButton(
             self._icons.get("close", size=16),
             tooltip="Close this docked figure",
-            parent=card,
+            parent=header_bar,
             variant="ghost-icon",
             size=26,
         )
@@ -525,7 +646,7 @@ class DockedFiguresWidget(QWidget):
             lambda _c=False, c=card, f=fig: self._remove_card(c, f)
         )
         hdr.addWidget(close_btn)
-        card_layout.addLayout(hdr)
+        card_layout.addWidget(header_bar)
 
         if canvas_widget is None:
             canvas_widget = PyPOLARCanvasWidget(
@@ -555,6 +676,10 @@ class DockedFiguresWidget(QWidget):
         return None
 
     def _undock_card(self, card: QFrame, fig: Any) -> Optional[Any]:
+        if card is self._drop_target_card:
+            self._clear_drag_highlights()
+        if card is self._drag_source_card:
+            self._drag_source_card = None
         canvas_widget = self._card_canvases.pop(id(card), None)
         title = self._card_titles.pop(id(card), getattr(fig, "docked_title", "Figure"))
         if card in self._cards:
@@ -609,6 +734,10 @@ class DockedFiguresWidget(QWidget):
                 self._remove_card(self._cards[idx], fig)
 
     def _remove_card(self, card: QFrame, fig: Any) -> None:
+        if card is self._drop_target_card:
+            self._clear_drag_highlights()
+        if card is self._drag_source_card:
+            self._drag_source_card = None
         self._card_canvases.pop(id(card), None)
         self._card_titles.pop(id(card), None)
         if card in self._cards:
@@ -622,6 +751,8 @@ class DockedFiguresWidget(QWidget):
         self._relayout()
 
     def clear_figures(self) -> None:
+        self._clear_drag_highlights()
+        self._drag_source_card = None
         for fig in list(self._figures):
             if self._on_figure_removed is not None:
                 self._on_figure_removed(fig)
@@ -642,6 +773,124 @@ class DockedFiguresWidget(QWidget):
         self._card_titles.clear()
         self._relayout()
 
+    def move_figure(self, from_index: int, to_index: int) -> bool:
+        """Reorder a docked figure card from ``from_index`` to ``to_index``."""
+        n = len(self._cards)
+        if not (0 <= from_index < n and 0 <= to_index < n) or from_index == to_index:
+            return False
+        card = self._cards.pop(from_index)
+        fig = self._figures.pop(from_index)
+        self._cards.insert(to_index, card)
+        self._figures.insert(to_index, fig)
+        self._relayout()
+        return True
+
+    @staticmethod
+    def _set_card_prop(card: Optional[QFrame], prop: str, value: bool) -> None:
+        if card is None:
+            return
+        try:
+            if card.property(prop) != value:
+                card.setProperty(prop, value)
+                card.style().unpolish(card)
+                card.style().polish(card)
+                card.update()
+        except RuntimeError:
+            pass
+
+    def _clear_drag_highlights(self) -> None:
+        self._set_card_prop(self._drop_target_card, "dropTarget", False)
+        self._drop_target_card = None
+
+    def _card_index_at(self, container_pos: QPoint) -> int:
+        if not self._cards:
+            return -1
+        for idx, card in enumerate(self._cards):
+            if card.geometry().contains(container_pos):
+                return idx
+        # Outside card rects (e.g. in grid gap): choose card with closest center
+        best_idx = 0
+        best_dist = float("inf")
+        px, py = container_pos.x(), container_pos.y()
+        for idx, card in enumerate(self._cards):
+            c = card.geometry().center()
+            dist = (c.x() - px) ** 2 + (c.y() - py) ** 2
+            if dist < best_dist:
+                best_dist = dist
+                best_idx = idx
+        return best_idx
+
+    def _start_card_drag(self, card: QFrame) -> None:
+        if card not in self._cards or len(self._cards) < 2:
+            return
+        self._drag_source_card = card
+        self._set_card_prop(card, "dragging", True)
+
+        drag = QDrag(card)
+        mime = QMimeData()
+        mime.setData(_DOCKED_CARD_MIME, QByteArray(str(id(card)).encode("ascii")))
+        drag.setMimeData(mime)
+
+        # Render a translucent scaled snapshot of the dragged card under the cursor
+        snapshot = card.grab()
+        if not snapshot.isNull():
+            scaled = snapshot.scaledToWidth(
+                min(240, max(120, snapshot.width())),
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            ghost = QPixmap(scaled.size())
+            ghost.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(ghost)
+            painter.setOpacity(0.78)
+            painter.drawPixmap(0, 0, scaled)
+            painter.end()
+            drag.setPixmap(ghost)
+            drag.setHotSpot(QPoint(ghost.width() // 2, 16))
+
+        try:
+            drag.exec(Qt.DropAction.MoveAction)
+        finally:
+            self._clear_drag_highlights()
+            self._set_card_prop(self._drag_source_card, "dragging", False)
+            self._drag_source_card = None
+
+    def _handle_card_drag_move(self, container_pos: QPoint) -> None:
+        # Auto-scroll smoothly when dragging near the top or bottom edge of the viewport
+        vp_pos = self._container.mapTo(self._scroll.viewport(), container_pos)
+        vp_h = self._scroll.viewport().height()
+        vbar = self._scroll.verticalScrollBar()
+        edge_zone = 42
+        if vp_pos.y() < edge_zone:
+            vbar.setValue(max(vbar.minimum(), vbar.value() - 18))
+        elif vp_pos.y() > vp_h - edge_zone:
+            vbar.setValue(min(vbar.maximum(), vbar.value() + 18))
+
+        target_idx = self._card_index_at(container_pos)
+        target_card = (
+            self._cards[target_idx]
+            if 0 <= target_idx < len(self._cards)
+            and self._cards[target_idx] is not self._drag_source_card
+            else None
+        )
+        if target_card is not self._drop_target_card:
+            self._set_card_prop(self._drop_target_card, "dropTarget", False)
+            self._drop_target_card = target_card
+            self._set_card_prop(self._drop_target_card, "dropTarget", True)
+
+    def _handle_card_drop(self, card_id_str: str, container_pos: QPoint) -> bool:
+        self._clear_drag_highlights()
+        try:
+            card_id = int(card_id_str)
+        except ValueError:
+            return False
+        from_idx = next(
+            (i for i, c in enumerate(self._cards) if id(c) == card_id), -1
+        )
+        to_idx = self._card_index_at(container_pos)
+        if from_idx < 0 or to_idx < 0:
+            return False
+        return self.move_figure(from_idx, to_idx)
+
     def _relayout(self) -> None:
         while self._grid.count():
             self._grid.takeAt(0)
@@ -653,8 +902,13 @@ class DockedFiguresWidget(QWidget):
             self._grid.setColumnStretch(c, 1)
         for c in range(ncols, max(self._grid.columnCount(), 3)):
             self._grid.setColumnStretch(c, 0)
-        if self._cards:
-            self._count_label.setText(f"{len(self._cards)} docked figure(s)")
+        self._grid.activate()
+        if len(self._cards) >= 2:
+            self._count_label.setText(
+                f"{len(self._cards)} docked figures \u2014 drag a title bar to rearrange"
+            )
+        elif len(self._cards) == 1:
+            self._count_label.setText("1 docked figure")
         else:
             self._count_label.setText(
                 "No docked figures — enable 'Dock figures in Figures tab' (Options) and run analysis."

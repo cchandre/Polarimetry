@@ -5,9 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, QModelIndex, QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QDialog,
     QFileDialog,
@@ -125,6 +126,8 @@ class ROIManager(QDialog):
         self.table.setColumnWidth(self.COL_SELECT, 68)
         self.table.setColumnWidth(self.COL_DELETE, 68)
         self.table.itemChanged.connect(self._on_item_changed)
+        self.table.viewport().installEventFilter(self)
+        header.installEventFilter(self)
         layout.addWidget(self.table, stretch=1)
 
         # Bottom action buttons
@@ -167,6 +170,51 @@ class ROIManager(QDialog):
         apply_uniform_icon_spacing(self)
 
         self.set_rois(rois)
+
+    def _deactivate_active_cell(self) -> None:
+        """Commit any open cell editor and clear the active cell selection/focus."""
+        fw = QApplication.focusWidget()
+        if fw is not None and fw is not self.table and self.table.isAncestorOf(fw):
+            fw.clearFocus()
+        if self.table.state() == QAbstractItemView.State.EditingState:
+            cur_item = self.table.currentItem()
+            if cur_item is not None:
+                self.table.closePersistentEditor(cur_item)
+        self.table.clearSelection()
+        self.table.setCurrentIndex(QModelIndex())
+        if self.table.hasFocus():
+            self.table.clearFocus()
+
+    def event(self, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.WindowDeactivate:
+            self._deactivate_active_cell()
+        return super().event(event)
+
+    def changeEvent(self, event: QEvent) -> None:
+        if (
+            event.type() == QEvent.Type.ActivationChange
+            and not self.isActiveWindow()
+        ):
+            self._deactivate_active_cell()
+        super().changeEvent(event)
+
+    def mousePressEvent(self, event: Any) -> None:
+        self._deactivate_active_cell()
+        super().mousePressEvent(event)
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.MouseButtonPress:
+            if obj is self.table.viewport():
+                pos = (
+                    event.position().toPoint()
+                    if hasattr(event, "position")
+                    else event.pos()
+                )
+                if not self.table.indexAt(pos).isValid():
+                    self._deactivate_active_cell()
+            elif obj is self.table.horizontalHeader():
+                self._deactivate_active_cell()
+        return super().eventFilter(obj, event)
 
     def set_context(
         self,

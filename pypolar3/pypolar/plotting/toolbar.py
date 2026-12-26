@@ -716,6 +716,7 @@ class PyPOLARCanvasWidget(QWidget):
         layout.setSpacing(0)
 
         self.canvas = FigureCanvasQTAgg(fig)
+        self.canvas.setMinimumSize(0, 0)
         self.canvas.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
@@ -732,6 +733,7 @@ class PyPOLARCanvasWidget(QWidget):
             show_toolbar_coords=False,
             embed_cursor_hud=not use_bottom_right,
         )
+        self.toolbar.setMinimumWidth(0)
         tb_layout.addWidget(self.toolbar)
 
         if use_bottom_right:

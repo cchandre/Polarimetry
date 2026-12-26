@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -91,13 +92,13 @@ class CropManagerDialog(QDialog):
         super().__init__(parent or app)
         self.app = app
         self.setWindowTitle("PyPOLAR Crop Manager")
-        self.setMinimumWidth(620)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 18, 20, 18)
-        layout.setSpacing(14)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(10)
 
         header = QHBoxLayout()
+        header.setSpacing(12)
         title = QLabel("Define xlim and ylim", self)
         title.setObjectName("CardTitle")
         header.addWidget(title)
@@ -111,26 +112,42 @@ class CropManagerDialog(QDialog):
 
         self.spinboxes: List[QSpinBox] = []
         grid = QGridLayout()
-        grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(10)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(8)
 
-        grid.addWidget(QLabel("\u2B62 xlim", self), 0, 0)
-        grid.addWidget(QLabel("\u2B63 ylim", self), 1, 0)
+        self._xlim_label = QLabel("\u2B62 xlim", self)
+        self._ylim_label = QLabel("\u2B63 ylim", self)
+        for lbl in (self._xlim_label, self._ylim_label):
+            lbl.setSizePolicy(
+                QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred
+            )
+        grid.addWidget(self._xlim_label, 0, 0)
+        grid.addWidget(self._ylim_label, 1, 0)
 
         positions = ((0, 1), (0, 2), (1, 1), (1, 2))
         placeholders = ("x min", "x max", "y min", "y max")
         for (row_i, col_i), tip in zip(positions, placeholders):
             sb = QSpinBox(self)
+            sb.setProperty("compact", True)
             sb.setToolTip(tip)
             sb.setAlignment(Qt.AlignmentFlag.AlignCenter)
             sb.editingFinished.connect(self.apply_crop_limits)
             grid.addWidget(sb, row_i, col_i)
             self.spinboxes.append(sb)
-        layout.addLayout(grid)
+        grid.setColumnStretch(0, 0)
+        grid.setColumnStretch(1, 0)
+        grid.setColumnStretch(2, 0)
+        grid_row = QHBoxLayout()
+        grid_row.setContentsMargins(0, 0, 0, 0)
+        grid_row.addStretch(1)
+        grid_row.addLayout(grid)
+        grid_row.addStretch(1)
+        layout.addLayout(grid_row)
         self.sync_to_image_size(reset_values=(self.app.crop_limits is None))
 
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
+        btn_row.setSpacing(6)
         actions = (
             (
                 "Get",
@@ -173,6 +190,29 @@ class CropManagerDialog(QDialog):
             btn_row.addWidget(btn)
         layout.addLayout(btn_row)
         apply_uniform_icon_spacing(self)
+        self.adjustSize()
+
+    @staticmethod
+    def _zero_based_to_display_limits(
+        x0: int, x1: int, y0: int, y1: int, width: int, height: int
+    ) -> Tuple[int, int, int, int]:
+        """Convert 0-based crop limits ``(x0, x1, y0, y1)`` to 1-based spinner values."""
+        lo_x, hi_x, lo_y, hi_y = clamp_crop_limits(x0, x1, y0, y1, width, height)
+        return (
+            max(1, min(width, lo_x + 1)),
+            max(1, min(width, hi_x)),
+            max(1, min(height, lo_y + 1)),
+            max(1, min(height, hi_y)),
+        )
+
+    @staticmethod
+    def _display_to_zero_based_limits(
+        x0: int, x1: int, y0: int, y1: int, width: int, height: int
+    ) -> Tuple[int, int, int, int]:
+        """Convert 1-based spinner limits ``(x0, x1, y0, y1)`` to 0-based slice limits."""
+        lo_x, hi_x = sorted((int(x0), int(x1)))
+        lo_y, hi_y = sorted((int(y0), int(y1)))
+        return clamp_crop_limits(lo_x - 1, hi_x, lo_y - 1, hi_y, width, height)
 
     @staticmethod
     def _figure_image_size(
@@ -204,20 +244,24 @@ class CropManagerDialog(QDialog):
         height: int,
         vals: Tuple[int, int, int, int],
     ) -> None:
-        ranges = ((0, width), (0, width), (0, height), (0, height))
+        w = max(1, int(width))
+        h = max(1, int(height))
+        ranges = ((1, w), (1, w), (1, h), (1, h))
         for sb, (lo, hi), val in zip(self.spinboxes, ranges, vals):
             sb.blockSignals(True)
             sb.setRange(lo, hi)
-            sb.setValue(int(val))
+            sb.setValue(max(lo, min(hi, int(val))))
             sb.blockSignals(False)
 
     def sync_to_image_size(self, reset_values: bool = True) -> None:
         """Update spinbox bounds (and optionally values) to match the current image size."""
         width, height = self._image_size()
         if reset_values or self.app.crop_limits is None:
-            vals = (0, width, 0, height)
+            vals = (1, width, 1, height)
         else:
-            vals = clamp_crop_limits(*self.app.crop_limits, width, height)
+            vals = self._zero_based_to_display_limits(
+                *self.app.crop_limits, width, height
+            )
         self._set_spinbox_bounds_and_values(width, height, vals)
 
     def current_limits(self) -> Tuple[int, int, int, int]:
@@ -225,7 +269,7 @@ class CropManagerDialog(QDialog):
 
     def _initial_limits(self) -> List[int]:
         width, height = self._image_size()
-        return [0, width, 0, height]
+        return [1, width, 1, height]
 
     def get_axes(self) -> None:
         if not plt.get_fignums():
@@ -235,11 +279,14 @@ class CropManagerDialog(QDialog):
         if getattr(fig, "type", None) in ("Sticks", "Composite", "Intensity") and fig.axes:
             ax = fig.axes[0]
             fig_w, fig_h = self._figure_image_size(fig, fallback=self._image_size())
-            vals = axis_limits_to_crop_limits(
+            zero_vals = axis_limits_to_crop_limits(
                 ax.get_xlim(), ax.get_ylim(), fig_w, fig_h
             )
-            self._set_spinbox_bounds_and_values(fig_w, fig_h, vals)
-            self.app.crop_limits = vals
+            disp_vals = self._zero_based_to_display_limits(
+                *zero_vals, fig_w, fig_h
+            )
+            self._set_spinbox_bounds_and_values(fig_w, fig_h, disp_vals)
+            self.app.crop_limits = zero_vals
         else:
             prompt_action(
                 self,
@@ -251,8 +298,11 @@ class CropManagerDialog(QDialog):
 
     def apply_crop_limits(self) -> None:
         width, height = self._image_size()
-        x0, x1, y0, y1 = clamp_crop_limits(*self.current_limits(), width, height)
-        self._set_spinbox_bounds_and_values(width, height, (x0, x1, y0, y1))
+        x0, x1, y0, y1 = self._display_to_zero_based_limits(
+            *self.current_limits(), width, height
+        )
+        disp_vals = self._zero_based_to_display_limits(x0, x1, y0, y1, width, height)
+        self._set_spinbox_bounds_and_values(width, height, disp_vals)
         self.app.crop_limits = (x0, x1, y0, y1)
         figs = self.app._all_output_figures()
         if not figs:
@@ -315,7 +365,10 @@ class CropManagerDialog(QDialog):
     def create_roi_from_crop(self) -> None:
         if not hasattr(self.app, "datastack"):
             return
-        x0, x1, y0, y1 = self.current_limits()
+        width, height = self._image_size()
+        x0, x1, y0, y1 = self._display_to_zero_based_limits(
+            *self.current_limits(), width, height
+        )
         roix = np.asarray([x0, x1, x1, x0], dtype=float)
         roiy = np.asarray([y1, y1, y0, y0], dtype=float)
         fig_rot = self.app.figure_rotation_spin.value()

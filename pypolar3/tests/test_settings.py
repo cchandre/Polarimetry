@@ -138,9 +138,11 @@ class TestSettings(unittest.TestCase):
         app = QApplication.instance() or QApplication([])
         backend = _FakeQSettings()
         store = SettingsStore(backend=backend)
-        # Seed store with non-default analysis parameters from a previous session
+        # Seed store with non-default window size and analysis parameters from a previous session
         store.save(
             AppSettings(
+                window_width=1400,
+                window_height=980,
                 method="SHG",
                 pixel_size=120,
                 show_figures=(True, True, False, True),
@@ -174,6 +176,20 @@ class TestSettings(unittest.TestCase):
             ):
                 win._restore_settings()
             app.processEvents()
+
+            # Reopening always restores 2/3 of the active screen height (ignoring saved window_height)
+            from PySide6.QtGui import QGuiApplication
+
+            scr = win.screen() or QGuiApplication.primaryScreen()
+            if scr is not None:
+                expected_h = max(
+                    win.minimumHeight(),
+                    min(
+                        scr.availableGeometry().height(),
+                        int(round(scr.geometry().height() * (2.0 / 3.0))),
+                    ),
+                )
+                self.assertEqual(win.height(), expected_h)
 
             defaults = AppSettings()
             self.assertEqual(win.method_combo.currentText(), defaults.method)
@@ -213,7 +229,6 @@ class TestSettings(unittest.TestCase):
             self.assertEqual(win.stick_x_spin.value(), defaults.stick_x)
             self.assertEqual(win.stick_y_spin.value(), defaults.stick_y)
             self.assertEqual(win.histo_nbins_spin.value(), defaults.histo_nbins)
-            self.assertEqual(win.hist_log_check.isChecked(), defaults.hist_log_scale)
             # Startup theme matches the Desktop theme rather than previous session
             self.assertEqual(win.theme_mode, "light")
 

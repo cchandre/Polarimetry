@@ -248,6 +248,20 @@ class TestTheme(unittest.TestCase):
         app = QApplication.instance() or QApplication([])
         win = Polarimetry()
         try:
+            # Startup height is always 2/3 of the active screen height (clamped to min/available)
+            from PySide6.QtGui import QGuiApplication
+
+            scr = win.screen() or QGuiApplication.primaryScreen()
+            if scr is not None:
+                expected_h = max(
+                    win.minimumHeight(),
+                    min(
+                        scr.availableGeometry().height(),
+                        int(round(scr.geometry().height() * (2.0 / 3.0))),
+                    ),
+                )
+                self.assertEqual(win.height(), expected_h)
+
             win.resize(1120, 760)
             win.show()
             app.processEvents()
@@ -255,6 +269,24 @@ class TestTheme(unittest.TestCase):
             self.assertTrue(win.mini_sidebar.isHidden())
             self.assertTrue(win.sidebar_toggle_btn.sidebar_open)
             self.assertIn("Hide left panel", win.sidebar_toggle_btn.toolTip())
+
+            # All sidebar buttons match dropdown menu height (32 px)
+            combo_h = win.method_combo.height()
+            self.assertEqual(combo_h, 32)
+            for ctrl in (
+                win.open_combo,
+                win.option_combo,
+                win._sidebar_roi_split,
+                win._sidebar_roi_mgr_btn,
+                win._sidebar_crop_mgr_btn,
+                win.analysis_button,
+                win._sidebar_close_figs_btn,
+            ):
+                self.assertEqual(
+                    ctrl.height(),
+                    combo_h,
+                    f"Control {ctrl.objectName() or type(ctrl).__name__} height {ctrl.height()} != combo height {combo_h}",
+                )
 
             full_ys = (
                 win._sidebar_brand_btn.y(),
@@ -288,20 +320,22 @@ class TestTheme(unittest.TestCase):
                     2,
                     f"Mini sidebar button y={mini_btn.y()} did not align with full y={expected_y}",
                 )
-            self.assertEqual(win.mini_analysis_btn.width(), 40)
-            self.assertEqual(win.mini_analysis_btn.height(), 40)
+            # Run Analysis and Close Figures match ROI Manager button size in compact mode
+            ref_size = win.mini_roi_mgr_btn.size()
+            self.assertEqual(win.mini_add_roi_btn.size(), ref_size)
+            self.assertEqual(win.mini_crop_mgr_btn.size(), ref_size)
+            self.assertEqual(win.mini_analysis_btn.size(), ref_size)
+            self.assertEqual(win.mini_close_figs_btn.size(), ref_size)
 
-            # While analysis is running in compact mode, mini Run Analysis stays a solid 40x40 square
+            # While analysis is running in compact mode, mini Run Analysis keeps the exact same size
             win._set_analysis_running_ui(True, total=2)
             app.processEvents()
             self.assertEqual(win.mini_analysis_btn.property("variant"), "tool-danger-filled")
-            self.assertEqual(win.mini_analysis_btn.width(), 40)
-            self.assertEqual(win.mini_analysis_btn.height(), 40)
+            self.assertEqual(win.mini_analysis_btn.size(), ref_size)
             win._set_analysis_running_ui(False)
             app.processEvents()
             self.assertEqual(win.mini_analysis_btn.property("variant"), "tool-primary")
-            self.assertEqual(win.mini_analysis_btn.width(), 40)
-            self.assertEqual(win.mini_analysis_btn.height(), 40)
+            self.assertEqual(win.mini_analysis_btn.size(), ref_size)
 
             # Click wedge again to reopen left panel -> hides mini rail
             win.sidebar_toggle_btn.click()
@@ -362,12 +396,15 @@ class TestTheme(unittest.TestCase):
                         f"({heights_before[id(b)]} -> {b.height()})",
                     )
 
-            # At minimum window size, Options/About fit without horizontal scrolling
-            # and left-panel buttons & cards keep comfortable minimum spacing
+            # Resizing down to minimum window size succeeds cleanly with scrollbars
+            # while left-panel buttons preserve comfortable minimum spacing
             from PySide6.QtWidgets import QScrollArea
 
             win.resize(win.minimumWidth(), win.minimumHeight())
             app.processEvents()
+            self.assertEqual(win.width(), win.minimumWidth())
+            self.assertEqual(win.height(), win.minimumHeight())
+            self.assertGreater(win._sidebar_scroll.verticalScrollBar().maximum(), 0)
             self.assertGreaterEqual(
                 win._sidebar_roi_mgr_btn.y()
                 - (win._sidebar_roi_split.y() + win._sidebar_roi_split.height()),
@@ -383,6 +420,9 @@ class TestTheme(unittest.TestCase):
                 - (win.analysis_button.y() + win.analysis_button.height()),
                 8,
             )
+            # At compact desktop width (940x760), Options/About still fit without horizontal scrolling
+            win.resize(940, 760)
+            app.processEvents()
             for tab_name in ("Options", "Advanced", "About"):
                 tab_idx = next(
                     i
@@ -398,7 +438,7 @@ class TestTheme(unittest.TestCase):
                     self.assertEqual(
                         scroll_area.horizontalScrollBar().maximum(),
                         0,
-                        f"{tab_name} tab required horizontal scrolling at minimum window width "
+                        f"{tab_name} tab required horizontal scrolling at 940px width "
                         f"(max={scroll_area.horizontalScrollBar().maximum()})",
                     )
                 if tab_name == "Options":
@@ -650,9 +690,38 @@ class TestTheme(unittest.TestCase):
             ]
             win.set_theme_mode("dark")
             win.no_background_button.setChecked(False)
+            win.ontab_intensity(update=False)
             win.ontab_thrsh(update=False)
             self.assertEqual(to_hex(win.thrsh_axis.patches[-1].get_edgecolor()), "#ffffff")
             self.assertEqual(to_hex(win.thrsh_axis.texts[-1].get_color()), "#ffffff")
+
+            # ROI labels are offset strictly outside the ROI boundary (never touching the ROI)
+            for roi_ax in (win.intensity_axis, win.thrsh_axis):
+                roi_lbl = roi_ax.texts[-1]
+                self.assertEqual(roi_lbl.anncoords, "offset points")
+                self.assertGreater(abs(roi_lbl.xyann[0]) + abs(roi_lbl.xyann[1]), 0.0)
+                self.assertEqual(roi_lbl.xy[1], 2.0)  # topmost ROI vertex y=2.0
+                self.assertGreater(roi_lbl.xyann[1], 0.0)  # offset strictly above ROI
+                self.assertLessEqual(roi_lbl.xyann[1], 3.5)  # close without touching
+                self.assertEqual(roi_lbl.get_va(), "bottom")
+
+            # Focused spinner & entry box QSS uses unified input background and surrounds only the entry box in orange
+            qss_dark = build_stylesheet(theme_mode="dark")
+            qss_light = build_stylesheet(theme_mode="light")
+            for qss_mode, pal in ((qss_dark, get_palette("dark")), (qss_light, get_palette("light"))):
+                self.assertIn("QSpinBox::down-button:focus", qss_mode)
+                self.assertIn("QSpinBox::up-button:focus", qss_mode)
+                self.assertIn("QSpinBox::down-button:disabled:focus", qss_mode)
+                self.assertIn("QSpinBox::up-button:disabled:focus", qss_mode)
+                self.assertIn("QSpinBox::down-button:off:focus", qss_mode)
+                self.assertIn("QSpinBox::up-button:off:focus", qss_mode)
+                self.assertIn("QSpinBox QLineEdit, QDoubleSpinBox QLineEdit", qss_mode)
+                self.assertIn("QComboBox QLineEdit", qss_mode)
+                self.assertIn(f"background-color: {pal.bg_input};", qss_mode)
+                self.assertIn(f"border-right-color: {pal.orange[0]};", qss_mode)
+                self.assertIn(f"border-left-color: {pal.orange[0]};", qss_mode)
+                self.assertNotIn("QSpinBox:focus::down-button", qss_mode)
+                self.assertNotIn("QSpinBox:focus::up-button", qss_mode)
 
             # Switching to Light mode with light background flips ROIs to black
             win.set_theme_mode("light")
@@ -785,15 +854,97 @@ class TestTheme(unittest.TestCase):
                         int(Qt.AlignmentFlag.AlignCenter),
                     )
 
-                # Add ROI tooltip reminds users to threshold before drawing, and Crop Manager Resize tooltip explains double-click
+                # Add ROI tooltip reminds users to threshold before drawing & specifies "rotate while drawing"
                 self.assertIn(
                     "If thresholding, always threshold before adding an ROI",
                     win.add_roi_button.toolTip(),
                 )
+                self.assertIn("rotate while drawing", win.add_roi_button.toolTip())
+
+                # ROI Manager deactivates the active cell when clicking outside it or outside the window
+                roi_mgr.show()
+                roi_mgr.activateWindow()
+                roi_mgr.table.setCurrentCell(0, 2)
+                app.processEvents()
+                self.assertEqual(roi_mgr.table.currentRow(), 0)
+                QApplication.sendEvent(roi_mgr, QEvent(QEvent.Type.WindowDeactivate))
+                app.processEvents()
+                self.assertEqual(roi_mgr.table.currentRow(), -1)
+                self.assertEqual(len(roi_mgr.table.selectedItems()), 0)
+
+                # Histogram mean ± std result text is horizontally centered with respect to the histogram axis
+                # and normal histograms (Psi, S2, S4, S_SHG) keep the bottom xlabel fully inside the figure
+                from matplotlib.backends.backend_agg import FigureCanvasAgg
+                from matplotlib.figure import Figure as MplFigure
+
+                from pypolar.core.models import Variable
+
+                for htype, var_name in (
+                    ("normal", "Psi"),
+                    ("normal", "S2"),
+                    ("normal", "S4"),
+                    ("normal", "S_SHG"),
+                    ("polar1", "Rho"),
+                    ("polar2", "Eta"),
+                    ("polar3", "Rho_contour"),
+                ):
+                    h_var = Variable(var_name, np.full((4, 4), 45.0 if htype != "normal" or var_name == "Psi" else 0.5))
+                    h_fig = MplFigure(figsize=(5.5, 5.5))
+                    FigureCanvasAgg(h_fig)
+                    h_var.histo(
+                        np.ones((4, 4), dtype=bool),
+                        htype=htype,
+                        vmin=0.0 if var_name not in ("S4", "S_SHG") else -1.0,
+                        vmax=180.0 if var_name in ("Rho", "Rho_contour", "Psi") else (90.0 if var_name == "Eta" else 1.0),
+                        fig=h_fig,
+                    )
+                    ann = h_fig.axes[0].texts[0]
+                    self.assertEqual(ann.get_ha(), "center")
+                    self.assertAlmostEqual(float(ann.xy[0]), 0.5, places=6)
+                    if htype == "normal":
+                        h_fig.canvas.draw()
+                        renderer = h_fig.canvas.get_renderer()
+                        lbl_bbox = h_fig.axes[0].xaxis.label.get_window_extent(renderer)
+                        self.assertGreaterEqual(lbl_bbox.y0, 0.0)
+                        self.assertGreater(h_fig.axes[0].get_position().y0, 0.12)
+
+                # Dropping a mask or ROI resets Ilow to 0 before rendering Thresholding/Mask
+                import tempfile
+
+                from PIL import Image as PilImage
+
+                from pypolar.io.writers import save_rois_pyroi
+
+                with tempfile.TemporaryDirectory() as tmp_drop:
+                    tmp_dir = Path(tmp_drop)
+                    mask_png = tmp_dir / "drop_mask.png"
+                    arr_mask = np.zeros((16, 16), dtype=np.uint8)
+                    arr_mask[4:12, 4:12] = 255
+                    PilImage.fromarray(arr_mask).save(mask_png)
+
+                    win.tabs.setCurrentIndex(0)
+                    win.ilow_slider.setValue(500)
+                    win.ilow_input.setText("150")
+                    win.handle_dropped_paths([mask_png])
+                    self.assertEqual(win.ilow_input.text(), "0")
+                    self.assertEqual(win.ilow_slider.value(), 0)
+                    self.assertEqual(win.tabs.currentIndex(), 1)
+
+                    roi_file = tmp_dir / "drop_rois.pyroi"
+                    save_rois_pyroi(rois_sample, roi_file)
+                    win.tabs.setCurrentIndex(0)
+                    win.ilow_slider.setValue(500)
+                    win.ilow_input.setText("150")
+                    win.handle_dropped_paths([roi_file])
+                    self.assertEqual(win.ilow_input.text(), "0")
+                    self.assertEqual(win.ilow_slider.value(), 0)
+                    self.assertEqual(win.tabs.currentIndex(), 1)
                 from pypolar.ui.dialogs import CropManagerDialog
 
                 crop_dlg = CropManagerDialog(win)
                 try:
+                    crop_dlg.show()
+                    app.processEvents()
                     resize_btn = next(
                         b
                         for b in crop_dlg.findChildren(QPushButton)
@@ -803,6 +954,22 @@ class TestTheme(unittest.TestCase):
                         "double-click a figure to define it as the active one",
                         resize_btn.toolTip(),
                     )
+                    # Crop Manager uses 1-based minimums, compact 4-digit spinners, and tight xlim/ylim spacing
+                    for sb in crop_dlg.spinboxes:
+                        self.assertEqual(sb.minimum(), 1)
+                        self.assertLessEqual(sb.width(), 124)
+                        self.assertGreaterEqual(sb.lineEdit().width(), 44)
+                    self.assertEqual(crop_dlg.current_limits(), (1, 16, 1, 16))
+                    xlim_gap = crop_dlg.spinboxes[0].x() - (
+                        crop_dlg._xlim_label.x() + crop_dlg._xlim_label.width()
+                    )
+                    self.assertLessEqual(xlim_gap, 12)
+                    left_margin = crop_dlg._xlim_label.x()
+                    right_margin = crop_dlg.width() - (
+                        crop_dlg.spinboxes[1].x() + crop_dlg.spinboxes[1].width()
+                    )
+                    self.assertLessEqual(abs(left_margin - right_margin), 2)
+                    self.assertLess(crop_dlg.width(), 560)
                 finally:
                     crop_dlg.close()
 
@@ -955,8 +1122,89 @@ class TestTheme(unittest.TestCase):
                 # Wheel scrolling over the redocked figure works again
                 _send_wheel(first_cw.canvas, -120)
                 self.assertGreater(vbar.value(), 0)
+
+                # Drag-and-drop / rearranging docked figures reorders cards & figures cleanly
+                from PySide6.QtCore import QByteArray, QMimeData, QPointF as _QPointF
+                from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent
+
+                from pypolar.ui.results_panel import _DOCKED_CARD_MIME
+
+                f0, f1, f2 = docked_panel.figures
+                self.assertTrue(docked_panel.move_figure(0, 2))
+                self.assertEqual(docked_panel.figures, [f1, f2, f0])
+
+                # Simulate drag-enter, drag-move, and drop of card 2 (f0) onto card 0's position
+                app.processEvents()
+                src_card = docked_panel._cards[2]
+                dst_card = docked_panel._cards[0]
+                dst_center = dst_card.geometry().center()
+                mime = QMimeData()
+                mime.setData(
+                    _DOCKED_CARD_MIME,
+                    QByteArray(str(id(src_card)).encode("ascii")),
+                )
+                enter_ev = QDragEnterEvent(
+                    dst_center,
+                    Qt.DropAction.MoveAction,
+                    mime,
+                    Qt.MouseButton.LeftButton,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+                enter_ev.ignore()
+                QApplication.sendEvent(docked_panel._container, enter_ev)
+                self.assertTrue(enter_ev.isAccepted())
+
+                move_ev = QDragMoveEvent(
+                    dst_center,
+                    Qt.DropAction.MoveAction,
+                    mime,
+                    Qt.MouseButton.LeftButton,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+                move_ev.ignore()
+                QApplication.sendEvent(docked_panel._container, move_ev)
+                self.assertTrue(move_ev.isAccepted())
+                self.assertIs(docked_panel._drop_target_card, dst_card)
+
+                drop_ev = QDropEvent(
+                    _QPointF(float(dst_center.x()), float(dst_center.y())),
+                    Qt.DropAction.MoveAction,
+                    mime,
+                    Qt.MouseButton.LeftButton,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+                drop_ev.ignore()
+                QApplication.sendEvent(docked_panel._container, drop_ev)
+                self.assertTrue(drop_ev.isAccepted())
+                app.processEvents()
+                self.assertEqual(docked_panel.figures, [f0, f1, f2])
+                # Order persists when changing grid column count
+                docked_panel._cols_combo.setCurrentText("2")
+                app.processEvents()
+                self.assertEqual(docked_panel.figures, [f0, f1, f2])
             finally:
                 docked_panel.close()
+
+            # Thresholding/Mask bottom bar keeps only Ilow/Transparency (no histogram/filter drawer)
+            # and matches the Intensity tab's bottom bar & canvas height identically
+            self.assertFalse(hasattr(win, "hist_toggle_btn"))
+            self.assertFalse(hasattr(win, "thrsh_hist_panel"))
+            self.assertFalse(hasattr(win, "thrsh_histogram"))
+            self.assertFalse(hasattr(win, "auto_thrsh_combo"))
+            self.assertFalse(hasattr(win, "hist_log_check"))
+            self.assertTrue(hasattr(win, "ilow_slider"))
+            self.assertTrue(hasattr(win, "ilow_input"))
+            self.assertTrue(hasattr(win, "transparency_slider"))
+            win.tabs.setCurrentIndex(0)
+            app.processEvents()
+            int_bar_h = win._intensity_control_bar.height()
+            int_canvas_sz = win.intensity_canvas_widget.canvas.size()
+            win.tabs.setCurrentIndex(1)
+            app.processEvents()
+            thr_bar_h = win._thrsh_control_bar.height()
+            thr_canvas_sz = win.thrsh_canvas_widget.canvas.size()
+            self.assertEqual(int_bar_h, thr_bar_h)
+            self.assertEqual(int_canvas_sz, thr_canvas_sz)
 
             # Angle tool, contrast, Ilow, Merge Data, Dark, Rotation, Subtraction & Edge Detection tooltips
             self.assertIn(

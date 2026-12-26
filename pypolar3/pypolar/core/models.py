@@ -315,11 +315,11 @@ class Variable:
         cmap = self.get_colormap(colorblind)
 
         if htype == "normal":
-            xy = (0.3, 1.05)
+            xy = (0.5, 1.04)
             meandata = float(np.mean(data_vals)) if data_vals.size else float("nan")
             std = float(np.std(data_vals)) if data_vals.size else float("nan")
         elif htype == "polar1":
-            xy = (0.3, 0.95)
+            xy = (0.5, 0.95)
             meandata = circularmean(data_vals)
             std = (
                 float(np.std(wrapto180(2 * (data_vals - meandata)) / 2))
@@ -327,11 +327,11 @@ class Variable:
                 else float("nan")
             )
         elif htype == "polar2":
-            xy = (0.7, 0.95)
+            xy = (0.5, 0.95)
             meandata = float(np.mean(data_vals)) if data_vals.size else float("nan")
             std = float(np.std(data_vals)) if data_vals.size else float("nan")
         elif htype == "polar3":
-            xy = (0.7, 0.95)
+            xy = (0.5, 0.95)
             data_vals[data_vals >= 90] = 180 - data_vals[data_vals >= 90]
             meandata = circularmean(data_vals)
             std = (
@@ -372,7 +372,14 @@ class Variable:
         max_count = int(np.amax(distribution)) if distribution.size else 0
         ax.set_ylim(0, max(1.0, max_count * 1.1))
         text = fr"{self.latex} = {meandata:.2f} $\pm$ {std:.2f}"
-        ax.annotate(text, xy=xy, xycoords="axes fraction", fontsize=DEFAULT_FONTSIZE)
+        ax.annotate(
+            text,
+            xy=xy,
+            xycoords="axes fraction",
+            ha="center",
+            va="bottom",
+            fontsize=DEFAULT_FONTSIZE,
+        )
         ax.values = data_vals  # type: ignore[attr-defined]
 
         if is_polar:
@@ -393,7 +400,7 @@ class Variable:
             )
         else:
             ax.set_xlim((vmin_, vmax_))
-            ax.set_xlabel(self.latex, fontsize=20)
+            ax.set_xlabel(self.latex, fontsize=20, labelpad=6)
             is_psi = self.name in ("Psi", "Psi_contour")
             suffix = "\u00B0" if is_psi else ""
             precision = ".0f" if is_psi else ".2f"
@@ -404,6 +411,19 @@ class Variable:
                 ax.xaxis.set_major_formatter(
                     mpl.ticker.FuncFormatter(lambda x, _pos: f"{x:.0f}\u00B0")
                 )
+            target_fig = ax.figure
+            if target_fig is not None:
+                import warnings
+
+                target_fig.subplots_adjust(
+                    left=0.15, right=0.95, bottom=0.18, top=0.89
+                )
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", UserWarning)
+                        target_fig.tight_layout(rect=(0.0, 0.02, 1.0, 0.93))
+                except Exception:
+                    pass
 
 
 @dataclass

@@ -930,6 +930,29 @@ def _license_text_to_rtf(
         f"\\line\\f0\\fs19\\cf2 {meta_line}"
     )
 
+    row_no_borders = (
+        "\\trbrdrt\\brdrnil\\trbrdrl\\brdrnil\\trbrdrb\\brdrnil"
+        "\\trbrdrr\\brdrnil\\trbrdrh\\brdrnil\\trbrdrv\\brdrnil"
+    )
+    left_orange_only = (
+        "\\clbrdrt\\brdrnil\\brdrw0"
+        "\\clbrdrl\\brdrs\\brdrw45\\brdrcf1"
+        "\\clbrdrb\\brdrnil\\brdrw0"
+        "\\clbrdrr\\brdrnil\\brdrw0"
+    )
+    bottom_rule_only = (
+        "\\clbrdrt\\brdrnil\\brdrw0"
+        "\\clbrdrl\\brdrnil\\brdrw0"
+        "\\clbrdrb\\brdrs\\brdrw15\\brdrcf3"
+        "\\clbrdrr\\brdrnil\\brdrw0"
+    )
+    top_rule_only = (
+        "\\clbrdrt\\brdrs\\brdrw10\\brdrcf3"
+        "\\clbrdrl\\brdrnil\\brdrw0"
+        "\\clbrdrb\\brdrnil\\brdrw0"
+        "\\clbrdrr\\brdrnil\\brdrw0"
+    )
+
     if logo_png is not None:
         hex_raw = logo_png.hex()
         hex_wrapped = "\n".join(
@@ -941,25 +964,25 @@ def _license_text_to_rtf(
             f"{hex_wrapped}\n}}"
         )
         body_parts.append(
-            "\\trowd\\trftsWidth2\\trwWidth5000"
+            f"\\trowd{row_no_borders}\\trftsWidth2\\trwWidth5000"
             "\\trpaddl40\\trpaddfl3\\trpaddr80\\trpaddfr3"
             "\\trpaddt40\\trpaddft3\\trpaddb140\\trpaddfb3"
-            "\\clvertalc\\clftsWidth2\\clwWidth700"
-            "\\clbrdrb\\brdrs\\brdrw15\\brdrcf3\\cellx1120"
-            "\\clvertalc\\clftsWidth2\\clwWidth4300"
-            "\\clbrdrb\\brdrs\\brdrw15\\brdrcf3\\cellx8600\n"
+            f"\\clvertalc{bottom_rule_only}\\clftsWidth2\\clwWidth700\\cellx1120"
+            f"\\clvertalc{bottom_rule_only}\\clftsWidth2\\clwWidth4300\\cellx8600\n"
             f"\\pard\\intbl\\qc\\sb0\\sa0 {pict_rtf}\\cell\n"
             f"\\pard\\intbl\\ql\\sb0\\sa0\\sl270\\slmult1 {header_text_rtf}\\cell\n"
             "\\row"
         )
     else:
         body_parts.append(
-            "\\trowd\\trftsWidth2\\trwWidth5000"
+            f"\\trowd{row_no_borders}\\trftsWidth2\\trwWidth5000"
             "\\trpaddl140\\trpaddfl3\\trpaddr80\\trpaddfr3"
             "\\trpaddt40\\trpaddft3\\trpaddb140\\trpaddfb3"
-            "\\clvertalc\\clftsWidth2\\clwWidth5000"
+            "\\clvertalc\\clbrdrt\\brdrnil\\brdrw0"
             "\\clbrdrl\\brdrs\\brdrw45\\brdrcf1"
-            "\\clbrdrb\\brdrs\\brdrw15\\brdrcf3\\cellx8600\n"
+            "\\clbrdrb\\brdrs\\brdrw15\\brdrcf3"
+            "\\clbrdrr\\brdrnil\\brdrw0"
+            "\\clftsWidth2\\clwWidth5000\\cellx8600\n"
             f"\\pard\\intbl\\ql\\sb0\\sa0\\sl270\\slmult1 {header_text_rtf}\\cell\n"
             "\\row"
         )
@@ -967,7 +990,7 @@ def _license_text_to_rtf(
     # Small vertical breathing space after header rule
     body_parts.append("\\pard\\sb0\\sa80\\fs12\\par")
 
-    # 2. Card-style license title + copyright anchored with PyPOLAR's orange left accent bar
+    # 2. License title + copyright anchored with PyPOLAR's orange vertical left accent line
     if license_title or copyright_lines:
         title_block_parts: List[str] = []
         if license_title:
@@ -981,18 +1004,17 @@ def _license_text_to_rtf(
             )
             title_block_parts.append(f"\\f0\\b0\\fs20\\cf2 {joined_cp}")
         body_parts.append(
-            "\\trowd\\trftsWidth2\\trwWidth5000"
+            f"\\trowd{row_no_borders}\\trftsWidth2\\trwWidth5000"
             "\\trpaddl140\\trpaddfl3\\trpaddr100\\trpaddfr3"
             "\\trpaddt30\\trpaddft3\\trpaddb30\\trpaddfb3"
-            "\\clftsWidth2\\clwWidth5000"
-            "\\clbrdrl\\brdrs\\brdrw45\\brdrcf1\\cellx8600\n"
+            f"{left_orange_only}\\clftsWidth2\\clwWidth5000\\cellx8600\n"
             "\\pard\\intbl\\ql\\sb0\\sa0\\sl276\\slmult1 "
             + "\\line ".join(title_block_parts)
             + "\\cell\n\\row"
         )
         body_parts.append("\\pard\\sb0\\sa80\\fs12\\par")
 
-    # 3. License terms, numbered clauses, and left-accented warranty disclaimer callout
+    # 3. License terms, numbered clauses, and left-accented warranty disclaimer
     for block in blocks[start_idx:]:
         lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
         if not lines:
@@ -1011,7 +1033,7 @@ def _license_text_to_rtf(
             )
             continue
 
-        # All-caps warranty disclaimer -> PyPOLAR left-accent callout box
+        # All-caps warranty disclaimer -> vertical orange left accent line (no enclosing box)
         alpha_chars = [c for c in reflowed if c.isalpha()]
         is_all_caps = bool(alpha_chars) and (
             sum(1 for c in alpha_chars if c.isupper()) / len(alpha_chars) > 0.85
@@ -1019,11 +1041,10 @@ def _license_text_to_rtf(
         if is_all_caps:
             body_parts.append("\\pard\\sb0\\sa60\\fs10\\par")
             body_parts.append(
-                "\\trowd\\trftsWidth2\\trwWidth5000"
+                f"\\trowd{row_no_borders}\\trftsWidth2\\trwWidth5000"
                 "\\trpaddl160\\trpaddfl3\\trpaddr120\\trpaddfr3"
                 "\\trpaddt80\\trpaddft3\\trpaddb80\\trpaddfb3"
-                "\\clftsWidth2\\clwWidth5000"
-                "\\clbrdrl\\brdrs\\brdrw45\\brdrcf1\\cellx8600\n"
+                f"{left_orange_only}\\clftsWidth2\\clwWidth5000\\cellx8600\n"
                 "\\pard\\intbl\\ql\\sb0\\sa0\\sl264\\slmult1"
                 "\\f0\\b\\fs18\\cf1 WARRANTY DISCLAIMER"
                 f"\\line\\f0\\b0\\fs19\\cf2 {_escape_rtf(reflowed)}\\cell\n"
@@ -1037,14 +1058,13 @@ def _license_text_to_rtf(
             f"\\f0\\b0\\fs22\\cf0 {_escape_rtf(reflowed)}\\par"
         )
 
-    # 4. Subtle branded footer with top divider and PyPOLAR links
+    # 4. Subtle branded footer with top divider and PyPOLAR links (no enclosing box)
     body_parts.append("\\pard\\sb0\\sa100\\fs10\\par")
     body_parts.append(
-        "\\trowd\\trftsWidth2\\trwWidth5000"
+        f"\\trowd{row_no_borders}\\trftsWidth2\\trwWidth5000"
         "\\trpaddl80\\trpaddfl3\\trpaddr80\\trpaddfr3"
         "\\trpaddt100\\trpaddft3\\trpaddb20\\trpaddfb3"
-        "\\clftsWidth2\\clwWidth5000"
-        "\\clbrdrt\\brdrs\\brdrw10\\brdrcf3\\cellx8600\n"
+        f"{top_rule_only}\\clftsWidth2\\clwWidth5000\\cellx8600\n"
         "\\pard\\intbl\\ql\\sb0\\sa0\\sl252\\slmult1"
         "\\f0\\b0\\fs18\\cf2 Institut Fresnel & Institut de Math\\u233?matiques de Marseille (CNRS)"
         "\\line\\f0\\b\\fs18\\cf1 fresnel.fr/polarimetry"

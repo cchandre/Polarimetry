@@ -590,10 +590,15 @@ class TestPackaging(unittest.TestCase):
             self.assertIn(b"PyPOLAR", rtf_bytes)
             self.assertIn(b"v3.0.0", rtf_bytes)
             self.assertIn(b"BSD 2-Clause License", rtf_bytes)
-            # Template 4 PyPOLAR styling: embedded PNG logo, orange accent bar, metadata, disclaimer & footer
+            # Template 4 PyPOLAR styling: embedded PNG logo, orange vertical accent bars (no boxes), metadata, disclaimer & footer
             self.assertIn(b"\\pict\\pngblip", rtf_bytes)
             self.assertIn(b"\\red255\\green127\\blue79", rtf_bytes)
-            self.assertIn(b"\\clbrdrl\\brdrs\\brdrw45\\brdrcf1", rtf_bytes)
+            self.assertIn(
+                b"\\clbrdrt\\brdrnil\\brdrw0\\clbrdrl\\brdrs\\brdrw45\\brdrcf1"
+                b"\\clbrdrb\\brdrnil\\brdrw0\\clbrdrr\\brdrnil\\brdrw0",
+                rtf_bytes,
+            )
+            self.assertIn(b"\\trbrdrt\\brdrnil", rtf_bytes)
             self.assertIn(b"License:", rtf_bytes)
             self.assertIn(b"Released:", rtf_bytes)
             self.assertIn(b"WARRANTY DISCLAIMER", rtf_bytes)
@@ -695,6 +700,27 @@ class TestPackaging(unittest.TestCase):
             self.assertEqual(
                 calls, [["open", "-a", "/System/Applications/Mail.app", mailto]]
             )
+
+        # Clicking "Send Email" in Report Bug directly launches Desktop Mail App (no secondary prompt)
+        launched: list[str] = []
+        prompt_calls = []
+
+        def _fake_prompt(_parent, **kwargs):
+            prompt_calls.append(kwargs.get("title"))
+            return "Send Email"
+
+        from pypolar.ui import widgets as ui_widgets
+
+        with (
+            mock.patch.object(ui_widgets, "prompt_action", side_effect=_fake_prompt),
+            mock.patch.object(
+                pi, "_launch_mailto", side_effect=lambda uri: (launched.append(uri), True)[1]
+            ),
+        ):
+            pi.send_bug_report_email(parent=object())
+        self.assertEqual(prompt_calls, ["Report Bug"])
+        self.assertEqual(len(launched), 1)
+        self.assertTrue(launched[0].startswith(f"mailto:{CONTACT_EMAIL}?"))
 
 
 if __name__ == "__main__":

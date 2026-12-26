@@ -134,7 +134,9 @@ class TestColorbarGenerator(unittest.TestCase):
             self.assertGreaterEqual(spin.width(), 116)
             self.assertLessEqual(spin.width(), 124)
 
-        # Live preview renders on open and matches the active theme card background
+        # Live preview renders on open with compact height and matches the active theme card background
+        self.assertLessEqual(dlg.preview_frame.height(), 110)
+        self.assertLessEqual(dlg.height(), 680)
         self.assertIsNotNone(dlg._preview_canvas)
         self.assertTrue(dlg.preview_error_label.isHidden())
         self.assertTrue(dlg.refresh_preview())
@@ -240,6 +242,31 @@ class TestColorbarGenerator(unittest.TestCase):
         self.assertEqual(dlg.vmin_spin.value(), 0.0)
         self.assertEqual(dlg.vmax_spin.value(), 90.0)
         self.assertTrue(dlg.refresh_preview())
+
+        # Clicking outside the window deactivates active spinners and the Resolution (DPI) box
+        from PySide6.QtCore import QEvent
+
+        dlg.activateWindow()
+        dlg.ticks_spin.setFocus()
+        app.processEvents()
+        self.assertIsNotNone(dlg.focusWidget())
+        QApplication.sendEvent(dlg, QEvent(QEvent.Type.WindowDeactivate))
+        app.processEvents()
+        self.assertIsNone(dlg.focusWidget())
+        self.assertFalse(dlg.ticks_spin.hasFocus())
+        self.assertFalse(dlg.ticks_spin.lineEdit().hasFocus())
+
+        dlg.activateWindow()
+        dlg.resolution_combo.setFocus()
+        app.processEvents()
+        res_le = dlg.resolution_combo.lineEdit()
+        assert res_le is not None
+        self.assertIsNotNone(dlg.focusWidget())
+        QApplication.sendEvent(dlg, QEvent(QEvent.Type.WindowDeactivate))
+        app.processEvents()
+        self.assertIsNone(dlg.focusWidget())
+        self.assertFalse(dlg.resolution_combo.hasFocus())
+        self.assertFalse(res_le.hasFocus())
 
         win = dlg.show_colorbar()
         self.assertIsNotNone(win)

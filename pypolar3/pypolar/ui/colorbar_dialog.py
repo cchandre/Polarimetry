@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QDialog,
     QDoubleSpinBox,
@@ -19,8 +21,10 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSpinBox,
     QVBoxLayout,
@@ -181,24 +185,42 @@ class ColorbarDialog(QDialog):
 
         self.setWindowTitle("PyPOLAR Colorbar Generator")
         self.setWindowFlag(Qt.WindowType.Window, True)
-        self.setMinimumWidth(680)
+        self.setMinimumWidth(620)
+        self.setMinimumHeight(380)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 16)
-        root.setSpacing(14)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(8)
 
-        subtitle = QLabel(
-            "Configure colorbar geometry, ticks, typography, and export settings, "
-            "then generate the colorbar in a new figure window.",
-            self,
+        scroll = QScrollArea(self)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        scroll.viewport().setAutoFillBackground(False)
+        self._scroll_area = scroll
+
+        content = QWidget(scroll)
+        content.setObjectName("ColorbarScrollContent")
+        content.setStyleSheet(
+            "QWidget#ColorbarScrollContent { background: transparent; }"
         )
-        subtitle.setObjectName("MutedLabel")
-        subtitle.setWordWrap(True)
-        root.addWidget(subtitle)
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(8)
+
+        def _compact_card(card: CardFrame) -> CardFrame:
+            outer = card.layout()
+            if outer is not None:
+                outer.setContentsMargins(12, 8, 12, 8)
+                outer.setSpacing(6)
+            card.body_layout.setSpacing(6)
+            return card
 
         grid = QGridLayout()
-        grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(14)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
 
         # --- Card 1: Variable & Range ---
         self.colorblind_switch = ToggleSwitch()
@@ -207,20 +229,23 @@ class ColorbarDialog(QDialog):
             "Use colorblind-friendly colormaps (colorwheel / viridis / plasma)"
         )
         self.colorblind_switch.toggled.connect(lambda _c: self._update_palette_preview())
-        cb_header = QWidget(self)
+        cb_header = QWidget(content)
         cb_header.setObjectName("ColorbarHeader")
         cb_header.setStyleSheet("QWidget#ColorbarHeader { background: transparent; }")
         cb_header_layout = QHBoxLayout(cb_header)
         cb_header_layout.setContentsMargins(0, 0, 0, 0)
-        cb_header_layout.setSpacing(8)
+        cb_header_layout.setSpacing(6)
         cb_lbl = QLabel("Colorblind", cb_header)
         cb_lbl.setObjectName("MutedLabel")
         cb_header_layout.addWidget(cb_lbl)
         cb_header_layout.addWidget(self.colorblind_switch)
 
-        data_card = CardFrame("Variable & Palette", self, header_widget=cb_header)
+        data_card = _compact_card(
+            CardFrame("Variable & Palette", content, header_widget=cb_header)
+        )
         data_form = QFormLayout()
-        data_form.setSpacing(10)
+        data_form.setHorizontalSpacing(10)
+        data_form.setVerticalSpacing(5)
 
         self.variable_combo = QComboBox(data_card)
         self.variable_combo.addItems(list(COLORBAR_VARIABLES.keys()))
@@ -247,7 +272,7 @@ class ColorbarDialog(QDialog):
         self.vmax_spin.setToolTip("Upper bound shown on the colorbar")
         data_form.addRow("Maximum value:", self.vmax_spin)
 
-        self.palette_preview = ColormapSwatch(width=160, height=14, parent=data_card)
+        self.palette_preview = ColormapSwatch(width=150, height=13, parent=data_card)
         data_form.addRow("Palette preview:", self.palette_preview)
 
         data_card.body_layout.addLayout(data_form)
@@ -255,9 +280,10 @@ class ColorbarDialog(QDialog):
         grid.addWidget(data_card, 0, 0)
 
         # --- Card 2: Layout & Ticks ---
-        layout_card = CardFrame("Layout & Ticks", self)
+        layout_card = _compact_card(CardFrame("Layout & Ticks", content))
         layout_form = QFormLayout()
-        layout_form.setSpacing(10)
+        layout_form.setHorizontalSpacing(10)
+        layout_form.setVerticalSpacing(5)
 
         self.color_combo = QComboBox(layout_card)
         self.color_combo.setEditable(True)
@@ -304,13 +330,14 @@ class ColorbarDialog(QDialog):
         grid.addWidget(layout_card, 0, 1)
 
         # --- Card 3: Typography & Export ---
-        typo_card = CardFrame("Typography & Export", self)
+        typo_card = _compact_card(CardFrame("Typography & Export", content))
         typo_grid = QGridLayout()
-        typo_grid.setHorizontalSpacing(18)
-        typo_grid.setVerticalSpacing(10)
+        typo_grid.setHorizontalSpacing(14)
+        typo_grid.setVerticalSpacing(5)
 
         left_form = QFormLayout()
-        left_form.setSpacing(10)
+        left_form.setHorizontalSpacing(10)
+        left_form.setVerticalSpacing(5)
         self.font_combo = QComboBox(typo_card)
         self.font_combo.addItems(list(COLORBAR_FONTS))
         self.font_combo.setCurrentText("Nunito")
@@ -327,7 +354,8 @@ class ColorbarDialog(QDialog):
         left_form.addRow("Font size (pt):", self.font_size_spin)
 
         right_form = QFormLayout()
-        right_form.setSpacing(10)
+        right_form.setHorizontalSpacing(10)
+        right_form.setVerticalSpacing(5)
         self.extension_combo = QComboBox(typo_card)
         self.extension_combo.addItems(list(COLORBAR_EXTENSIONS))
         self.extension_combo.setCurrentText(".tif")
@@ -350,17 +378,17 @@ class ColorbarDialog(QDialog):
 
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
-        root.addLayout(grid)
+        content_layout.addLayout(grid)
 
-        # --- Card 4: Live Preview ---
-        self.preview_info_label = QLabel("", self)
+        # --- Card 4: Live Preview (compact height with minimal vertical whitespace) ---
+        self.preview_info_label = QLabel("", content)
         self.preview_info_label.setObjectName("MutedLabel")
-        preview_card = CardFrame(
-            "Live Preview", self, header_widget=self.preview_info_label
+        preview_card = _compact_card(
+            CardFrame("Live Preview", content, header_widget=self.preview_info_label)
         )
         self.preview_frame = QFrame(preview_card)
         self.preview_frame.setObjectName("ColorbarPreviewFrame")
-        self.preview_frame.setFixedHeight(156)
+        self.preview_frame.setFixedHeight(104)
         self.preview_frame.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
         )
@@ -375,11 +403,14 @@ class ColorbarDialog(QDialog):
         self.preview_error_label.setVisible(False)
         self._preview_layout.addWidget(self.preview_error_label)
         preview_card.body_layout.addWidget(self.preview_frame)
-        root.addWidget(preview_card)
+        content_layout.addWidget(preview_card)
 
-        # --- Bottom action buttons ---
+        scroll.setWidget(content)
+        root.addWidget(scroll, stretch=1)
+
+        # --- Bottom action buttons (always visible below scrollable cards) ---
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(10)
+        btn_row.setSpacing(8)
 
         reset_btn = QPushButton("Reset Defaults", self)
         reset_btn.setIcon(icons.get("reset", size=18))
@@ -438,6 +469,66 @@ class ColorbarDialog(QDialog):
         self.type_combo.setCurrentText("horizontal")
         apply_uniform_icon_spacing(self)
         self.refresh_preview()
+
+        # Fit comfortably on small screens without overflowing available screen height
+        content_hint = content.sizeHint()
+        desired_w = max(self.minimumWidth(), content_hint.width() + 28)
+        desired_h = content_hint.height() + btn_row.sizeHint().height() + 32
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            desired_w = min(desired_w, max(self.minimumWidth(), avail.width() - 40))
+            desired_h = min(desired_h, max(self.minimumHeight(), int(avail.height() * 0.9)))
+        self.resize(desired_w, desired_h)
+
+    def _clear_active_input_focus(self) -> None:
+        """Commit and deactivate any focused spinner or editable combo box."""
+        popup = QApplication.activePopupWidget()
+        if popup is not None and (popup is self or self.isAncestorOf(popup)):
+            return
+        fw = self.focusWidget()
+        if fw is None:
+            return
+        target: QWidget = fw
+        parent = fw.parentWidget()
+        if isinstance(parent, (QSpinBox, QDoubleSpinBox, QComboBox)):
+            target = parent
+        if isinstance(target, (QSpinBox, QDoubleSpinBox)):
+            target.interpretText()
+            if target.lineEdit() is not None:
+                target.lineEdit().deselect()
+        elif isinstance(target, QComboBox) and target.lineEdit() is not None:
+            target.lineEdit().deselect()
+        if isinstance(fw, QLineEdit):
+            fw.deselect()
+        fw.clearFocus()
+        if target is not fw:
+            target.clearFocus()
+
+    def event(self, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.WindowDeactivate:
+            self._clear_active_input_focus()
+        return super().event(event)
+
+    def changeEvent(self, event: QEvent) -> None:
+        if (
+            event.type() == QEvent.Type.ActivationChange
+            and not self.isActiveWindow()
+        ):
+            self._clear_active_input_focus()
+        super().changeEvent(event)
+
+    def mousePressEvent(self, event: Any) -> None:
+        self._clear_active_input_focus()
+        super().mousePressEvent(event)
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if (
+            obj is self._preview_canvas
+            and event.type() == QEvent.Type.MouseButtonPress
+        ):
+            self._clear_active_input_focus()
+        return super().eventFilter(obj, event)
 
     def _current_initial_dir(self) -> Path:
         if self._initial_dir_provider is not None:
@@ -526,10 +617,13 @@ class ColorbarDialog(QDialog):
                     spec,
                     colorbar_type="horizontal",
                     label_side=rotated_side,
-                    figsize=3.4,
+                    figsize=2.8,
                 )
             else:
-                preview_spec = replace(spec, figsize=3.4)
+                preview_spec = replace(
+                    spec,
+                    figsize=2.2 if spec.colorbar_type.startswith("polar") else 2.8,
+                )
             fig = build_colorbar_figure(
                 preview_spec, preview_bg=get_palette().bg_card
             )
@@ -540,14 +634,18 @@ class ColorbarDialog(QDialog):
                     lbl.set_rotation(-90)
                     lbl.set_ha("center")
                     lbl.set_va(va)
-                try:
-                    import warnings
+            try:
+                import warnings
 
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore", UserWarning)
-                        fig.tight_layout()
-                except Exception:
-                    pass
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    if not spec.colorbar_type.startswith("polar"):
+                        fig.set_size_inches(5.4, 1.0, forward=False)
+                    else:
+                        fig.set_size_inches(2.4, 1.05, forward=False)
+                    fig.tight_layout(pad=0.15)
+            except Exception:
+                pass
         except Exception as exc:
             if self._preview_canvas is not None:
                 self._preview_canvas.setVisible(False)
@@ -577,6 +675,7 @@ class ColorbarDialog(QDialog):
         canvas.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
+        canvas.installEventFilter(self)
         self._preview_layout.addWidget(canvas)
         self._preview_canvas = canvas
         canvas.draw_idle()

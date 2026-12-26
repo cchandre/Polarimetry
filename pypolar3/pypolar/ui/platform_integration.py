@@ -686,60 +686,23 @@ def send_bug_report_email(parent: Any = None) -> None:
     if choice == "GitHub Issue":
         open_web(build_github_issue_url())
     elif choice == "Send Email":
-        handler_path = _get_macos_mailto_handler()
-        browser_handler = bool(handler_path and _is_browser_app_path(handler_path))
-        mail_app = _find_macos_desktop_mail_app() if browser_handler else None
-        desktop_desc = (
-            f"opens {Path(mail_app).stem} directly"
-            if mail_app
-            else "opens your system mail application (Apple Mail, Thunderbird, Outlook)"
-        )
-        mail_choice = prompt_action(
-            parent,
-            message=(
-                f"Choose how to compose your email to {CONTACT_EMAIL}:\n\n"
-                "\u2022 Desktop Mail App: "
-                f"{desktop_desc}\n"
-                "\u2022 Gmail (Web) / Outlook (Web): opens a pre-filled draft in your browser"
-            ),
-            button_labels=(
-                "Desktop Mail App",
-                "Gmail (Web)",
-                "Outlook (Web)",
-                "Cancel",
-            ),
-            title="Send Bug Report by Email",
-            pixmap=icons.pixmap("mail", size=34),
-            primary_label="",
-            button_icons={
-                "Desktop Mail App": icons.get("mail", size=18),
-                "Gmail (Web)": icons.get("open_in_new", size=18),
-                "Outlook (Web)": icons.get("open_in_new", size=18),
-                "Cancel": icons.get("close", size=18),
-            },
-        )
-        if mail_choice == "Gmail (Web)":
-            open_web(build_gmail_compose_url())
-        elif mail_choice == "Outlook (Web)":
-            open_web(build_outlook_compose_url())
-        elif mail_choice == "Desktop Mail App":
-            if not _launch_mailto(mailto_uri):
-                subject, body = _bug_report_subject_and_body()
-                cb = QApplication.clipboard()
-                if cb is not None:
-                    cb.setText(f"To: {CONTACT_EMAIL}\nSubject: {subject}\n\n{body}")
-                prompt_action(
-                    parent,
-                    message=(
-                        "No desktop email client could be opened.\n\n"
-                        f"The recipient ({CONTACT_EMAIL}), subject, and system "
-                        "information have been copied to the clipboard so you can "
-                        "paste them directly into your mail app or webmail."
-                    ),
-                    button_labels=("OK",),
-                    title="Desktop Mail App Unavailable",
-                    pixmap=icons.pixmap("mail", size=32),
-                )
+        if not _launch_mailto(mailto_uri):
+            subject, body = _bug_report_subject_and_body()
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(f"To: {CONTACT_EMAIL}\nSubject: {subject}\n\n{body}")
+            prompt_action(
+                parent,
+                message=(
+                    "No desktop email client could be opened.\n\n"
+                    f"The recipient ({CONTACT_EMAIL}), subject, and system "
+                    "information have been copied to the clipboard so you can "
+                    "paste them directly into your mail app or webmail."
+                ),
+                button_labels=("OK",),
+                title="Desktop Mail App Unavailable",
+                pixmap=icons.pixmap("mail", size=32),
+            )
     elif choice == "Copy Email & Info":
         subject, body = _bug_report_subject_and_body()
         cb = QApplication.clipboard()
