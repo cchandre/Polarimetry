@@ -7,7 +7,9 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 
 from PySide6.QtCore import (
     QEasingCurve,
+    QPoint,
     QPointF,
+    QRect,
     QRectF,
     QSize,
     Qt,
@@ -34,6 +36,8 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLayout,
+    QLayoutItem,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
@@ -176,6 +180,9 @@ def apply_uniform_icon_spacing(
     Leaves icon-only buttons untouched so centered tool icons remain perfectly centered.
     """
     for btn in root.findChildren(QPushButton):
+        sp = btn.sizePolicy()
+        if sp.verticalPolicy() != QSizePolicy.Policy.Fixed:
+            btn.setSizePolicy(sp.horizontalPolicy(), QSizePolicy.Policy.Fixed)
         if btn.icon().isNull() or not btn.text().strip():
             continue
         if btn.property("_icon_spaced"):
@@ -253,7 +260,16 @@ def load_tinted_icon(
 
 
 _VECTOR_ICONS = frozenset(
-    {"csv_file", "plot_lowest", "plot_all", "subplots", "edit_parameters", "live_fit"}
+    {
+        "csv_file",
+        "plot_lowest",
+        "plot_all",
+        "subplots",
+        "edit_parameters",
+        "live_fit",
+        "dock_in",
+        "stop",
+    }
 )
 
 
@@ -392,6 +408,32 @@ def _render_vector_pixmap(
         painter.setBrush(qc)
         for pt in (QPointF(7.3, 5.7), QPointF(12.0, 12.0), QPointF(16.7, 18.3)):
             painter.drawEllipse(pt, 1.95, 1.95)
+
+    elif stem == "dock_in":
+        # Window frame with inward arrow pointing down-left (visual inverse of open_in_new)
+        painter.setPen(_pen(2.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        frame = QPainterPath()
+        frame.moveTo(12.0, 4.5)
+        frame.lineTo(5.5, 4.5)
+        frame.quadTo(3.8, 4.5, 3.8, 6.2)
+        frame.lineTo(3.8, 18.5)
+        frame.quadTo(3.8, 20.2, 5.5, 20.2)
+        frame.lineTo(17.8, 20.2)
+        frame.quadTo(19.5, 20.2, 19.5, 18.5)
+        frame.lineTo(19.5, 12.0)
+        painter.drawPath(frame)
+        # Inward diagonal arrow from top-right into the frame
+        painter.drawLine(QPointF(20.2, 3.8), QPointF(11.0, 13.0))
+        painter.drawPolyline(
+            QPolygonF([QPointF(11.0, 7.6), QPointF(11.0, 13.0), QPointF(16.4, 13.0)])
+        )
+
+    elif stem == "stop":
+        # Solid filled square stop icon (visual counterpart to the Play triangle)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(qc)
+        painter.drawRoundedRect(QRectF(5.5, 5.5, 13.0, 13.0), 1.8, 1.8)
 
     painter.end()
     pm.setDevicePixelRatio(dpr)
@@ -571,6 +613,93 @@ class ToggleSwitch(QCheckBox):
         painter.setBrush(thumb_color)
         painter.drawEllipse(QPointF(cx, cy), thumb_r, thumb_r)
         painter.end()
+
+
+class FlowLayout(QLayout):
+    """Responsive wrapping layout that flows child widgets onto new rows when width is tight."""
+
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        *,
+        margin: int = 0,
+        h_spacing: int = 8,
+        v_spacing: int = 8,
+    ) -> None:
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self._h_space = max(0, int(h_spacing))
+        self._v_space = max(0, int(v_spacing))
+        self.setContentsMargins(margin, margin, margin, margin)
+
+    def __del__(self) -> None:
+        while self._items:
+            self.takeAt(0)
+
+    def addItem(self, item: QLayoutItem) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> Optional[QLayoutItem]:
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int) -> Optional[QLayoutItem]:
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self) -> Qt.Orientation:
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, width, 0), test_only=True)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        size += QSize(m.left() + m.right(), m.top() + m.bottom())
+        return size
+
+    def _do_layout(self, rect: QRect, *, test_only: bool) -> int:
+        m = self.contentsMargins()
+        effective = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x = effective.x()
+        y = effective.y()
+        line_height = 0
+
+        for item in self._items:
+            w = item.widget()
+            if w is not None and w.isHidden():
+                continue
+            item_size = item.sizeHint()
+            next_x = x + item_size.width() + self._h_space
+            if next_x - self._h_space > effective.right() and line_height > 0:
+                x = effective.x()
+                y = y + line_height + self._v_space
+                next_x = x + item_size.width() + self._h_space
+                line_height = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), item_size))
+            x = next_x
+            line_height = max(line_height, item_size.height())
+
+        return y + line_height - rect.y() + m.bottom()
 
 
 class SectionLabel(QLabel):

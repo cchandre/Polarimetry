@@ -17,8 +17,8 @@ import numpy as np
 from matplotlib.backend_bases import MouseEvent
 from matplotlib.figure import Figure
 from mpl_toolkits.axes_grid1 import make_axes_locatable
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer
-from PySide6.QtGui import QActionGroup, QCursor, QGuiApplication
+from PySide6.QtCore import QEvent, QLocale, QObject, QPoint, QRect, QSize, Qt, QTimer
+from PySide6.QtGui import QActionGroup, QCursor, QDoubleValidator, QGuiApplication
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -81,6 +81,7 @@ from pypolar.core.batch import (
     BatchJobConfig,
     ProcessedStackResult,
     clone_preloaded_inputs,
+    validate_batch_matching_files,
 )
 from pypolar.core.calibration import Calibration
 from pypolar.core.presets import AnalysisPreset, load_preset, save_preset
@@ -131,7 +132,9 @@ from pypolar.core.thresholding import (
 from pypolar.io.readers import (
     classify_dropped_paths,
     list_tiff_files,
+    load_and_validate_mask_file,
     load_mask_file,
+    load_mask_from_file,
     load_pyfig,
     load_registration,
     load_rois_for_stack,
@@ -233,6 +236,7 @@ from pypolar.ui.widgets import (
     ICON_TEXT_GAP_PX,
     CardFrame,
     ColormapSwatch,
+    FlowLayout,
     IconRegistry,
     IconToolButton,
     IntensityHistogramWidget,
@@ -322,6 +326,34 @@ def _qt_event_to_axes_data(
         return None
 
 
+class _ClampedDoubleValidator(QDoubleValidator):
+    """C-locale ``QDoubleValidator`` that clamps out-of-range input on ``fixup``."""
+
+    def __init__(
+        self,
+        bottom: float,
+        top: float,
+        default: float,
+        decimals: int = 4,
+        parent: Optional[QObject] = None,
+    ) -> None:
+        super().__init__(bottom, top, decimals, parent)
+        self.setNotation(QDoubleValidator.Notation.StandardNotation)
+        self.setLocale(QLocale.c())
+        self._default = float(default)
+
+    def fixup(self, text: str) -> str:
+        raw = (text or "").strip().replace(",", ".")
+        try:
+            val = float(raw)
+            if not math.isfinite(val):
+                val = self._default
+        except ValueError:
+            val = self._default
+        clamped = max(self.bottom(), min(self.top(), val))
+        return f"{clamped:g}"
+
+
 class _DropOverlay(QFrame):
     """Translucent drop-zone overlay displayed over the workspace during file drag."""
 
@@ -358,7 +390,7 @@ class _DropOverlay(QFrame):
         layout.addWidget(title)
 
         subtitle = QLabel(
-            "Supports .tif / .tiff stacks, folders, .pyfig figures, ROIs (.pyroi/.roi/.zip), .pyreg, and .json parameters",
+            "Supports .tif / .tiff stacks, folders, .pyfig figures, ROIs (.pyroi/.roi/.zip), .png masks, .pyreg, and .json parameters",
             self,
         )
         subtitle.setStyleSheet("color: #9EA6B5; font-size: 13px;")
@@ -382,7 +414,7 @@ class Polarimetry(QMainWindow):
         super().__init__()
         self.setWindowTitle("PyPOLAR")
         self.resize(*DEFAULT_WINDOW_SIZE)
-        self.setMinimumSize(940, 640)
+        self.setMinimumSize(940, 760)
         self.setAcceptDrops(True)
 
         self.icons = IconRegistry(ICONS_DIR)
@@ -408,7 +440,9 @@ class Polarimetry(QMainWindow):
         self.custom_calibration_path: str = ""
         self._seg_mask: Optional[np.ndarray] = None
         self.maskfolder: Optional[Path] = None
+        self.maskfile: Optional[Path] = None
         self.roifolder: Optional[Path] = None
+        self.roifile: Optional[Path] = None
         self.figure_links = FigureLinkManager(enabled=True)
         self._workspace_zoom_links = FigureLinkManager(enabled=True)
         self.roi_manager: Optional[ROIManager] = None
@@ -536,13 +570,16 @@ class Polarimetry(QMainWindow):
         corner_layout.setContentsMargins(0, 2, 10, 2)
         corner_layout.setSpacing(0)
         self.theme_toggle_btn = QPushButton(corner)
+        self.theme_toggle_btn.setObjectName("ThemeToggleButton")
         self.theme_toggle_btn.setProperty("variant", "ghost-icon")
         self.theme_toggle_btn.setFixedSize(28, 28)
         self.theme_toggle_btn.setIconSize(QSize(16, 16))
         self.theme_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.theme_toggle_btn.clicked.connect(self.toggle_theme_mode)
         self._update_theme_toggle_button()
-        corner_layout.addWidget(self.theme_toggle_btn)
+        corner_layout.addWidget(
+            self.theme_toggle_btn, alignment=Qt.AlignmentFlag.AlignVCenter
+        )
         self.tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
 
         root_layout.addWidget(self.tabs, stretch=1)
@@ -573,7 +610,8 @@ class Polarimetry(QMainWindow):
         self.cancel_batch_button.setProperty("variant", "danger")
         self.cancel_batch_button.setFixedHeight(22)
         self.cancel_batch_button.setStyleSheet(
-            "QPushButton { padding: 1px 10px; font-size: 11px; border-radius: 4px; }"
+            "QPushButton { padding: 1px 10px; min-height: 18px; max-height: 18px; "
+            "font-size: 11px; border-radius: 4px; }"
         )
         self.cancel_batch_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cancel_batch_button.setToolTip("Cancel the running analysis batch")
@@ -595,7 +633,7 @@ class Polarimetry(QMainWindow):
 
         self.hud_dark_pill = QLabel("Dark 0", self)
         self.hud_dark_pill.setObjectName("StatusPill")
-        self.hud_dark_pill.setToolTip("Dark background value subtracted from intensity")
+        self.hud_dark_pill.setToolTip("Dark signal value subtracted from intensity")
         sb.addPermanentWidget(self.hud_dark_pill)
 
         self.hud_offset_pill = QLabel("Offset 0\u00B0", self)
@@ -646,11 +684,10 @@ class Polarimetry(QMainWindow):
             fit_axes_to_image(
                 ax, self._bg_watermark.shape[1], self._bg_watermark.shape[0]
             )
-        shortcut = format_shortcut("Ctrl+O")
         ax.text(
             0.5,
             0.09,
-            f"Drop a TIFF file or folder here, or choose Open File\u2026 ({shortcut})",
+            "Drag and drop a TIFF file or folder here, or use Open Data menu",
             transform=ax.transAxes,
             ha="center",
             va="center",
@@ -667,11 +704,12 @@ class Polarimetry(QMainWindow):
         sidebar.setFixedWidth(SIDEBAR_WIDTH)
 
         layout = QVBoxLayout(sidebar)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(10)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(9)
 
         # Brand header
         brand_btn = QPushButton(sidebar)
+        brand_btn.setObjectName("SidebarBrandButton")
         self._sidebar_brand_btn = brand_btn
         brand_btn.setProperty("variant", "ghost")
         brand_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -699,15 +737,13 @@ class Polarimetry(QMainWindow):
         brand_row.addWidget(ver_badge)
         brand_btn.setFixedHeight(44)
         layout.addWidget(brand_btn)
-        layout.addSpacing(6)
 
         def _add_section_divider() -> QFrame:
-            layout.addSpacing(8)
+            layout.addSpacing(4)
             div = QFrame(sidebar)
             div.setObjectName("CardDivider")
             div.setFrameShape(QFrame.Shape.HLine)
             layout.addWidget(div)
-            layout.addSpacing(2)
             return div
 
         # Workflow section
@@ -926,6 +962,7 @@ class Polarimetry(QMainWindow):
         layout.addWidget(crop_mgr_btn)
         self._sidebar_div_after_figures = _add_section_divider()
 
+        layout.addSpacing(12)
         layout.addStretch(1)
 
         # Actions pinned at bottom
@@ -978,7 +1015,7 @@ class Polarimetry(QMainWindow):
         rail.setFixedWidth(68)
 
         layout = QVBoxLayout(rail)
-        layout.setContentsMargins(0, 16, 0, 16)
+        layout.setContentsMargins(0, 14, 0, 14)
         layout.setSpacing(0)
 
         # 1. PyPOLAR Logo (aligned with brand header)
@@ -1067,7 +1104,7 @@ class Polarimetry(QMainWindow):
 
         layout.addStretch(1)
 
-        # 5. Run Analysis (aligned with full Run Analysis button at bottom)
+        # 5. Run Analysis (fixed square aligned with full Run Analysis button at bottom)
         self.mini_analysis_btn = IconToolButton(
             self.icons.get("play", color="#FFFFFF", size=18),
             tooltip=f"Run Analysis ({format_shortcut('Ctrl+R')})",
@@ -1075,7 +1112,8 @@ class Polarimetry(QMainWindow):
             variant="tool-primary",
             size=40,
         )
-        self.mini_analysis_btn.setFixedSize(42, 40)
+        self.mini_analysis_btn.setObjectName("MiniAnalysisButton")
+        self.mini_analysis_btn.setFixedSize(40, 40)
         self.mini_analysis_btn.setIconSize(QSize(18, 18))
         self.mini_analysis_btn.clicked.connect(self.analysis_callback)
         layout.addWidget(
@@ -1129,14 +1167,13 @@ class Polarimetry(QMainWindow):
         roi_h = _h(roi_split, 38)
         roi_mgr_h = _h(roi_mgr, 38)
         crop_h = _h(crop_mgr, 38)
-        analysis_h = _h(analysis, 40)
         close_h = _h(close_figs, 36)
 
         self.mini_logo_btn.setFixedSize(44, brand_h)
         self.mini_add_roi_btn.setFixedSize(42, roi_h)
         self.mini_roi_mgr_btn.setFixedSize(42, roi_mgr_h)
         self.mini_crop_mgr_btn.setFixedSize(42, crop_h)
-        self.mini_analysis_btn.setFixedSize(42, analysis_h)
+        self.mini_analysis_btn.setFixedSize(40, 40)
         self.mini_close_figs_btn.setFixedSize(42, close_h)
 
         # Only override spacer heights when full sidebar has been laid out with real y coords
@@ -1144,7 +1181,7 @@ class Polarimetry(QMainWindow):
             gap1 = max(0, roi_split.y() - (brand.y() + brand_h))
             gap_rois = max(0, roi_mgr.y() - (roi_split.y() + roi_h))
             gap2 = max(0, crop_mgr.y() - (roi_mgr.y() + roi_mgr_h))
-            gap_actions = max(0, close_figs.y() - (analysis.y() + analysis_h))
+            gap_actions = max(0, close_figs.y() - (analysis.y() + 40))
 
             self._mini_gap_workflow.setFixedHeight(gap1)
             self._mini_gap_between_rois.setFixedHeight(gap_rois)
@@ -1159,8 +1196,10 @@ class Polarimetry(QMainWindow):
             self._mini_div_figures.move(div_x, div2_y)
 
             div3_y = max(0, self._sidebar_div_after_figures.y() - (crop_mgr.y() + crop_h))
-            self._mini_gap_after_crop.setFixedHeight(max(div3_y + 2, 18))
-            self._mini_div_after_figures.move(div_x, div3_y)
+            avail_after_crop = max(4, analysis.y() - (crop_mgr.y() + crop_h))
+            after_crop_h = min(max(div3_y + 2, 12), avail_after_crop)
+            self._mini_gap_after_crop.setFixedHeight(after_crop_h)
+            self._mini_div_after_figures.move(div_x, min(div3_y, max(0, after_crop_h - 1)))
 
     def _sync_mini_add_roi_state(self, checked: bool) -> None:
         if hasattr(self, "mini_add_roi_btn"):
@@ -1203,10 +1242,12 @@ class Polarimetry(QMainWindow):
             self.icons.get("contrast"),
             tooltip=(
                 "Toggle contrast (0.5 / 1.0).\n"
-                "Used for intensity display only; does not affect analysis."
+                "The chosen contrast will be the one used for the intensity images in figures.\n"
+                "Used for display only; does not affect analysis."
             ),
             parent=rail,
         )
+        self.contrast_intensity_button = contrast_btn
         contrast_btn.clicked.connect(self.contrast_intensity_button_callback)
         rail_layout.addWidget(contrast_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
 
@@ -1232,7 +1273,8 @@ class Polarimetry(QMainWindow):
             self.icons.get("square", active_color=TEXT_ON_ACCENT),
             tooltip=(
                 "Measure segment angle and length:\n"
-                "Left-click start and end points on the intensity image."
+                "Left-click start and end points on the intensity image.\n"
+                "The angle is computed counter-clockwise from the horizontal axis."
             ),
             parent=rail,
             checkable=True,
@@ -1335,9 +1377,13 @@ class Polarimetry(QMainWindow):
 
         contrast_btn = IconToolButton(
             self.icons.get("contrast"),
-            tooltip="Toggle contrast (0.5 / 1.0) on thresholded display",
+            tooltip=(
+                "Toggle contrast (0.5 / 1.0) on thresholded display.\n"
+                "Does not affect analysis."
+            ),
             parent=rail,
         )
+        self.contrast_thrsh_button = contrast_btn
         contrast_btn.clicked.connect(self.contrast_thrsh_button_callback)
         rail_layout.addWidget(contrast_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
 
@@ -1373,7 +1419,7 @@ class Polarimetry(QMainWindow):
             parent=rail,
             checkable=True,
         )
-        self.no_background_button.clicked.connect(self.no_background)
+        self.no_background_button.toggled.connect(self.no_background)
         rail_layout.addWidget(
             self.no_background_button, alignment=Qt.AlignmentFlag.AlignHCenter
         )
@@ -1414,8 +1460,8 @@ class Polarimetry(QMainWindow):
         bar = QFrame(tab)
         bar.setObjectName("ControlBar")
         bar_outer = QVBoxLayout(bar)
-        bar_outer.setContentsMargins(16, 2, 16, 6)
-        bar_outer.setSpacing(1)
+        bar_outer.setContentsMargins(16, 4, 16, 8)
+        bar_outer.setSpacing(2)
 
         # Collapsible drawer handle (wedge/triangle above the Ilow -- Transparency bar)
         handle_row = QHBoxLayout()
@@ -1496,10 +1542,16 @@ class Polarimetry(QMainWindow):
 
         # Row 2: Ilow slider + numeric entry + Transparency slider
         bar_layout = QHBoxLayout()
+        bar_layout.setContentsMargins(0, 6, 0, 0)
         bar_layout.setSpacing(12)
 
+        ilow_tip = (
+            "Intensity threshold below which pixels are masked.\n"
+            "Use the slider or enter the value manually."
+        )
         ilow_lbl = QLabel("Ilow:", bar)
         ilow_lbl.setObjectName("MutedLabel")
+        ilow_lbl.setToolTip(ilow_tip)
         bar_layout.addWidget(ilow_lbl)
 
         self.ilow_slider = QSlider(Qt.Orientation.Horizontal, bar)
@@ -1507,14 +1559,16 @@ class Polarimetry(QMainWindow):
         self.ilow_slider.setValue(0)
         self.ilow_slider.setFixedSize(180, 24)
         self.ilow_slider.setMaximumSize(180, 24)
-        self.ilow_slider.setToolTip("Intensity threshold below which pixels are masked")
+        self.ilow_slider.setToolTip(ilow_tip)
         self.ilow_slider.valueChanged.connect(self.ilow_slider_callback)
         bar_layout.addWidget(self.ilow_slider)
 
         self.ilow_input = QLineEdit("0", bar)
         self.ilow_input.setFixedWidth(86)
         self.ilow_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.ilow_input.setToolTip("Enter intensity threshold and press Enter")
+        self.ilow_input.setToolTip(
+            "Use the slider or enter the value manually (press Enter to apply)"
+        )
         self.ilow_input.returnPressed.connect(self.ilow2slider_callback)
         bar_layout.addWidget(self.ilow_input)
 
@@ -1550,9 +1604,9 @@ class Polarimetry(QMainWindow):
         scroll.setWidgetResizable(True)
         container = QWidget(scroll)
         grid = QGridLayout(container)
-        grid.setContentsMargins(20, 18, 20, 18)
-        grid.setHorizontalSpacing(18)
-        grid.setVerticalSpacing(18)
+        grid.setContentsMargins(18, 16, 18, 16)
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(16)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         scroll.setWidget(container)
@@ -1594,7 +1648,9 @@ class Polarimetry(QMainWindow):
             fig_grid.addWidget(cb_save, idx, 2, Qt.AlignmentFlag.AlignCenter)
             self.show_checks.append(cb_show)
             self.save_checks.append(cb_save)
-        fig_grid.setColumnStretch(0, 1)
+        fig_grid.setColumnStretch(0, 0)
+        fig_grid.setColumnStretch(3, 1)
+        self.figure_grid = fig_grid
         fig_card.body_layout.addLayout(fig_grid)
         fig_card.body_layout.addStretch(1)
         grid.addWidget(fig_card, 0, 0)
@@ -1607,7 +1663,7 @@ class Polarimetry(QMainWindow):
             "Variables", header_widget=self.variable_bounds_switch
         )
         self.variable_grid = QGridLayout()
-        self.variable_grid.setHorizontalSpacing(12)
+        self.variable_grid.setHorizontalSpacing(10)
         self.variable_grid.setVerticalSpacing(8)
         self.variables_card.body_layout.addLayout(self.variable_grid)
         self.variables_card.body_layout.addStretch(1)
@@ -1629,7 +1685,7 @@ class Polarimetry(QMainWindow):
         self.colorblind_checkbox.toggled.connect(self.colorblind_on_all_figures)
         pref_card.body_layout.addWidget(self.colorblind_checkbox)
 
-        self.link_figures_checkbox = QCheckBox("Link zoom / pan across figures")
+        self.link_figures_checkbox = QCheckBox("Synchronize zoom / pan across figures")
         self.link_figures_checkbox.setChecked(True)
         self.link_figures_checkbox.setToolTip(
             "Synchronize zoom and pan across Intensity, Composite, and Sticks figures for the same stack"
@@ -1658,9 +1714,13 @@ class Polarimetry(QMainWindow):
         self.histo_nbins_spin.setToolTip("Number of bins used in histograms")
         self.histo_nbins_spin.valueChanged.connect(self.update_histogram_bins)
 
-        pref_form.addRow("Pixels per stick (horizontal):", self.stick_x_spin)
-        pref_form.addRow("Pixels per stick (vertical):", self.stick_y_spin)
+        pref_form.addRow("Stick spacing X:", self.stick_x_spin)
+        pref_form.addRow("Stick spacing Y:", self.stick_y_spin)
         pref_form.addRow("Histogram bins:", self.histo_nbins_spin)
+        pref_form.setHorizontalSpacing(10)
+        pref_form.setFieldGrowthPolicy(
+            QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow
+        )
         pref_form.setLabelAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         )
@@ -1713,9 +1773,26 @@ class Polarimetry(QMainWindow):
         )
         self.scale_bar_color_combo.currentTextChanged.connect(self.scale_bar_on_all_figures)
 
-        scale_bar_form.addRow("Scale bar length (\u00b5m):", self.scale_bar_length_spin)
-        scale_bar_form.addRow("Scale bar corner:", self.scale_bar_loc_combo)
-        scale_bar_form.addRow("Scale bar color:", self.scale_bar_color_combo)
+        for spin in (
+            self.stick_x_spin,
+            self.stick_y_spin,
+            self.histo_nbins_spin,
+            self.scale_bar_length_spin,
+        ):
+            spin.setProperty("compact", True)
+            spin.setMinimumWidth(116)
+            spin.setMaximumWidth(124)
+        for combo in (self.scale_bar_loc_combo, self.scale_bar_color_combo):
+            combo.setMinimumWidth(124)
+            combo.setMaximumWidth(136)
+
+        scale_bar_form.addRow("Length (\u00b5m):", self.scale_bar_length_spin)
+        scale_bar_form.addRow("Corner:", self.scale_bar_loc_combo)
+        scale_bar_form.addRow("Color:", self.scale_bar_color_combo)
+        scale_bar_form.setHorizontalSpacing(10)
+        scale_bar_form.setFieldGrowthPolicy(
+            QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow
+        )
         scale_bar_form.setLabelAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         )
@@ -1743,11 +1820,17 @@ class Polarimetry(QMainWindow):
         export_card = CardFrame("Export", header_widget=self.per_roi_check)
         export_form = QFormLayout()
         export_form.setSpacing(10)
+        export_form.setHorizontalSpacing(10)
+        export_form.setLabelAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
 
         self.figure_ext_combo = QComboBox()
         self.figure_ext_combo.addItems(
             [".pdf", ".png", ".jpeg", ".tif", ".tif (ImageJ)", ".pyfig"]
         )
+        self.figure_ext_combo.setMinimumWidth(140)
+        self.figure_ext_combo.setMaximumWidth(160)
         self.figure_ext_combo.setEnabled(False)
         self.figure_ext_combo.setToolTip("File format for saved figures")
         export_form.addRow("Figure format:", self.figure_ext_combo)
@@ -1781,10 +1864,10 @@ class Polarimetry(QMainWindow):
         self.dock_results_checkbox.toggled.connect(self._sync_results_tab)
         export_card.body_layout.addWidget(self.dock_results_checkbox)
 
-        self.dock_figures_checkbox = QCheckBox("Dock output figures in Figures tab")
+        self.dock_figures_checkbox = QCheckBox("Dock figures in Figures tab")
         self.dock_figures_checkbox.setChecked(False)
         self.dock_figures_checkbox.setToolTip(
-            "Display generated output figures inside the main window's Figures tab instead of separate windows"
+            "Display generated figures inside the main window's Figures tab instead of separate windows"
         )
         self.dock_figures_checkbox.toggled.connect(self._sync_figures_tab)
         export_card.body_layout.addWidget(self.dock_figures_checkbox)
@@ -1792,16 +1875,10 @@ class Polarimetry(QMainWindow):
         export_card.body_layout.addStretch(1)
         grid.addWidget(export_card, 1, 1)
 
-        # 5. Tools card
+        # 5. Tools card (responsive wrapping layout avoids horizontal scrolling at min window width)
         tools_card = CardFrame("Tools")
-        tools_grid = QGridLayout()
-        tools_grid.setHorizontalSpacing(8)
-        tools_grid.setVerticalSpacing(8)
-        tools_grid.setColumnMinimumWidth(0, 184)
-        tools_grid.setColumnMinimumWidth(1, 184)
-        tools_grid.setColumnStretch(0, 0)
-        tools_grid.setColumnStretch(1, 0)
-        tools_grid.setColumnStretch(2, 1)
+        tools_top_flow = FlowLayout(h_spacing=8, v_spacing=8)
+        tools_bottom_flow = FlowLayout(h_spacing=8, v_spacing=8)
 
         self.live_inspector_btn = QPushButton("Live Fit Inspector")
         self.live_inspector_btn.setIcon(self.icons.get("live_fit", size=18))
@@ -1814,14 +1891,18 @@ class Polarimetry(QMainWindow):
         self.live_inspector_btn.clicked.connect(self.toggle_live_fit_inspector)
 
         merge_btn = QPushButton("Merge Data")
+        self.merge_data_btn = merge_btn
         merge_btn.setIcon(self.icons.get("merge", size=18))
         merge_btn.setProperty("variant", "card-action")
         merge_btn.setToolTip(
-            "Concatenate .mat or .csv data files in a folder and optionally plot histograms"
+            "To concatenate data, select the type of data (csv or mat) in Export table, "
+            "then click this button to select the folder containing the data files.\n"
+            "To concatenate histograms, click additionally Show or/and Save Histogram in Figures table, "
+            "and choose the variables in the Variables table."
         )
         merge_btn.clicked.connect(self.merge_histos)
 
-        palette_btn = QPushButton("Colorbars...")
+        palette_btn = QPushButton("Colorbars")
         palette_btn.setIcon(self.icons.get("palette", size=18))
         palette_btn.setProperty("variant", "card-action")
         palette_btn.setToolTip(
@@ -1829,7 +1910,7 @@ class Polarimetry(QMainWindow):
         )
         palette_btn.clicked.connect(self.open_colorbar_generator)
 
-        save_preset_btn = QPushButton("Save Parameters...")
+        save_preset_btn = QPushButton("Save Parameters")
         save_preset_btn.setIcon(self.icons.get("save", size=18))
         save_preset_btn.setProperty("variant", "card-action")
         save_preset_btn.setToolTip(
@@ -1837,7 +1918,7 @@ class Polarimetry(QMainWindow):
         )
         save_preset_btn.clicked.connect(self.save_preset_dialog)
 
-        load_preset_btn = QPushButton("Load Parameters...")
+        load_preset_btn = QPushButton("Load Parameters")
         load_preset_btn.setIcon(self.icons.get("folder_open", size=18))
         load_preset_btn.setProperty("variant", "card-action")
         load_preset_btn.setToolTip("Load saved JSON analysis parameters")
@@ -1856,16 +1937,17 @@ class Polarimetry(QMainWindow):
         ):
             btn.setMaximumWidth(196)
             btn.setSizePolicy(
-                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+                QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
             )
 
-        tools_grid.addWidget(self.live_inspector_btn, 0, 0)
-        tools_grid.addWidget(merge_btn, 0, 1)
-        tools_grid.addWidget(palette_btn, 1, 0)
-        tools_grid.addWidget(tools_divider, 2, 0, 1, 3)
-        tools_grid.addWidget(save_preset_btn, 3, 0)
-        tools_grid.addWidget(load_preset_btn, 3, 1)
-        tools_card.body_layout.addLayout(tools_grid)
+        tools_top_flow.addWidget(self.live_inspector_btn)
+        tools_top_flow.addWidget(merge_btn)
+        tools_top_flow.addWidget(palette_btn)
+        tools_bottom_flow.addWidget(save_preset_btn)
+        tools_bottom_flow.addWidget(load_preset_btn)
+        tools_card.body_layout.addLayout(tools_top_flow)
+        tools_card.body_layout.addWidget(tools_divider)
+        tools_card.body_layout.addLayout(tools_bottom_flow)
         tools_card.body_layout.addStretch(1)
 
         grid.addWidget(tools_card, 2, 1)
@@ -1877,17 +1959,18 @@ class Polarimetry(QMainWindow):
 
         # (0, 0) Dark
         self.dark_switch = ToggleSwitch()
-        self.dark_switch.setToolTip("Enable manual dark background override")
+        self.dark_switch.setToolTip("Enable manual dark signal override")
         self.dark_switch.toggled.connect(self.dark_switch_callback)
-        dark_card = CardFrame("Dark Background", header_widget=self.dark_switch)
+        dark_card = CardFrame("Dark Signal", header_widget=self.dark_switch)
         dark_form = QFormLayout()
         dark_form.setSpacing(10)
         self.dark_input = QLineEdit("0")
         self.dark_input.setEnabled(False)
         self.dark_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.dark_input.setMaximumWidth(174)
+        self.dark_input.setMinimumWidth(90)
+        self.dark_input.setMaximumWidth(104)
         self.dark_input.setToolTip(
-            "For 1PF, use a dark value greater than 480; 0 corresponds to raw images"
+            "For 1PF use a dark value greater than 480"
         )
         self.dark_input.returnPressed.connect(self.intensity_callback)
         self.dark_input.textChanged.connect(lambda _t: self._refresh_status_hud())
@@ -1948,7 +2031,7 @@ class Polarimetry(QMainWindow):
         grid.addWidget(polar_card, 1, 0)
 
         # (1, 1) Rotation
-        rot_card = CardFrame("Rotation & Reference")
+        rot_card = CardFrame("Rotation & Reference Angle")
         rot_form = QFormLayout()
         rot_form.setSpacing(10)
 
@@ -1956,7 +2039,7 @@ class Polarimetry(QMainWindow):
         self.stick_rotation_spin.setRange(-360.0, 360.0)
         self.stick_rotation_spin.setDecimals(1)
         self.stick_rotation_spin.setToolTip(
-            "Positive = counter-clockwise, negative = clockwise"
+            "Positive value for counter-clockwise rotation, negative value for clockwise rotation"
         )
         self.stick_rotation_spin.editingFinished.connect(self.rotation_callback)
 
@@ -1964,21 +2047,22 @@ class Polarimetry(QMainWindow):
         self.figure_rotation_spin.setRange(-360.0, 360.0)
         self.figure_rotation_spin.setDecimals(1)
         self.figure_rotation_spin.setToolTip(
-            "Rotate displayed figures (positive = counter-clockwise)"
+            "Positive value for counter-clockwise rotation, negative value for clockwise rotation"
         )
-        self.figure_rotation_spin.editingFinished.connect(self.rotation1_callback)
+        self.figure_rotation_spin.valueChanged.connect(self.rotation1_callback)
 
         self.reference_angle_spin = QDoubleSpinBox()
         self.reference_angle_spin.setRange(-360.0, 360.0)
         self.reference_angle_spin.setDecimals(1)
         self.reference_angle_spin.setToolTip(
-            "Normalize \u03C1 relative to this angle (in rotated figure coordinates)"
+            "Normalize \u03C1 with respect to this angle. "
+            "If combined with figure rotation, reference angle is defined in the rotated figure"
         )
         self.reference_angle_spin.editingFinished.connect(self.rotation_callback)
 
         rot_form.addRow("Stick (\u00B0):", self.stick_rotation_spin)
         rot_form.addRow("Figure (\u00B0):", self.figure_rotation_spin)
-        rot_form.addRow("Reference (\u00B0):", self.reference_angle_spin)
+        rot_form.addRow("Reference angle (\u00B0):", self.reference_angle_spin)
         rot_card.body_layout.addLayout(rot_form)
         rot_card.body_layout.addStretch(1)
         grid.addWidget(rot_card, 1, 1)
@@ -2057,11 +2141,11 @@ class Polarimetry(QMainWindow):
         self.noise_factor_spin.setDecimals(2)
         self.noise_factor_spin.setValue(1.0)
         self.noise_factor_spin.setToolTip(
-            "Fraction of sampled background mean intensity to subtract (0 to 1)"
+            "Fraction of background mean intensity to subtract (0 to 1)"
         )
 
-        rem_form.addRow("Sample bin width:", self.noise_w_spin)
-        rem_form.addRow("Sample bin height:", self.noise_h_spin)
+        rem_form.addRow("Bin width (px):", self.noise_w_spin)
+        rem_form.addRow("Bin height (px):", self.noise_h_spin)
         rem_form.addRow("Subtraction factor:", self.noise_factor_spin)
         rem_card.body_layout.addLayout(rem_form)
 
@@ -2091,6 +2175,22 @@ class Polarimetry(QMainWindow):
         rem_card.body_layout.addStretch(1)
         grid.addWidget(rem_card, 2, 1)
 
+        # Keep Advanced tab spinners compact while preserving clear room for values like -360.00
+        for adv_spin in (
+            self.bin_w_spin,
+            self.bin_h_spin,
+            self.offset_angle_spin,
+            self.stick_rotation_spin,
+            self.figure_rotation_spin,
+            self.reference_angle_spin,
+            self.noise_w_spin,
+            self.noise_h_spin,
+            self.noise_factor_spin,
+        ):
+            adv_spin.setProperty("compact", True)
+            adv_spin.setMinimumWidth(116)
+            adv_spin.setMaximumWidth(124)
+
         # Align form labels vertically across stacked cards in each column
         for column_forms in (
             (dark_form, polar_form, self.polar4_form),
@@ -2098,6 +2198,9 @@ class Polarimetry(QMainWindow):
         ):
             col_labels: List[QLabel] = []
             for form in column_forms:
+                form.setFieldGrowthPolicy(
+                    QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow
+                )
                 form.setLabelAlignment(
                     Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
                 )
@@ -2138,8 +2241,7 @@ class Polarimetry(QMainWindow):
         tagline.setWordWrap(True)
         hero.body_layout.addWidget(tagline)
 
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(10)
+        btn_row = FlowLayout(h_spacing=8, v_spacing=8)
         links = (
             ("web", "Website", lambda _checked=False: open_web(URL_FRESNEL)),
             ("mail", "Report Bug", lambda _checked=False: send_bug_report_email(self)),
@@ -2159,7 +2261,6 @@ class Polarimetry(QMainWindow):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(handler)
             btn_row.addWidget(btn)
-        btn_row.addStretch(1)
         hero.body_layout.addLayout(btn_row)
         grid.addWidget(hero, 0, 0, 1, 2)
 
@@ -2179,6 +2280,7 @@ class Polarimetry(QMainWindow):
             f"{URL_GITHUB}).\""
         )
         cite_methods_lbl.setWordWrap(True)
+        cite_methods_lbl.setMinimumWidth(0)
         cite_methods_lbl.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
@@ -2191,14 +2293,14 @@ class Polarimetry(QMainWindow):
         )
         cite_ref_lbl.setObjectName("MutedLabel")
         cite_ref_lbl.setWordWrap(True)
+        cite_ref_lbl.setMinimumWidth(0)
         cite_ref_lbl.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
         cite_card.body_layout.addWidget(cite_ref_lbl)
 
         cite_card.body_layout.addStretch(1)
-        cite_btn_row = QHBoxLayout()
-        cite_btn_row.setSpacing(8)
+        cite_btn_row = FlowLayout(h_spacing=8, v_spacing=8)
         self.copy_citation_btn = QPushButton("Copy Citation")
         self.copy_citation_btn.setIcon(self.icons.get("copy_table", size=18))
         self.copy_citation_btn.setMaximumWidth(170)
@@ -2224,26 +2326,39 @@ class Polarimetry(QMainWindow):
         pubs_btn.setToolTip("Browse publications using PyPOLAR")
         pubs_btn.clicked.connect(lambda _c=False: open_web(URL_PUBLICATIONS))
         cite_btn_row.addWidget(pubs_btn)
-        cite_btn_row.addStretch(1)
         cite_card.body_layout.addLayout(cite_btn_row)
         grid.addWidget(cite_card, 1, 0)
 
         # Row 1, Col 1: System Information card (with Copy System Info button)
         sys_card = CardFrame("System Information")
         self._about_system_info = collect_system_info()
-        sys_form = QFormLayout()
-        sys_form.setSpacing(5)
-        sys_form.setLabelAlignment(
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-        )
-        for key, value in self._about_system_info:
+        sys_grid = QGridLayout()
+        sys_grid.setContentsMargins(0, 0, 0, 0)
+        sys_grid.setHorizontalSpacing(10)
+        sys_grid.setVerticalSpacing(5)
+        sys_grid.setColumnStretch(0, 0)
+        sys_grid.setColumnStretch(1, 1)
+        self._about_sys_value_labels: List[QLabel] = []
+        for row_idx, (key, value) in enumerate(self._about_system_info):
             k_lbl = QLabel(f"{key}:")
             k_lbl.setObjectName("MutedLabel")
+            k_lbl.setAlignment(
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+            )
             v_lbl = QLabel(value)
             v_lbl.setWordWrap(True)
+            v_lbl.setMinimumWidth(0)
+            v_lbl.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+            )
+            v_lbl.setAlignment(
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+            )
             v_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            sys_form.addRow(k_lbl, v_lbl)
-        sys_card.body_layout.addLayout(sys_form)
+            sys_grid.addWidget(k_lbl, row_idx, 0)
+            sys_grid.addWidget(v_lbl, row_idx, 1)
+            self._about_sys_value_labels.append(v_lbl)
+        sys_card.body_layout.addLayout(sys_grid)
 
         sys_card.body_layout.addStretch(1)
         self.copy_sysinfo_btn = QPushButton("Copy System Info")
@@ -2264,12 +2379,13 @@ class Polarimetry(QMainWindow):
 
         # Row 2, Col 0: Keyboard Shortcuts card (OS-adapted)
         shortcuts_card = CardFrame("Keyboard Shortcuts")
-        shortcuts_form = QFormLayout()
-        shortcuts_form.setHorizontalSpacing(14)
-        shortcuts_form.setVerticalSpacing(6)
-        shortcuts_form.setLabelAlignment(
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-        )
+        self._about_shortcuts_card = shortcuts_card
+        shortcuts_grid = QGridLayout()
+        shortcuts_grid.setContentsMargins(0, 0, 0, 0)
+        shortcuts_grid.setHorizontalSpacing(10)
+        shortcuts_grid.setVerticalSpacing(6)
+        shortcuts_grid.setColumnStretch(0, 0)
+        shortcuts_grid.setColumnStretch(1, 1)
         shortcut_rows = (
             (
                 f"{format_shortcut('Ctrl+O')} / {format_shortcut('Ctrl+Shift+O')}",
@@ -2288,50 +2404,89 @@ class Polarimetry(QMainWindow):
             ("\u2190 / \u2192", "Step through stack slices"),
             ("Esc / Backspace", "Cancel ROI / Undo last polygon vertex"),
         )
-        for keys_text, desc_text in shortcut_rows:
+        self._about_shortcut_desc_labels: List[QLabel] = []
+        for row_idx, (keys_text, desc_text) in enumerate(shortcut_rows):
             key_lbl = QLabel(keys_text)
             key_lbl.setStyleSheet(
                 f"color: {ORANGE[0]}; font-weight: 700; background: transparent;"
             )
+            key_lbl.setAlignment(
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+            )
             desc_lbl = QLabel(desc_text)
             desc_lbl.setWordWrap(True)
-            shortcuts_form.addRow(key_lbl, desc_lbl)
-        shortcuts_card.body_layout.addLayout(shortcuts_form)
+            desc_lbl.setMinimumWidth(0)
+            desc_lbl.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+            )
+            desc_lbl.setAlignment(
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+            )
+            shortcuts_grid.addWidget(key_lbl, row_idx, 0)
+            shortcuts_grid.addWidget(desc_lbl, row_idx, 1)
+            self._about_shortcut_desc_labels.append(desc_lbl)
+        shortcuts_card.body_layout.addLayout(shortcuts_grid)
         shortcuts_card.body_layout.addStretch(1)
         grid.addWidget(shortcuts_card, 2, 0)
 
         # Row 2, Col 1: Supported File Formats & Drag-and-Drop card
         formats_card = CardFrame("Supported File Formats")
-        formats_form = QFormLayout()
-        formats_form.setHorizontalSpacing(14)
-        formats_form.setVerticalSpacing(6)
-        formats_form.setLabelAlignment(
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-        )
+        self._about_formats_card = formats_card
+        formats_grid = QGridLayout()
+        formats_grid.setContentsMargins(0, 0, 0, 0)
+        formats_grid.setHorizontalSpacing(10)
+        formats_grid.setVerticalSpacing(6)
+        formats_grid.setColumnStretch(0, 0)
+        formats_grid.setColumnStretch(1, 1)
         format_rows = (
             ("TIFF Stacks:", ".tif, .tiff (8 / 16 / 32-bit; single file or folder)"),
-            ("ROIs:", ".pyroi, ImageJ / Fiji .roi and .zip ROI sets"),
-            ("Masks:", ".png binary segmentation masks (matching stack name)"),
+            (
+                "ROIs:",
+                ".pyroi, ImageJ / Fiji .roi and .zip ROI sets "
+                "(matching stack names required for batch analysis)",
+            ),
+            (
+                "Masks:",
+                ".png binary segmentation masks "
+                "(matching stack names required for batch analysis)",
+            ),
             ("4POLAR Reg.:", ".pyreg alignment files"),
             ("Saved Figures:", ".pyfig interactive Matplotlib figures"),
             ("Parameters:", ".json shareable analysis parameter files"),
             ("Calibration:", ".mat (1PF disk cones) and .txt (4POLAR K-matrices)"),
         )
-        for fmt_label, fmt_desc in format_rows:
+        self._about_format_desc_labels: List[QLabel] = []
+        for row_idx, (fmt_label, fmt_desc) in enumerate(format_rows):
             k_lbl = QLabel(fmt_label)
             k_lbl.setObjectName("MutedLabel")
+            k_lbl.setAlignment(
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+            )
             v_lbl = QLabel(fmt_desc)
             v_lbl.setWordWrap(True)
+            v_lbl.setMinimumWidth(0)
+            v_lbl.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+            )
+            v_lbl.setAlignment(
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+            )
             v_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            formats_form.addRow(k_lbl, v_lbl)
-        formats_card.body_layout.addLayout(formats_form)
+            formats_grid.addWidget(k_lbl, row_idx, 0)
+            formats_grid.addWidget(v_lbl, row_idx, 1)
+            self._about_format_desc_labels.append(v_lbl)
+        formats_card.body_layout.addLayout(formats_grid)
 
         dnd_tip = QLabel(
             "Tip: Drag and drop TIFF files, folders, .pyfig, .pyroi / .roi / .zip, "
-            ".pyreg, or .json parameter files directly onto the workspace."
+            ".png masks, .pyreg, or .json parameter files directly onto the workspace."
         )
         dnd_tip.setObjectName("MutedLabel")
         dnd_tip.setWordWrap(True)
+        dnd_tip.setMinimumWidth(0)
+        dnd_tip.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
         formats_card.body_layout.addWidget(dnd_tip)
         formats_card.body_layout.addStretch(1)
         grid.addWidget(formats_card, 2, 1)
@@ -2343,6 +2498,7 @@ class Polarimetry(QMainWindow):
             "(Institut Fresnel, CNRS)."
         )
         origin_lbl.setWordWrap(True)
+        origin_lbl.setMinimumWidth(0)
         origin_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         dev_card.body_layout.addWidget(origin_lbl)
 
@@ -2352,6 +2508,7 @@ class Polarimetry(QMainWindow):
             "\u2022 Sophie Brasselet \u2014 Institut Fresnel, CNRS (sophie.brasselet@fresnel.fr)"
         )
         devs_lbl.setWordWrap(True)
+        devs_lbl.setMinimumWidth(0)
         devs_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         dev_card.body_layout.addWidget(devs_lbl)
         dev_card.body_layout.addStretch(1)
@@ -2367,6 +2524,7 @@ class Polarimetry(QMainWindow):
         )
         stack_lbl.setObjectName("MutedLabel")
         stack_lbl.setWordWrap(True)
+        stack_lbl.setMinimumWidth(0)
         stack_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         lic_card.body_layout.addWidget(stack_lbl)
 
@@ -2380,6 +2538,7 @@ class Polarimetry(QMainWindow):
             "Copyright \u00A9 2021\u20132026, Cristel Chandre. All rights reserved."
         )
         lic_lbl.setWordWrap(True)
+        lic_lbl.setMinimumWidth(0)
         lic_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         lic_card.body_layout.addWidget(lic_lbl)
         lic_card.body_layout.addStretch(1)
@@ -2580,7 +2739,7 @@ class Polarimetry(QMainWindow):
                     else p.plot_bg
                 )
                 self.thrsh_fig.set_facecolor(bg_thr)
-                self.thrsh_canvas_widget.canvas.draw_idle()
+                self.ontab_thrsh()
 
         for fig in self._all_output_figures():
             apply_figure_theme(fig, normalized)
@@ -2935,7 +3094,13 @@ class Polarimetry(QMainWindow):
         self, fig: Any, canvas_widget: PyPOLARCanvasWidget, title: str
     ) -> UndockedFigureWindow:
         """Host an undocked figure in a live standalone window tracked by PyPOLAR."""
-        win = UndockedFigureWindow(fig, canvas_widget, title)
+        win = UndockedFigureWindow(
+            fig,
+            canvas_widget,
+            title,
+            icons=self.icons,
+            on_redock=self._on_figure_redocked,
+        )
         win.closed.connect(self._on_undocked_window_closed)
         self._undocked_figure_windows.append(win)
         win.show()
@@ -2944,9 +3109,26 @@ class Polarimetry(QMainWindow):
         self._update_status_bar(f"Undocked '{title}'")
         return win
 
+    def _on_figure_redocked(self, win: UndockedFigureWindow) -> None:
+        """Return an undocked figure and its live canvas back into the Figures tab."""
+        if win in self._undocked_figure_windows:
+            self._undocked_figure_windows.remove(win)
+        if not self.dock_figures_checkbox.isChecked():
+            self.dock_figures_checkbox.setChecked(True)
+        elif self.docked_figures_widget is None:
+            self._sync_figures_tab(True)
+        if self.docked_figures_widget is not None:
+            self.docked_figures_widget.add_figure(
+                win.figure, win.title, canvas_widget=win.canvas_widget
+            )
+            self.tabs.setCurrentWidget(self.docked_figures_widget)
+        self._update_status_bar(f"Redocked '{win.title}'")
+
     def _on_undocked_window_closed(self, win: UndockedFigureWindow) -> None:
         if win in self._undocked_figure_windows:
             self._undocked_figure_windows.remove(win)
+        if getattr(win, "was_redocked", False):
+            return
         self.figure_links.unregister_figure(win.figure)
         self._prune_live_inspector_figure(win.figure)
 
@@ -3324,51 +3506,124 @@ class Polarimetry(QMainWindow):
             "S4": ("jet", "viridis"),
             "S": ("jet", "viridis"),
         }
+        allowed_limits: Dict[str, Tuple[float, float]] = {
+            "\u03C1": (0.0, 180.0),
+            "\u03C8": (0.0, 180.0),
+            "\u03B7": (0.0, 90.0),
+            "S2": (0.0, 1.0),
+            "S4": (-1.0, 1.0),
+            "S": (-1.0, 1.0),
+        }
         variables, bounds = method_specs[method]
         self.variable_checks: List[QCheckBox] = []
         self.variable_swatches: List[Tuple[ColormapSwatch, Tuple[str, str]]] = []
         self.variable_min_edits: List[QLineEdit] = []
         self.variable_max_edits: List[QLineEdit] = []
         self.variable_bound_edits: List[QLineEdit] = []
+        self._variable_bound_limits: List[Tuple[float, float]] = []
+        self._variable_default_bounds: List[Tuple[float, float]] = []
 
         cb_on = (
             self.colorblind_checkbox.isChecked()
             if hasattr(self, "colorblind_checkbox")
             else False
         )
-        for idx, (symbol, (lo, hi)) in enumerate(zip(variables, bounds), start=1):
+        for row_idx, (symbol, (lo, hi)) in enumerate(zip(variables, bounds)):
+            grid_row = row_idx + 1
+            lim_lo, lim_hi = allowed_limits.get(symbol, (float(lo), float(hi)))
             cb = QCheckBox()
             lbl = QLabel(symbol)
             lbl.setStyleSheet("font-weight: 700; font-size: 14px;")
             pair = cmap_pairs.get(symbol, ("jet", "viridis"))
-            swatch = ColormapSwatch(pair[1] if cb_on else pair[0], width=60, height=11)
+            swatch = ColormapSwatch(pair[1] if cb_on else pair[0], width=48, height=11)
+            range_tip = f"Allowed range for {symbol}: {lim_lo:g} to {lim_hi:g}"
+
             min_edit = QLineEdit(str(lo))
-            min_edit.setFixedWidth(68)
+            min_edit.setFixedWidth(56)
             min_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
             min_edit.setEnabled(False)
+            min_edit.setToolTip(range_tip)
+            min_edit.setValidator(
+                _ClampedDoubleValidator(lim_lo, lim_hi, float(lo), parent=min_edit)
+            )
+            min_edit.editingFinished.connect(
+                lambda r=row_idx: self._clamp_variable_bounds(r, edited="min")
+            )
+
             max_edit = QLineEdit(str(hi))
-            max_edit.setFixedWidth(68)
+            max_edit.setFixedWidth(56)
             max_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
             max_edit.setEnabled(False)
+            max_edit.setToolTip(range_tip)
+            max_edit.setValidator(
+                _ClampedDoubleValidator(lim_lo, lim_hi, float(hi), parent=max_edit)
+            )
+            max_edit.editingFinished.connect(
+                lambda r=row_idx: self._clamp_variable_bounds(r, edited="max")
+            )
 
-            self.variable_grid.addWidget(cb, idx, 0)
-            self.variable_grid.addWidget(lbl, idx, 1)
-            self.variable_grid.addWidget(swatch, idx, 2, Qt.AlignmentFlag.AlignCenter)
-            self.variable_grid.addWidget(min_edit, idx, 3)
-            self.variable_grid.addWidget(max_edit, idx, 4)
+            self.variable_grid.addWidget(cb, grid_row, 0)
+            self.variable_grid.addWidget(lbl, grid_row, 1)
+            self.variable_grid.addWidget(
+                swatch, grid_row, 2, Qt.AlignmentFlag.AlignCenter
+            )
+            self.variable_grid.addWidget(min_edit, grid_row, 3)
+            self.variable_grid.addWidget(max_edit, grid_row, 4)
 
             self.variable_checks.append(cb)
             self.variable_swatches.append((swatch, pair))
             self.variable_min_edits.append(min_edit)
             self.variable_max_edits.append(max_edit)
             self.variable_bound_edits.extend([min_edit, max_edit])
-        self.variable_grid.setColumnStretch(1, 1)
+            self._variable_bound_limits.append((lim_lo, lim_hi))
+            self._variable_default_bounds.append((float(lo), float(hi)))
+        self.variable_grid.setColumnMinimumWidth(1, 28)
+        self.variable_grid.setColumnStretch(1, 0)
+        self.variable_grid.setColumnStretch(5, 1)
+
+    def _clamp_variable_bounds(
+        self, indx: int, *, edited: Optional[str] = None
+    ) -> Tuple[float, float]:
+        """Clamp ``variable_min_edits[indx]`` and ``variable_max_edits[indx]`` to allowed physical bounds."""
+        lim_lo, lim_hi = self._variable_bound_limits[indx]
+        def_lo, def_hi = self._variable_default_bounds[indx]
+        min_edit = self.variable_min_edits[indx]
+        max_edit = self.variable_max_edits[indx]
+
+        def _parse(text: str, fallback: float) -> float:
+            raw = (text or "").strip().replace(",", ".")
+            try:
+                val = float(raw)
+                if not math.isfinite(val):
+                    return fallback
+                return val
+            except ValueError:
+                return fallback
+
+        vmin = max(lim_lo, min(lim_hi, _parse(min_edit.text(), def_lo)))
+        vmax = max(lim_lo, min(lim_hi, _parse(max_edit.text(), def_hi)))
+        if vmin > vmax:
+            if edited == "min":
+                vmin = vmax
+            elif edited == "max":
+                vmax = vmin
+            else:
+                vmin, vmax = vmax, vmin
+
+        min_text = f"{vmin:g}"
+        max_text = f"{vmax:g}"
+        if min_edit.text() != min_text:
+            min_edit.setText(min_text)
+        if max_edit.text() != max_text:
+            max_edit.setText(max_text)
+        return vmin, vmax
 
     def get_variable(self, indx: int) -> Tuple[bool, float, float]:
+        vmin, vmax = self._clamp_variable_bounds(indx)
         return (
             self.variable_checks[indx].isChecked(),
-            float(self.variable_min_edits[indx].text()),
-            float(self.variable_max_edits[indx].text()),
+            vmin,
+            vmax,
         )
 
     # ------------------------------------------------------------------
@@ -3481,24 +3736,34 @@ class Polarimetry(QMainWindow):
         edge_form.setLabelAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         )
+        edge_tooltips = (
+            "Hysteresis thresholding values: edges with intensity gradients below this value are not edges and are discarded",
+            "Hysteresis thresholding values: edges with intensity gradients larger than this value are sure to be edges",
+            "Minimum length for a contour",
+            "Number of pixels in the window used for smoothing contours",
+        )
         self.canny_low_spin = QSpinBox(edge_card)
         self.canny_low_spin.setRange(0, 1000)
         self.canny_low_spin.setValue(60)
+        self.canny_low_spin.setToolTip(edge_tooltips[0])
         self.canny_low_spin.editingFinished.connect(self.compute_edges)
 
         self.canny_high_spin = QSpinBox(edge_card)
         self.canny_high_spin.setRange(0, 1000)
         self.canny_high_spin.setValue(100)
+        self.canny_high_spin.setToolTip(edge_tooltips[1])
         self.canny_high_spin.editingFinished.connect(self.compute_edges)
 
         self.canny_len_spin = QSpinBox(edge_card)
         self.canny_len_spin.setRange(5, 10000)
         self.canny_len_spin.setValue(100)
+        self.canny_len_spin.setToolTip(edge_tooltips[2])
         self.canny_len_spin.editingFinished.connect(self.compute_edges)
 
         self.canny_smooth_spin = QSpinBox(edge_card)
         self.canny_smooth_spin.setRange(5, 500)
         self.canny_smooth_spin.setValue(20)
+        self.canny_smooth_spin.setToolTip(edge_tooltips[3])
         self.canny_smooth_spin.editingFinished.connect(self.compute_edges)
 
         close_edge_btn = IconToolButton(
@@ -3524,6 +3789,8 @@ class Polarimetry(QMainWindow):
             QLabel("Minimum length (px):", edge_card),
             QLabel("Smoothing window (px):", edge_card),
         )
+        for lbl, tip in zip(edge_labels, edge_tooltips):
+            lbl.setToolTip(tip)
         layer_labels = (
             QLabel("Distance from contour (px):", layer_card),
             QLabel("Layer width (px):", layer_card),
@@ -4028,6 +4295,8 @@ class Polarimetry(QMainWindow):
         if self.roi_manager is not None:
             self.roi_manager.clear_rois()
         self.filelist = []
+        self.maskfile = None
+        self.roifile = None
         self._remove_edge_detection()
 
     def _set_open_combo_mode(self, mode: str) -> None:
@@ -4094,6 +4363,7 @@ class Polarimetry(QMainWindow):
         fig.canvas.manager.set_window_title(
             f"{getattr(fig, 'var', '')} {getattr(fig, 'type', '')}"
         )
+        apply_figure_theme(fig, self.theme_mode)
         fig.show()
         if self.crop_window is not None:
             self.crop_window.sync_to_image_size(reset_values=True)
@@ -4230,6 +4500,44 @@ class Polarimetry(QMainWindow):
             self._update_status_bar(
                 f"Loaded {len(loaded)} ROI(s) from {payload.source.name}"
             )
+        elif payload.kind == "mask_file" and payload.source is not None:
+            if not hasattr(self, "datastack"):
+                prompt_action(
+                    self,
+                    "Load a TIFF stack first before dropping a mask (.png) file.",
+                    ("OK",),
+                    title="No Stack Opened",
+                    pixmap=self.icons.pixmap("mask", color=ORANGE[0], size=32),
+                )
+                return
+            try:
+                validated_mask = load_and_validate_mask_file(
+                    payload.source,
+                    (self.datastack.height, self.datastack.width),
+                )
+            except Exception as exc:
+                prompt_action(
+                    self,
+                    f"Cannot apply '{payload.source.name}' as a mask for '{self.datastack.stem}':\n\n{exc}",
+                    ("OK",),
+                    title="Invalid Mask File",
+                    pixmap=self.icons.pixmap("layers_clear", color=ORANGE[0], size=34),
+                )
+                return
+            self.maskfile = payload.source
+            self.maskfolder = payload.source.parent
+            self._seg_mask = validated_mask
+            self.datastack.rois = []
+            self.option_combo.blockSignals(True)
+            self.option_combo.setCurrentText("Mask")
+            self.option_combo.blockSignals(False)
+            self._last_analysis_option = "Mask"
+            self._sync_roi_manager_context()
+            self.ontab_intensity(update=False)
+            self.ontab_thrsh(update=False)
+            self._refresh_threshold_histogram()
+            self.tabs.setCurrentIndex(1)
+            self._update_status_bar(f"Loaded mask from {payload.source.name}")
         elif payload.kind == "pyreg" and payload.source is not None:
             self.registration = load_registration(payload.source)
             self._update_status_bar(
@@ -4256,43 +4564,144 @@ class Polarimetry(QMainWindow):
                 self,
                 "Unsupported file type.\n"
                 "Drop a .tif/.tiff stack, a folder of TIFFs, a .pyfig figure, "
-                "an ROI file (.pyroi/.roi/.zip), a .pyreg registration, or a .json parameters file.",
+                "an ROI file (.pyroi/.roi/.zip), a .png mask, a .pyreg registration, or a .json parameters file.",
                 ("OK",),
                 pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
             )
 
     def _on_option_activated(self, _index: int) -> None:
         option = self.option_combo.currentText()
+        is_batch = self.open_mode == "Open folder" and len(self.filelist) > 1
+
+        def _revert_option() -> None:
+            self.option_combo.blockSignals(True)
+            self.option_combo.setCurrentText(self._last_analysis_option)
+            self.option_combo.blockSignals(False)
+
         if option.startswith("Mask"):
-            selected = QFileDialog.getExistingDirectory(
-                self,
-                "Select Directory Containing Masks (.png)",
-                str(self.initial_dir()),
-            )
-            if not selected:
-                self.option_combo.blockSignals(True)
-                self.option_combo.setCurrentText(self._last_analysis_option)
-                self.option_combo.blockSignals(False)
-                return
-            self.maskfolder = Path(selected)
+            if is_batch:
+                choice = prompt_action(
+                    self,
+                    message=(
+                        "Select mask source for batch analysis:\n\n"
+                        "• Single Mask File: apply one .png mask to all stacks (any filename)\n"
+                        "• Folder of Masks: match each stack to <stack_name>.png "
+                        "(or apply a single .png in the folder to all stacks)"
+                    ),
+                    button_labels=("Folder of Masks", "Single Mask File", "Cancel"),
+                    title="Batch Mask Selection",
+                    pixmap=self.icons.pixmap("mask", color=ORANGE[0], size=32),
+                    primary_label="",
+                    button_icons={
+                        "Folder of Masks": self.icons.get("folder_open", size=18),
+                        "Single Mask File": self.icons.get("mask", size=18),
+                        "Cancel": self.icons.get("close", size=18),
+                    },
+                )
+                if not choice or choice == "Cancel":
+                    _revert_option()
+                    return
+                if choice == "Single Mask File":
+                    selected, _ = QFileDialog.getOpenFileName(
+                        self,
+                        "Select a Mask File (.png)",
+                        str(self.initial_dir()),
+                        "PNG Mask (*.png)",
+                    )
+                    if not selected:
+                        _revert_option()
+                        return
+                    self.maskfile = Path(selected)
+                    self.maskfolder = None
+                else:
+                    selected = QFileDialog.getExistingDirectory(
+                        self,
+                        "Select Directory Containing Masks (.png)",
+                        str(self.initial_dir()),
+                    )
+                    if not selected:
+                        _revert_option()
+                        return
+                    self.maskfile = None
+                    self.maskfolder = Path(selected)
+            else:
+                selected, _ = QFileDialog.getOpenFileName(
+                    self,
+                    "Select a Mask File (.png)",
+                    str(self.initial_dir()),
+                    "PNG Mask (*.png)",
+                )
+                if not selected:
+                    _revert_option()
+                    return
+                self.maskfile = Path(selected)
+                self.maskfolder = self.maskfile.parent
             if hasattr(self, "datastack"):
                 self.datastack.rois = []
                 self._seg_mask = self.get_mask(self.datastack)
         elif option.startswith("ROI"):
-            selected = QFileDialog.getExistingDirectory(
-                self,
-                "Select Directory Containing ROIs (.pyroi, .roi, .zip)",
-                str(self.initial_dir()),
-            )
-            if not selected:
-                self.option_combo.blockSignals(True)
-                self.option_combo.setCurrentText(self._last_analysis_option)
-                self.option_combo.blockSignals(False)
-                return
-            self.roifolder = Path(selected)
+            if is_batch:
+                choice = prompt_action(
+                    self,
+                    message=(
+                        "Select ROI source for batch analysis:\n\n"
+                        "• Single ROI File: apply one .pyroi / .roi / .zip file to all stacks (any filename)\n"
+                        "• Folder of ROIs: match each stack to <stack_name>.pyroi / .roi / .zip "
+                        "(or apply a single ROI file in the folder to all stacks)"
+                    ),
+                    button_labels=("Folder of ROIs", "Single ROI File", "Cancel"),
+                    title="Batch ROI Selection",
+                    pixmap=self.icons.pixmap("roi", color=ORANGE[0], size=32),
+                    primary_label="",
+                    button_icons={
+                        "Folder of ROIs": self.icons.get("folder_open", size=18),
+                        "Single ROI File": self.icons.get("roi", size=18),
+                        "Cancel": self.icons.get("close", size=18),
+                    },
+                )
+                if not choice or choice == "Cancel":
+                    _revert_option()
+                    return
+                if choice == "Single ROI File":
+                    selected, _ = QFileDialog.getOpenFileName(
+                        self,
+                        "Select an ROI File (.pyroi, .roi, .zip)",
+                        str(self.initial_dir()),
+                        "ROI Files (*.pyroi *.roi *.zip)",
+                    )
+                    if not selected:
+                        _revert_option()
+                        return
+                    self.roifile = Path(selected)
+                    self.roifolder = None
+                else:
+                    selected = QFileDialog.getExistingDirectory(
+                        self,
+                        "Select Directory Containing ROIs (.pyroi, .roi, .zip)",
+                        str(self.initial_dir()),
+                    )
+                    if not selected:
+                        _revert_option()
+                        return
+                    self.roifile = None
+                    self.roifolder = Path(selected)
+            else:
+                selected, _ = QFileDialog.getOpenFileName(
+                    self,
+                    "Select an ROI File (.pyroi, .roi, .zip)",
+                    str(self.initial_dir()),
+                    "ROI Files (*.pyroi *.roi *.zip)",
+                )
+                if not selected:
+                    _revert_option()
+                    return
+                self.roifile = Path(selected)
+                self.roifolder = self.roifile.parent
             if hasattr(self, "datastack"):
                 self._seg_mask = np.ones((self.datastack.height, self.datastack.width))
         elif option.startswith("Thresholding"):
+            self.maskfile = None
+            self.roifile = None
             if hasattr(self, "datastack"):
                 self.datastack.rois = []
                 self._seg_mask = np.ones((self.datastack.height, self.datastack.width))
@@ -4703,10 +5112,26 @@ class Polarimetry(QMainWindow):
     def get_mask(self, datastack: DataStack, display: bool = True) -> np.ndarray:
         mask = np.ones((datastack.height, datastack.width))
         if self.option_combo.currentText() == "Mask":
-            mask_dir = self.maskfolder if self.maskfolder is not None else datastack.folder
-            loaded = load_mask_file(mask_dir, datastack)
+            loaded: Optional[np.ndarray] = None
+            if self.maskfile is not None and self.maskfile.is_file():
+                loaded = load_mask_from_file(self.maskfile)
+            else:
+                mask_dir = (
+                    self.maskfolder if self.maskfolder is not None else datastack.folder
+                )
+                loaded = load_mask_file(mask_dir, datastack)
             if loaded is not None:
-                mask = loaded
+                if loaded.shape != (datastack.height, datastack.width):
+                    if display:
+                        prompt_action(
+                            self,
+                            f"Mask shape {loaded.shape} does not match stack size "
+                            f"{(datastack.height, datastack.width)}.\nContinuing without mask...",
+                            ("OK",),
+                            pixmap=self.icons.pixmap("layers_clear", size=32),
+                        )
+                else:
+                    mask = loaded
             elif display:
                 prompt_action(
                     self,
@@ -4721,6 +5146,8 @@ class Polarimetry(QMainWindow):
     def get_rois(
         self, roifolder: Path, datastack: DataStack, display: bool = True
     ) -> List[Dict[str, Any]]:
+        if self.roifile is not None and self.roifile.is_file():
+            return load_rois_from_file(self.roifile)
         loaded = load_rois_for_stack(roifolder, datastack.name)
         if loaded is not None:
             return loaded
@@ -4754,14 +5181,25 @@ class Polarimetry(QMainWindow):
         self.thrsh_colormap = "gray" if self.thrsh_colormap == "hot" else "hot"
         self.ontab_thrsh()
 
+    def _thrsh_roi_color(self) -> str:
+        """Return ROI color on Thresholding/Mask (black on light background in light mode)."""
+        is_light_bg = (
+            self.theme_mode == "light"
+            and hasattr(self, "no_background_button")
+            and not self.no_background_button.isChecked()
+        )
+        return "black" if is_light_bg else "white"
+
     def no_background(self, checked: bool) -> None:
         if not hasattr(self, "stack"):
+            self.no_background_button.blockSignals(True)
             self.no_background_button.setChecked(False)
+            self.no_background_button.blockSignals(False)
             return
         self.thrsh_fig.patch.set_facecolor(
             "#000000" if checked else get_palette(self.theme_mode).plot_bg
         )
-        self.thrsh_canvas_widget.canvas.draw()
+        self.ontab_thrsh()
 
     def dark_switch_callback(self, checked: bool) -> None:
         if hasattr(self, "stack"):
@@ -4981,12 +5419,16 @@ class Polarimetry(QMainWindow):
         self._refresh_threshold_histogram()
         self._update_status_bar()
 
-    def rotation_callback(self) -> None:
+    def rotation_callback(self, *_args: Any) -> None:
         self.ontab_intensity(update=False)
+        self.ontab_thrsh(update=False)
 
-    def rotation1_callback(self) -> None:
+    def rotation1_callback(self, *_args: Any) -> None:
+        if self._adding_roi:
+            self._cancel_roi_drawing()
         self.reference_angle_spin.setValue(0.0)
         self.ontab_intensity(update=False)
+        self.ontab_thrsh(update=False)
 
     def compute_intensity(self, stack: Stack) -> None:
         try:
@@ -5112,6 +5554,24 @@ class Polarimetry(QMainWindow):
         alpha_bg = max(0.001, self.transparency_slider.value() / 100.0)
         alphadata[field <= thrsh] *= alpha_bg
 
+        fig_rot = float(self.figure_rotation_spin.value())
+        if fig_rot != 0:
+            field_im = rotate(
+                field_im, fig_rot, reshape=False, mode="constant", cval=vmin
+            )
+            alphadata = np.clip(
+                rotate(
+                    alphadata,
+                    fig_rot,
+                    reshape=False,
+                    order=0,
+                    mode="constant",
+                    cval=alpha_bg,
+                ),
+                0.0,
+                1.0,
+            )
+
         height, width = field_im.shape[:2]
         same_shape = (
             hasattr(self, "thrsh_im")
@@ -5157,16 +5617,25 @@ class Polarimetry(QMainWindow):
                 self.datastack,
                 self.thrsh_axis,
                 canvas,
-                apply_rotation=False,
+                rotation_deg=fig_rot,
+                apply_rotation=True,
                 highlighted_roi_indx=self._highlighted_roi_indx,
+                color=self._thrsh_roi_color(),
             )
         if hasattr(self, "edge_contours"):
-            self.plot_edges = [
-                self.thrsh_axis.plot(
-                    contour[:, 0], contour[:, 1], "-", color=BLUE[0], lw=1
+            center = np.array([width / 2.0, height / 2.0])
+            self.plot_edges = []
+            for contour in self.edge_contours:
+                pts = (
+                    rotate_points(contour, fig_rot, center)
+                    if fig_rot != 0
+                    else contour
                 )
-                for contour in self.edge_contours
-            ]
+                self.plot_edges.append(
+                    self.thrsh_axis.plot(
+                        pts[:, 0], pts[:, 1], "-", color=BLUE[0], lw=1
+                    )
+                )
         canvas.draw_idle()
 
     # ------------------------------------------------------------------
@@ -5224,7 +5693,8 @@ class Polarimetry(QMainWindow):
         if not hasattr(self, "add_roi_button"):
             return
         tip = (
-            f"Draw a region of interest on Thresholding / Mask (Shape: {self.roi_shape}):\n"
+            "Draw a region of interest on Thresholding / Mask Tab:\n"
+            "\u2022 If thresholding, always threshold before adding an ROI\n"
             "\u2022 Polygon: left-click vertices, Backspace to undo, double-click to finish\n"
             "\u2022 Freeform: right-drag contour\n"
             "\u2022 Rectangle / Ellipse: left-drag to draw; scroll wheel or [ / ] to rotate\n"
@@ -5421,6 +5891,20 @@ class Polarimetry(QMainWindow):
         self._clear_roi_drawing_artists(canvas)
         if choice == "Yes":
             self.push_roi_undo_state()
+            fig_rot = self._canvas_fig_rotation(self.thrsh_axis)
+            stored_vertices = np.asarray(vertices, dtype=float)
+            stored_label = (float(label_pos[0]), float(label_pos[1]))
+            stored_angle = float(angle)
+            if fig_rot != 0.0 and hasattr(self, "datastack"):
+                center = (self.datastack.width / 2.0, self.datastack.height / 2.0)
+                stored_vertices = rotate_points(
+                    stored_vertices.T, -fig_rot, center
+                ).T
+                lbl_pt = rotate_points(
+                    np.asarray(stored_label, dtype=float), -fig_rot, center
+                )
+                stored_label = (float(lbl_pt[0]), float(lbl_pt[1]))
+                stored_angle = (stored_angle - fig_rot) % 360.0
             indx = (
                 self.datastack.rois[-1]["indx"] + 1
                 if self.datastack.rois
@@ -5428,10 +5912,10 @@ class Polarimetry(QMainWindow):
             )
             new_roi = {
                 "indx": indx,
-                "label": label_pos,
-                "vertices": vertices,
+                "label": stored_label,
+                "vertices": stored_vertices,
                 "shape": shape,
-                "angle": angle,
+                "angle": stored_angle,
                 "ILow": self.ilow_input.text(),
                 "label 1": "",
                 "label 2": "",
@@ -5470,7 +5954,9 @@ class Polarimetry(QMainWindow):
             canvas.draw_idle()
         elif event.button == 3:
             line = plt.Line2D(
-                [roi.previous_point[0], x], [roi.previous_point[1], y], color="w"
+                [roi.previous_point[0], x],
+                [roi.previous_point[1], y],
+                color=self._thrsh_roi_color(),
             )
             roi.lines.append(line)
             roi.previous_point = [x, y]
@@ -5487,6 +5973,7 @@ class Polarimetry(QMainWindow):
         x, y = float(event.xdata), float(event.ydata)
         canvas = self.thrsh_canvas_widget.canvas
         shape = self.roi_shape
+        roi_color = self._thrsh_roi_color()
 
         if shape in ("Rectangle", "Ellipse"):
             if event.button != 1:
@@ -5497,7 +5984,7 @@ class Polarimetry(QMainWindow):
             if self._roi_preview_line is not None:
                 self._roi_preview_line.remove()
             self._roi_preview_line = plt.Line2D(
-                [x, x], [y, y], lw=1.8, color="w", linestyle="-"
+                [x, x], [y, y], lw=1.8, color=roi_color, linestyle="-"
             )
             self.thrsh_axis.add_line(self._roi_preview_line)
             self._update_roi_drawing_status()
@@ -5509,7 +5996,7 @@ class Polarimetry(QMainWindow):
             return
         if not event.dblclick:
             if not roi.x:
-                marker = plt.Line2D([x], [y], marker="o", color="w")
+                marker = plt.Line2D([x], [y], marker="o", color=roi_color)
                 roi.lines = [marker]
                 roi.start_point = [x, y]
                 roi.previous_point = [x, y]
@@ -5524,7 +6011,7 @@ class Polarimetry(QMainWindow):
                     [roi.previous_point[0], x],
                     [roi.previous_point[1], y],
                     marker="o",
-                    color="w",
+                    color=roi_color,
                 )
                 roi.lines.append(seg)
                 roi.previous_point = [x, y]
@@ -5543,7 +6030,7 @@ class Polarimetry(QMainWindow):
                 [roi.previous_point[0], roi.start_point[0]],
                 [roi.previous_point[1], roi.start_point[1]],
                 marker="o",
-                color="w",
+                color=roi_color,
             )
             roi.lines.append(closing)
             self.thrsh_axis.add_line(closing)
@@ -5953,8 +6440,11 @@ class Polarimetry(QMainWindow):
         )
 
     def _canvas_fig_rotation(self, ax: plt.Axes) -> float:
-        """Return display rotation (deg) applied on ``ax`` (only Intensity tab rotates visually)."""
-        if ax is getattr(self, "intensity_axis", None):
+        """Return display rotation (deg) applied on ``ax`` (both Intensity and Thresholding/Mask)."""
+        if ax in (
+            getattr(self, "intensity_axis", None),
+            getattr(self, "thrsh_axis", None),
+        ):
             return float(self.figure_rotation_spin.value())
         return 0.0
 
@@ -6878,7 +7368,13 @@ class Polarimetry(QMainWindow):
             return
         half_w = self.noise_w_spin.value() // 2
         half_h = self.noise_h_spin.value() // 2
-        cx, cy = int(round(event.xdata)), int(round(event.ydata))
+        cx, cy = canvas_xy_to_pixel(
+            float(event.xdata),
+            float(event.ydata),
+            self.datastack.width,
+            self.datastack.height,
+            figure_rotation=self._canvas_fig_rotation(ax),
+        )
         x1, x2 = max(0, cx - half_w), min(self.datastack.width, cx + half_w)
         y1, y2 = max(0, cy - half_h), min(self.datastack.height, cy + half_h)
         patch = self.datastack.intensity[y1:y2, x1:x2]
@@ -7617,7 +8113,9 @@ class Polarimetry(QMainWindow):
             registration=self.registration if self.registration else None,
             polar_order_indices=self.dict_polar.get(self.polar_combo.currentText()),
             mask_folder=getattr(self, "maskfolder", None),
+            mask_file=getattr(self, "maskfile", None),
             roi_folder=getattr(self, "roifolder", None),
+            roi_file=getattr(self, "roifile", None),
             edge_method=getattr(self, "edge_method", None) if has_edges else None,
             edge_mask=getattr(self, "edge_mask", None) if has_edges else None,
             canny_low=float(self.canny_low_spin.value()) if has_edges else 60.0,
@@ -7638,20 +8136,20 @@ class Polarimetry(QMainWindow):
 
     def _set_analysis_running_ui(self, running: bool, total: int = 1) -> None:
         if running:
-            self.analysis_button.setProperty("variant", "danger")
+            self.analysis_button.setProperty("variant", "primary-danger")
             self.analysis_button.setIcon(
                 self.icons.get(
-                    "close",
-                    color="#E3786C",
+                    "stop",
+                    color="#FFFFFF",
                     size=18,
                     pad_right=max(0, ICON_TEXT_GAP_PX - 2),
                 )
             )
             self.analysis_button.setText("Cancel Analysis")
             if hasattr(self, "mini_analysis_btn"):
-                self.mini_analysis_btn.setProperty("variant", "tool-danger")
+                self.mini_analysis_btn.setProperty("variant", "tool-danger-filled")
                 self.mini_analysis_btn.setIcon(
-                    self.icons.get("close", color="#E3786C", size=18)
+                    self.icons.get("stop", color="#FFFFFF", size=18)
                 )
                 self.mini_analysis_btn.setToolTip("Cancel Analysis")
             self.batch_progress.setRange(0, max(1, total))
@@ -7687,6 +8185,7 @@ class Polarimetry(QMainWindow):
         if hasattr(self, "mini_analysis_btn"):
             self.mini_analysis_btn.style().unpolish(self.mini_analysis_btn)
             self.mini_analysis_btn.style().polish(self.mini_analysis_btn)
+            self.mini_analysis_btn.setFixedSize(40, 40)
 
     def cancel_analysis(self) -> None:
         """Request cooperative cancellation of the active background analysis or optimization job."""
@@ -7724,6 +8223,25 @@ class Polarimetry(QMainWindow):
         config = self._build_batch_config(is_folder_batch=is_folder)
         if is_folder:
             files = list(self.filelist)
+            missing_matches = validate_batch_matching_files(files, config)
+            if missing_matches:
+                preview = "\n".join(f"• {msg}" for msg in missing_matches[:8])
+                if len(missing_matches) > 8:
+                    preview += f"\n… and {len(missing_matches) - 8} more."
+                prompt_action(
+                    self,
+                    message=(
+                        "Batch analysis requires matching filenames when using a folder of "
+                        "multiple masks or ROI files:\n\n"
+                        f"{preview}\n\n"
+                        "Rename the mask/ROI files to match each TIFF stack name, "
+                        "or select a single mask/ROI file to apply to all stacks."
+                    ),
+                    button_labels=("OK",),
+                    title="Missing Matching Mask / ROI Files",
+                    pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=34),
+                )
+                return
             self._analysis_worker = BatchAnalysisWorker(
                 files, config, parent=self
             )

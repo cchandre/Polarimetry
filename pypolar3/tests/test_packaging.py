@@ -318,11 +318,22 @@ class TestPackaging(unittest.TestCase):
             self.assertGreater(vol_icon.stat().st_size, 1024)
 
     def test_dmg_background_and_finder_applescript(self) -> None:
+        from PIL import Image
+        from installer.build_app import DMG_APP_POS, DMG_APPS_POS
+
         with tempfile.TemporaryDirectory() as tmp:
             bg_path = Path(tmp) / "bg.png"
             generate_dmg_background(bg_path, version="3.0.0")
             self.assertTrue(bg_path.exists())
             self.assertGreater(bg_path.stat().st_size, 1024)
+            with Image.open(bg_path) as im:
+                # Outer canvas stays dark charcoal
+                r, g, b = im.getpixel((12, 12))[:3]
+                self.assertLessEqual(max(r, g, b), 60)
+                # Drop-zone cards behind Finder's black "PyPOLAR" and "Applications" labels are light
+                for cx, cy in (DMG_APP_POS, DMG_APPS_POS):
+                    cr, cg, cb = im.getpixel((cx, cy + 62))[:3]
+                    self.assertGreaterEqual(min(cr, cg, cb), 220)
 
         script = build_finder_applescript()
         self.assertIn(f'tell disk "{DMG_VOLUME_NAME}"', script)
@@ -514,9 +525,104 @@ class TestPackaging(unittest.TestCase):
             "PyPOLAR-3.0.0-Linux-x86_64",
         )
 
-        # Windows Inno Setup output filename specifies Windows
+        # Windows Inno Setup output filename specifies Windows and prompts to accept LICENSE
         iss_text = (SPEC_FILE.parent / "windows_installer.iss").read_text(encoding="utf-8")
         self.assertIn("OutputBaseFilename=PyPOLAR-{#MyAppVersion}-Windows-Setup", iss_text)
+        self.assertIn("LicenseFile=..\\LICENSE", iss_text)
+
+    def test_macos_dmg_license_agreement_and_linux_license_bundling(self) -> None:
+        import plistlib
+        import struct
+
+        from installer.build_app import (
+            _UDIF_KOLY_SIZE,
+            _UDIF_XML_LENGTH_POS,
+            _UDIF_XML_OFFSET_POS,
+            attach_macos_dmg_license,
+            resolve_license_file,
+            stage_linux_appdir,
+            stage_linux_deb_dir,
+        )
+
+        lic_file = resolve_license_file()
+        self.assertTrue(lic_file.is_file())
+        lic_text = lic_file.read_text(encoding="utf-8")
+        self.assertIn("BSD 2-Clause License", lic_text)
+
+        # Build a minimal valid UDIF .dmg (data fork + XML plist + 512-byte 'koly' trailer)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dmg = tmp_path / "PyPOLAR-test.dmg"
+            data_fork = b"\x00\x01\x02PYPOLAR_DATA_FORK" * 64
+            base_plist = plistlib.dumps(
+                {"resource-fork": {"blkx": [], "plst": []}},
+                fmt=plistlib.FMT_XML,
+            )
+            trailer = bytearray(_UDIF_KOLY_SIZE)
+            trailer[0:4] = b"koly"
+            struct.pack_into(">I", trailer, 0x004, 4)
+            struct.pack_into(">I", trailer, 0x008, _UDIF_KOLY_SIZE)
+            struct.pack_into(">Q", trailer, _UDIF_XML_OFFSET_POS, len(data_fork))
+            struct.pack_into(">Q", trailer, _UDIF_XML_LENGTH_POS, len(base_plist))
+            dmg.write_bytes(data_fork + base_plist + bytes(trailer))
+
+            attach_macos_dmg_license(dmg, license_path=lic_file, version="3.0.0")
+
+            raw = dmg.read_bytes()
+            self.assertEqual(raw[: len(data_fork)], data_fork)
+            new_trailer = raw[-_UDIF_KOLY_SIZE:]
+            self.assertEqual(new_trailer[:4], b"koly")
+            (xml_off,) = struct.unpack_from(">Q", new_trailer, _UDIF_XML_OFFSET_POS)
+            (xml_len,) = struct.unpack_from(">Q", new_trailer, _UDIF_XML_LENGTH_POS)
+            self.assertEqual(xml_off, len(data_fork))
+            self.assertEqual(xml_off + xml_len + _UDIF_KOLY_SIZE, len(raw))
+
+            parsed = plistlib.loads(raw[xml_off : xml_off + xml_len])
+            rf = parsed["resource-fork"]
+            for key in ("LPic", "STR#", "TEXT", "RTF "):
+                self.assertIn(key, rf)
+                self.assertEqual(rf[key][0]["ID"], "5000")
+            self.assertIn(b"Agree", rf["STR#"][0]["Data"])
+            self.assertIn(b"Disagree", rf["STR#"][0]["Data"])
+            self.assertIn(b"BSD 2-Clause License", rf["TEXT"][0]["Data"])
+            rtf_bytes = rf["RTF "][0]["Data"]
+            self.assertIn(b"{\\rtf1", rtf_bytes)
+            self.assertIn(b"PyPOLAR", rtf_bytes)
+            self.assertIn(b"v3.0.0", rtf_bytes)
+            self.assertIn(b"BSD 2-Clause License", rtf_bytes)
+            # Template 4 PyPOLAR styling: embedded PNG logo, orange accent bar, metadata, disclaimer & footer
+            self.assertIn(b"\\pict\\pngblip", rtf_bytes)
+            self.assertIn(b"\\red255\\green127\\blue79", rtf_bytes)
+            self.assertIn(b"\\clbrdrl\\brdrs\\brdrw45\\brdrcf1", rtf_bytes)
+            self.assertIn(b"License:", rtf_bytes)
+            self.assertIn(b"Released:", rtf_bytes)
+            self.assertIn(b"WARRANTY DISCLAIMER", rtf_bytes)
+            self.assertIn(b"fresnel.fr/polarimetry", rtf_bytes)
+            self.assertIn(b"github.com/cchandre/Polarimetry", rtf_bytes)
+            # Paragraphs are reflowed cleanly without hard 78-char line breaks
+            self.assertIn(
+                b"with or without modification, are permitted provided", rtf_bytes
+            )
+            self.assertIn(b"\\fi-240", rtf_bytes)
+
+            # Standalone installer/LICENSE.rtf helper produces matching Template 4 RTF
+            from installer.build_app import generate_installer_license_rtf
+
+            out_rtf = generate_installer_license_rtf(
+                tmp_path / "LICENSE.rtf", license_path=lic_file, version="3.0.0"
+            )
+            self.assertTrue(out_rtf.is_file())
+            self.assertEqual(out_rtf.read_bytes(), rtf_bytes)
+
+            # Linux AppDir and DEB staging bundle the license file
+            fake_bundle = tmp_path / "PyPOLAR"
+            fake_bundle.mkdir()
+            (fake_bundle / "PyPOLAR").write_bytes(b"bin")
+            appdir = stage_linux_appdir(fake_bundle, tmp_path / "AppDir")
+            self.assertTrue((appdir / "usr" / "share" / "doc" / "pypolar" / "LICENSE").is_file())
+            deb_root = stage_linux_deb_dir(fake_bundle, tmp_path / "deb", "3.0.0")
+            self.assertTrue((deb_root / "usr" / "share" / "doc" / "pypolar" / "copyright").is_file())
+            self.assertTrue((deb_root / "opt" / "pypolar" / "LICENSE").is_file())
 
     def test_bug_report_urls_include_version_and_system_info(self) -> None:
         from urllib.parse import quote

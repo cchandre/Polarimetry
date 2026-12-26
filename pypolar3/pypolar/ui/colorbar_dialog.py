@@ -411,7 +411,7 @@ class ColorbarDialog(QDialog):
 
         root.addLayout(btn_row)
 
-        # Connect live preview triggers across all appearance controls
+        # Match Options / Advanced compact spinner width and connect live preview triggers
         for spin in (
             self.vmin_spin,
             self.vmax_spin,
@@ -420,6 +420,9 @@ class ColorbarDialog(QDialog):
             self.aspect_spin,
             self.font_size_spin,
         ):
+            spin.setProperty("compact", True)
+            spin.setMinimumWidth(116)
+            spin.setMaximumWidth(124)
             spin.valueChanged.connect(lambda _v: self._schedule_preview())
         for combo in (
             self.color_combo,
@@ -477,11 +480,20 @@ class ColorbarDialog(QDialog):
         self.aspect_spin.setEnabled(not is_polar)
 
         vmin, vmax = (0.0, 90.0) if cbar_type == "polar90" else info.default_range
+        lim_lo, lim_hi = (0.0, 90.0) if cbar_type == "polar90" else info.allowed_range
         step = 0.2 if variable.startswith("S") else 10.0
-        self.vmin_spin.setSingleStep(step)
-        self.vmax_spin.setSingleStep(step)
-        self.vmin_spin.setValue(vmin)
-        self.vmax_spin.setValue(vmax)
+        for spin, val, tip_prefix in (
+            (self.vmin_spin, vmin, "Lower bound"),
+            (self.vmax_spin, vmax, "Upper bound"),
+        ):
+            spin.blockSignals(True)
+            spin.setRange(lim_lo, lim_hi)
+            spin.setSingleStep(step)
+            spin.setValue(val)
+            spin.setToolTip(
+                f"{tip_prefix} shown on the colorbar (allowed: {lim_lo:g} to {lim_hi:g})"
+            )
+            spin.blockSignals(False)
 
         # Keep label side aligned with orientation when switching vertical <-> horizontal
         current_side = self.label_side_combo.currentText()
@@ -503,14 +515,39 @@ class ColorbarDialog(QDialog):
             self._preview_timer.stop()
         try:
             spec = self.current_spec()
-            preview_spec = replace(
-                spec,
-                figsize=3.4,
-                font_size=max(7, min(spec.font_size, 12)),
-            )
+            rotated_vertical = spec.colorbar_type == "vertical"
+            rotated_side = spec.label_side
+            if rotated_vertical:
+                rotated_side = {
+                    "right": "bottom",
+                    "left": "top",
+                }.get(spec.label_side.lower(), spec.label_side)
+                preview_spec = replace(
+                    spec,
+                    colorbar_type="horizontal",
+                    label_side=rotated_side,
+                    figsize=3.4,
+                )
+            else:
+                preview_spec = replace(spec, figsize=3.4)
             fig = build_colorbar_figure(
                 preview_spec, preview_bg=get_palette().bg_card
             )
+            if rotated_vertical and fig.axes:
+                ax_prev = fig.axes[0]
+                va = "bottom" if rotated_side == "top" else "top"
+                for lbl in ax_prev.get_xticklabels():
+                    lbl.set_rotation(-90)
+                    lbl.set_ha("center")
+                    lbl.set_va(va)
+                try:
+                    import warnings
+
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", UserWarning)
+                        fig.tight_layout()
+                except Exception:
+                    pass
         except Exception as exc:
             if self._preview_canvas is not None:
                 self._preview_canvas.setVisible(False)
@@ -520,8 +557,13 @@ class ColorbarDialog(QDialog):
             return False
 
         vmin, vmax = spec.effective_range()
+        type_summary = (
+            "vertical (rotated preview)"
+            if rotated_vertical
+            else spec.colorbar_type
+        )
         self.preview_info_label.setText(
-            f"{spec.variable}  \u00b7  {spec.colorbar_type}  \u00b7  "
+            f"{spec.variable}  \u00b7  {type_summary}  \u00b7  "
             f"[{vmin:g}, {vmax:g}]  \u00b7  {spec.font_size} pt  \u00b7  {spec.resolution} DPI"
         )
         self.preview_error_label.setVisible(False)

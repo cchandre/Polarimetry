@@ -1,6 +1,6 @@
 # PyPOLAR Documentation
 
-**Version 3.0.0 (December 21, 2026)**  
+**Version 3.0.0 (December 26, 2026)**  
 **Platform:** macOS | Windows | Linux · **License:** BSD-2-Clause · **PyPI:** `Polarimetry`
 
 PyPOLAR is a Python-based desktop and command-line application designed to analyze polarization-resolved microscopy data, enabling the measurement of molecular orientation and order in biological samples.

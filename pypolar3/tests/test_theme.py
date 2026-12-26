@@ -43,6 +43,7 @@ class TestTheme(unittest.TestCase):
         self.assertIn("check_dark.png", qss)
         self.assertIn("QScrollBar:horizontal", qss)
         self.assertIn("QFrame#RailDivider", qss)
+        self.assertIn("font-size: 15px;", qss)
 
     def test_build_stylesheet_custom_font_family(self) -> None:
         qss = build_stylesheet(font_family="Inter")
@@ -247,6 +248,7 @@ class TestTheme(unittest.TestCase):
         app = QApplication.instance() or QApplication([])
         win = Polarimetry()
         try:
+            win.resize(1120, 760)
             win.show()
             app.processEvents()
             self.assertFalse(win.sidebar.isHidden())
@@ -286,16 +288,45 @@ class TestTheme(unittest.TestCase):
                     2,
                     f"Mini sidebar button y={mini_btn.y()} did not align with full y={expected_y}",
                 )
+            self.assertEqual(win.mini_analysis_btn.width(), 40)
+            self.assertEqual(win.mini_analysis_btn.height(), 40)
+
+            # While analysis is running in compact mode, mini Run Analysis stays a solid 40x40 square
+            win._set_analysis_running_ui(True, total=2)
+            app.processEvents()
+            self.assertEqual(win.mini_analysis_btn.property("variant"), "tool-danger-filled")
+            self.assertEqual(win.mini_analysis_btn.width(), 40)
+            self.assertEqual(win.mini_analysis_btn.height(), 40)
+            win._set_analysis_running_ui(False)
+            app.processEvents()
+            self.assertEqual(win.mini_analysis_btn.property("variant"), "tool-primary")
+            self.assertEqual(win.mini_analysis_btn.width(), 40)
+            self.assertEqual(win.mini_analysis_btn.height(), 40)
 
             # Click wedge again to reopen left panel -> hides mini rail
             win.sidebar_toggle_btn.click()
+            app.processEvents()
             self.assertFalse(win.sidebar.isHidden())
             self.assertTrue(win.mini_sidebar.isHidden())
             self.assertTrue(win.sidebar_toggle_btn.sidebar_open)
             self.assertTrue(win._act_toggle_sidebar.isChecked())
 
-            # Card buttons have bounded maximum widths and do not stretch across the card
-            from PySide6.QtWidgets import QPushButton
+            # Full-sidebar Cancel Analysis keeps exact same size as Run Analysis with filled stop icon
+            idle_w, idle_h = win.analysis_button.width(), win.analysis_button.height()
+            win._set_analysis_running_ui(True, total=2)
+            app.processEvents()
+            self.assertEqual(win.analysis_button.property("variant"), "primary-danger")
+            self.assertFalse(win.analysis_button.icon().isNull())
+            self.assertEqual(win.analysis_button.width(), idle_w)
+            self.assertEqual(win.analysis_button.height(), idle_h)
+            win._set_analysis_running_ui(False)
+            app.processEvents()
+            self.assertEqual(win.analysis_button.property("variant"), "primary")
+            self.assertEqual(win.analysis_button.width(), idle_w)
+            self.assertEqual(win.analysis_button.height(), idle_h)
+
+            # Card buttons have bounded maximum widths and fixed heights invariant to window resize
+            from PySide6.QtWidgets import QPushButton, QSizePolicy
 
             from pypolar.ui.widgets import CardFrame
 
@@ -306,6 +337,147 @@ class TestTheme(unittest.TestCase):
                         260,
                         f"Card button '{btn.text()}' lacks a bounded maximumWidth",
                     )
+
+            all_btns = win.findChildren(QPushButton)
+            self.assertTrue(all_btns)
+            for btn in all_btns:
+                self.assertEqual(
+                    btn.sizePolicy().verticalPolicy(),
+                    QSizePolicy.Policy.Fixed,
+                    f"Button '{btn.text() or btn.objectName()}' should have Fixed vertical sizePolicy",
+                )
+            win.resize(1120, 760)
+            app.processEvents()
+            heights_before = {
+                id(b): b.height() for b in all_btns if b.isVisible() and b.height() > 0
+            }
+            win.resize(1480, 1080)
+            app.processEvents()
+            for b in all_btns:
+                if id(b) in heights_before and b.isVisible():
+                    self.assertEqual(
+                        b.height(),
+                        heights_before[id(b)],
+                        f"Button '{b.text() or b.objectName()}' changed height on window resize "
+                        f"({heights_before[id(b)]} -> {b.height()})",
+                    )
+
+            # At minimum window size, Options/About fit without horizontal scrolling
+            # and left-panel buttons & cards keep comfortable minimum spacing
+            from PySide6.QtWidgets import QScrollArea
+
+            win.resize(win.minimumWidth(), win.minimumHeight())
+            app.processEvents()
+            self.assertGreaterEqual(
+                win._sidebar_roi_mgr_btn.y()
+                - (win._sidebar_roi_split.y() + win._sidebar_roi_split.height()),
+                8,
+            )
+            self.assertGreaterEqual(
+                win.analysis_button.y()
+                - (win._sidebar_crop_mgr_btn.y() + win._sidebar_crop_mgr_btn.height()),
+                20,
+            )
+            self.assertGreaterEqual(
+                win._sidebar_close_figs_btn.y()
+                - (win.analysis_button.y() + win.analysis_button.height()),
+                8,
+            )
+            for tab_name in ("Options", "Advanced", "About"):
+                tab_idx = next(
+                    i
+                    for i in range(win.tabs.count())
+                    if win.tabs.tabText(i) == tab_name
+                )
+                win.tabs.setCurrentIndex(tab_idx)
+                app.processEvents()
+                scroll_area = win.tabs.widget(tab_idx)
+                self.assertIsInstance(scroll_area, QScrollArea)
+                assert isinstance(scroll_area, QScrollArea)
+                if tab_name in ("Options", "About"):
+                    self.assertEqual(
+                        scroll_area.horizontalScrollBar().maximum(),
+                        0,
+                        f"{tab_name} tab required horizontal scrolling at minimum window width "
+                        f"(max={scroll_area.horizontalScrollBar().maximum()})",
+                    )
+                if tab_name == "Options":
+                    for spin in (
+                        win.stick_x_spin,
+                        win.stick_y_spin,
+                        win.histo_nbins_spin,
+                        win.scale_bar_length_spin,
+                    ):
+                        self.assertGreaterEqual(spin.width(), 116)
+                        self.assertLessEqual(spin.width(), 124)
+                        self.assertGreaterEqual(spin.lineEdit().width(), 44)
+                    self.assertEqual(win.figure_grid.columnStretch(0), 0)
+                    self.assertGreaterEqual(win.figure_grid.columnStretch(3), 1)
+                    self.assertEqual(win.variable_grid.columnStretch(1), 0)
+                    self.assertGreaterEqual(win.variable_grid.columnStretch(5), 1)
+                    self.assertGreaterEqual(win.figure_ext_combo.minimumWidth(), 140)
+                    self.assertLessEqual(win.figure_ext_combo.maximumWidth(), 160)
+                    self.assertLessEqual(win.figure_ext_combo.width(), 160)
+                    self.assertEqual(
+                        win.link_figures_checkbox.text(),
+                        "Synchronize zoom / pan across figures",
+                    )
+                    self.assertEqual(
+                        win.dock_figures_checkbox.text(),
+                        "Dock figures in Figures tab",
+                    )
+                    self.assertNotIn("output", win.dock_figures_checkbox.toolTip().lower())
+
+                    # Variables card enforces physical min/max limits for psi (0..180), S2 (0..1), S4 & S (-1..1)
+                    win.define_variable_table("1PF")
+                    win.variable_bounds_switch.setChecked(True)
+                    self.assertTrue(win.variable_min_edits[1].isEnabled())
+                    self.assertEqual(win.variable_min_edits[1].validator().fixup("-20"), "0")
+                    self.assertEqual(win.variable_max_edits[1].validator().fixup("250"), "180")
+                    win.variable_min_edits[1].setText("-10")
+                    win.variable_max_edits[1].setText("220")
+                    self.assertEqual(win.get_variable(1)[1:], (0.0, 180.0))
+                    self.assertEqual(win.variable_min_edits[1].text(), "0")
+                    self.assertEqual(win.variable_max_edits[1].text(), "180")
+
+                    win.define_variable_table("SHG")
+                    win.variable_bounds_switch.setChecked(True)
+                    # S2: [0, 1]
+                    win.variable_min_edits[1].setText("-0.5")
+                    win.variable_max_edits[1].setText("2.5")
+                    self.assertEqual(win.get_variable(1)[1:], (0.0, 1.0))
+                    # S4: [-1, 1]
+                    win.variable_min_edits[2].setText("-3")
+                    win.variable_max_edits[2].setText("3")
+                    self.assertEqual(win.get_variable(2)[1:], (-1.0, 1.0))
+                    # S: [-1, 1]
+                    win.variable_min_edits[3].setText("-1.5")
+                    win.variable_max_edits[3].setText("1.5")
+                    self.assertEqual(win.get_variable(3)[1:], (-1.0, 1.0))
+                    win.define_variable_table("1PF")
+                if tab_name == "Advanced":
+                    self.assertLessEqual(win.dark_input.maximumWidth(), 104)
+                    self.assertLessEqual(win.dark_input.width(), 104)
+                    for adv_spin in (
+                        win.bin_w_spin,
+                        win.bin_h_spin,
+                        win.offset_angle_spin,
+                        win.stick_rotation_spin,
+                        win.figure_rotation_spin,
+                        win.reference_angle_spin,
+                        win.noise_w_spin,
+                        win.noise_h_spin,
+                        win.noise_factor_spin,
+                    ):
+                        self.assertGreaterEqual(adv_spin.width(), 116)
+                        self.assertLessEqual(adv_spin.width(), 124)
+                        self.assertGreaterEqual(adv_spin.lineEdit().width(), 44)
+                grid_layout = scroll_area.widget().layout()
+                assert grid_layout is not None
+                self.assertGreaterEqual(grid_layout.horizontalSpacing(), 16)
+                self.assertGreaterEqual(grid_layout.verticalSpacing(), 16)
+            win.tabs.setCurrentIndex(0)
+            app.processEvents()
 
             # About tab uses CardFrames and includes Citation, Shortcuts, Formats & System Info
             from pypolar.ui.platform_integration import (
@@ -333,6 +505,33 @@ class TestTheme(unittest.TestCase):
             self.assertFalse(win.copy_sysinfo_btn.icon().isNull())
             self.assertTrue(hasattr(win, "copy_citation_btn"))
             self.assertFalse(win.copy_citation_btn.icon().isNull())
+
+            # System Information, Keyboard Shortcuts & Supported File Formats labels expand with window width
+            about_idx = next(
+                i for i in range(win.tabs.count()) if win.tabs.tabText(i) == "About"
+            )
+            win.tabs.setCurrentIndex(about_idx)
+            win.resize(win.minimumWidth(), win.minimumHeight())
+            app.processEvents()
+            sys_narrow_w = win._about_sys_value_labels[0].width()
+            short_narrow_w = win._about_shortcut_desc_labels[0].width()
+            fmt_narrow_w = win._about_format_desc_labels[1].width()
+            win.resize(1400, win.minimumHeight())
+            app.processEvents()
+            sys_wide_w = win._about_sys_value_labels[0].width()
+            short_wide_w = win._about_shortcut_desc_labels[0].width()
+            fmt_wide_w = win._about_format_desc_labels[1].width()
+            self.assertGreater(sys_wide_w, sys_narrow_w + 100)
+            self.assertGreater(short_wide_w, short_narrow_w + 100)
+            self.assertGreater(fmt_wide_w, fmt_narrow_w + 100)
+            for lbl in (
+                *win._about_sys_value_labels,
+                *win._about_shortcut_desc_labels,
+                *win._about_format_desc_labels,
+            ):
+                self.assertGreaterEqual(lbl.maximumWidth(), 16777215)
+            win.tabs.setCurrentIndex(0)
+            app.processEvents()
 
             # Right-aligned toolbar cursor capsule renders x, y, I, Histogram & Disk Cone readouts cleanly
             from PySide6.QtCore import Qt
@@ -375,35 +574,514 @@ class TestTheme(unittest.TestCase):
             app.processEvents()
             self.assertTrue(hud.isHidden())
 
-            # Standalone Matplotlib QtAgg toolbars also get the styled cursor capsule
+            # Clicking anywhere on a horizontal or vertical slider jumps directly to that value
+            from PySide6.QtCore import QEvent, QPointF
+            from PySide6.QtGui import QMouseEvent
+            from PySide6.QtWidgets import QSlider
+
+            h_slider = QSlider(Qt.Orientation.Horizontal)
+            h_slider.setRange(0, 1000)
+            h_slider.setPageStep(10)
+            h_slider.setValue(0)
+            h_slider.resize(200, 24)
+            h_slider.show()
+            app.processEvents()
+            try:
+                click_pt = QPointF(150.0, 12.0)  # 75% across track
+                ev_press = QMouseEvent(
+                    QEvent.Type.MouseButtonPress,
+                    click_pt,
+                    click_pt,
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+                QApplication.sendEvent(h_slider, ev_press)
+                self.assertGreater(h_slider.value(), 650)
+                self.assertLess(h_slider.value(), 850)
+            finally:
+                h_slider.close()
+
+            v_slider = QSlider(Qt.Orientation.Vertical)
+            v_slider.setRange(0, 100)
+            v_slider.setPageStep(5)
+            v_slider.setValue(0)
+            v_slider.resize(24, 160)
+            v_slider.show()
+            app.processEvents()
+            try:
+                # Near top (y=40 of 160 -> ~75% of vertical range since max is at top)
+                click_pt_v = QPointF(12.0, 40.0)
+                ev_press_v = QMouseEvent(
+                    QEvent.Type.MouseButtonPress,
+                    click_pt_v,
+                    click_pt_v,
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+                QApplication.sendEvent(v_slider, ev_press_v)
+                self.assertGreater(v_slider.value(), 60)
+                self.assertLess(v_slider.value(), 90)
+            finally:
+                v_slider.close()
+
+            # Thresholding/Mask ROIs render black on light background in light mode, white otherwise
+            from pathlib import Path
+
+            import numpy as np
+            from matplotlib.colors import to_hex
+
+            from pypolar.core.models import DataStack, Stack
+
+            stack = Stack(Path("/tmp/roi_color_test.tif"))
+            stack.nangle, stack.height, stack.width = 2, 16, 16
+            stack.values = np.ones((2, 16, 16), dtype=float) * 100.0
+            stack.intensity = stack.get_intensity(dark=0.0)
+            win.stack = stack
+            win.datastack = DataStack(stack)
+            win.datastack.rois = [
+                {
+                    "indx": 1,
+                    "vertices": np.array([[2.0, 10.0, 10.0, 2.0], [2.0, 2.0, 10.0, 10.0]]),
+                    "label": [6.0, 6.0],
+                    "select": True,
+                }
+            ]
+            win.set_theme_mode("dark")
+            win.no_background_button.setChecked(False)
+            win.ontab_thrsh(update=False)
+            self.assertEqual(to_hex(win.thrsh_axis.patches[-1].get_edgecolor()), "#ffffff")
+            self.assertEqual(to_hex(win.thrsh_axis.texts[-1].get_color()), "#ffffff")
+
+            # Switching to Light mode with light background flips ROIs to black
+            win.set_theme_mode("light")
+            self.assertEqual(to_hex(win.thrsh_axis.patches[-1].get_edgecolor()), "#000000")
+            self.assertEqual(to_hex(win.thrsh_axis.texts[-1].get_color()), "#000000")
+
+            # Enabling black background in Light mode switches ROIs back to white
+            win.no_background_button.click()
+            self.assertTrue(win.no_background_button.isChecked())
+            self.assertEqual(to_hex(win.thrsh_axis.patches[-1].get_edgecolor()), "#ffffff")
+            self.assertEqual(to_hex(win.thrsh_axis.texts[-1].get_color()), "#ffffff")
+
+            # Returning to light background in Light mode restores black ROIs
+            win.no_background_button.click()
+            self.assertFalse(win.no_background_button.isChecked())
+            self.assertEqual(to_hex(win.thrsh_axis.patches[-1].get_edgecolor()), "#000000")
+            self.assertEqual(to_hex(win.thrsh_axis.texts[-1].get_color()), "#000000")
+
+            # Synchronized rotation of Intensity & Thresholding/Mask when Figure angle changes
+            asym_stack = Stack(Path("/tmp/rot_sync_test.tif"))
+            asym_stack.nangle, asym_stack.height, asym_stack.width = 2, 16, 16
+            vals = np.full((2, 16, 16), 10.0, dtype=float)
+            # Bright asymmetric block in upper-left quadrant
+            vals[:, 2:6, 2:8] = 200.0
+            asym_stack.values = vals
+            asym_stack.intensity = asym_stack.get_intensity(dark=0.0)
+            win.stack = asym_stack
+            win.datastack = DataStack(asym_stack)
+            win.datastack.rois = [
+                {
+                    "indx": 1,
+                    "vertices": np.array([[2.0, 8.0, 8.0, 2.0], [2.0, 2.0, 6.0, 6.0]]),
+                    "label": [5.0, 4.0],
+                    "select": True,
+                }
+            ]
+            win.edge_contours = [np.array([[2.0, 2.0], [8.0, 2.0], [8.0, 6.0]])]
+            win.ilow_input.setText("100")
+            win.figure_rotation_spin.setValue(0.0)
+            win.ontab_intensity(update=False)
+            win.ontab_thrsh(update=False)
+            app.processEvents()
+            int_img_0 = np.asarray(win.intensity_im.get_array()).copy()
+            thr_img_0 = np.asarray(win.thrsh_im.get_array()).copy()
+            thr_alpha_0 = np.asarray(win.thrsh_im.get_alpha()).copy()
+            roi_verts_0 = win.thrsh_axis.patches[-1].get_xy().copy()
+            edge_x_0 = np.asarray(win.plot_edges[0][0].get_xdata()).copy()
+
+            # Changing Figure angle to 90 deg rotates both tabs synchronously
+            win.figure_rotation_spin.setValue(90.0)
+            app.processEvents()
+            int_img_90 = np.asarray(win.intensity_im.get_array())
+            thr_img_90 = np.asarray(win.thrsh_im.get_array())
+            thr_alpha_90 = np.asarray(win.thrsh_im.get_alpha())
+            self.assertFalse(np.allclose(int_img_90, int_img_0))
+            self.assertFalse(np.allclose(thr_img_90, thr_img_0))
+            self.assertFalse(np.allclose(thr_alpha_90, thr_alpha_0))
+            self.assertTrue(np.allclose(int_img_90, thr_img_90))
+            # ROIs match across both Intensity and Thresholding/Mask tabs
+            int_roi_90 = win.intensity_axis.patches[-1].get_xy()
+            thr_roi_90 = win.thrsh_axis.patches[-1].get_xy()
+            self.assertTrue(np.allclose(int_roi_90, thr_roi_90))
+            self.assertFalse(np.allclose(thr_roi_90, roi_verts_0))
+            # Edge contours also rotate on Thresholding/Mask tab
+            edge_x_90 = np.asarray(win.plot_edges[0][0].get_xdata())
+            self.assertFalse(np.allclose(edge_x_90, edge_x_0))
+            # Coordinate helpers treat Thresholding/Mask as rotated symmetrically with Intensity
+            self.assertEqual(win._canvas_fig_rotation(win.intensity_axis), 90.0)
+            self.assertEqual(win._canvas_fig_rotation(win.thrsh_axis), 90.0)
+            rx, ry = win._canvas_to_roi_xy(win.thrsh_axis, 4.0, 12.0)
+            cx, cy = win._roi_to_canvas_xy(win.thrsh_axis, rx, ry)
+            self.assertAlmostEqual(cx, 4.0, places=5)
+            self.assertAlmostEqual(cy, 12.0, places=5)
+            # Resetting Figure angle back to 0 restores original orientation on both tabs
+            win.figure_rotation_spin.setValue(0.0)
+            app.processEvents()
+            self.assertTrue(np.allclose(np.asarray(win.intensity_im.get_array()), int_img_0))
+            self.assertTrue(np.allclose(np.asarray(win.thrsh_im.get_array()), thr_img_0))
+            self.assertTrue(np.allclose(np.asarray(win.thrsh_im.get_alpha()), thr_alpha_0))
+            delattr(win, "edge_contours")
+
+            # ROI Manager uses centered QCheckBox widgets in Select & Delete columns (and has no More button)
+            from PySide6.QtWidgets import QCheckBox
+
+            from pypolar.ui.roi_manager import ROIManager
+
+            rois_sample = [
+                {
+                    "indx": 1,
+                    "ILow": "10",
+                    "label 1": "A",
+                    "label 2": "",
+                    "label 3": "",
+                    "vertices": np.array([[1.0, 5.0, 5.0, 1.0], [1.0, 1.0, 5.0, 5.0]]),
+                    "label": [3.0, 3.0],
+                    "select": True,
+                },
+                {
+                    "indx": 2,
+                    "ILow": "20",
+                    "label 1": "B",
+                    "label 2": "",
+                    "label 3": "",
+                    "vertices": np.array([[6.0, 10.0, 10.0, 6.0], [6.0, 6.0, 10.0, 10.0]]),
+                    "label": [8.0, 8.0],
+                    "select": False,
+                },
+            ]
+            roi_mgr = ROIManager(rois_sample, win.icons)
+            try:
+                self.assertFalse(hasattr(roi_mgr, "more_button"))
+                sel0 = roi_mgr._cell_checkbox(0, ROIManager.COL_SELECT)
+                sel1 = roi_mgr._cell_checkbox(1, ROIManager.COL_SELECT)
+                del0 = roi_mgr._cell_checkbox(0, ROIManager.COL_DELETE)
+                self.assertIsInstance(sel0, QCheckBox)
+                self.assertIsInstance(sel1, QCheckBox)
+                self.assertIsInstance(del0, QCheckBox)
+                assert sel0 is not None and sel1 is not None and del0 is not None
+                self.assertTrue(sel0.isChecked())
+                self.assertFalse(sel1.isChecked())
+                self.assertFalse(del0.isChecked())
+                cell_w = roi_mgr.table.cellWidget(0, ROIManager.COL_SELECT)
+                assert cell_w is not None and cell_w.layout() is not None
+                self.assertEqual(cell_w.layout().alignment(), Qt.AlignmentFlag.AlignCenter)
+                for col_idx in range(len(ROIManager.FIELD_KEYS)):
+                    cell_item = roi_mgr.table.item(0, col_idx)
+                    assert cell_item is not None
+                    self.assertEqual(
+                        int(cell_item.textAlignment()),
+                        int(Qt.AlignmentFlag.AlignCenter),
+                    )
+
+                # Add ROI tooltip reminds users to threshold before drawing, and Crop Manager Resize tooltip explains double-click
+                self.assertIn(
+                    "If thresholding, always threshold before adding an ROI",
+                    win.add_roi_button.toolTip(),
+                )
+                from pypolar.ui.dialogs import CropManagerDialog
+
+                crop_dlg = CropManagerDialog(win)
+                try:
+                    resize_btn = next(
+                        b
+                        for b in crop_dlg.findChildren(QPushButton)
+                        if b.text() == "Resize"
+                    )
+                    self.assertIn(
+                        "double-click a figure to define it as the active one",
+                        resize_btn.toolTip(),
+                    )
+                finally:
+                    crop_dlg.close()
+
+                # Toggling Select syncs back to ROI dict; Delete Selected deletes marked rows
+                sel1.setChecked(True)
+                self.assertTrue(rois_sample[1]["select"])
+                del0.setChecked(True)
+                roi_mgr.delete_marked_rois()
+                self.assertEqual(len(rois_sample), 1)
+                self.assertEqual(rois_sample[0]["label 1"], "B")
+                self.assertEqual(rois_sample[0]["indx"], 1)
+            finally:
+                roi_mgr.close()
+
+            # Standalone Matplotlib QtAgg output figures place the cursor capsule in the bottom-right corner
+            # and Histogram figures omit Pan and Zoom tools
             from matplotlib.backends.backend_qtagg import (
                 FigureCanvasQTAgg,
                 NavigationToolbar2QT,
             )
             from matplotlib.figure import Figure
 
-            from pypolar.plotting.toolbar import install_pypolar_matplotlib_toolbar
+            from pypolar.plotting.toolbar import (
+                PyPOLARCanvasWidget,
+                install_pypolar_matplotlib_toolbar,
+                style_matplotlib_toolbar,
+            )
 
             install_pypolar_matplotlib_toolbar()
-            sb_canvas = FigureCanvasQTAgg(Figure())
+            sb_fig = Figure()
+            sb_canvas = FigureCanvasQTAgg(sb_fig)
+            sb_canvas.resize(640, 420)
             sb_tb = NavigationToolbar2QT(sb_canvas, None)
             try:
                 self.assertIsInstance(getattr(sb_tb, "cursor_hud", None), CursorOverlayHUD)
+                self.assertIs(sb_tb.cursor_hud.parent(), sb_canvas)
+                self.assertIn("pan", sb_tb._actions)
+                self.assertIn("zoom", sb_tb._actions)
                 self.assertTrue(sb_tb.cursor_hud.isHidden())
                 if getattr(sb_tb, "locLabel", None) is not None:
                     self.assertTrue(sb_tb.locLabel.isHidden())
                 sb_tb.set_message("(B2=0.12, A2=-0.34)\n \u03C1=45\u00B0")
                 app.processEvents()
                 self.assertFalse(sb_tb.cursor_hud.isHidden())
+                self.assertGreater(sb_tb.cursor_hud.x(), sb_canvas.width() // 2)
+                self.assertGreater(sb_tb.cursor_hud.y(), sb_canvas.height() // 2)
                 self.assertEqual(
                     sb_tb.cursor_hud.raw_message, "(B2=0.12, A2=-0.34) \u03C1=45\u00B0"
                 )
                 sb_tb.set_message("")
                 app.processEvents()
                 self.assertTrue(sb_tb.cursor_hud.isHidden())
+
+                # Marking a figure as Histogram removes Pan and Zoom tools
+                sb_fig.type = "Histogram"  # type: ignore[attr-defined]
+                style_matplotlib_toolbar(sb_tb)
+                self.assertNotIn("pan", sb_tb._actions)
+                self.assertNotIn("zoom", sb_tb._actions)
+                self.assertIn("home", sb_tb._actions)
+                self.assertIn("save_figure", sb_tb._actions)
             finally:
                 sb_tb.deleteLater()
                 sb_canvas.deleteLater()
+
+            # Docked Histogram output figures also omit Pan & Zoom and place cursor capsule bottom-right
+            hist_fig = Figure()
+            hist_fig.type = "Histogram"  # type: ignore[attr-defined]
+            docked_hist = PyPOLARCanvasWidget(
+                hist_fig, tab_title="Rho Histogram", hud_position="bottom-right"
+            )
+            try:
+                docked_hist.resize(640, 420)
+                docked_hist.show()
+                app.processEvents()
+                self.assertNotIn("pan", docked_hist.toolbar._actions)
+                self.assertNotIn("zoom", docked_hist.toolbar._actions)
+                self.assertIs(docked_hist.cursor_hud.parent(), docked_hist.canvas)
+                docked_hist.toolbar.set_message("\u03C1=45.2\u00B0   |   Count=128")
+                app.processEvents()
+                self.assertFalse(docked_hist.cursor_hud.isHidden())
+                self.assertGreater(
+                    docked_hist.cursor_hud.x(), docked_hist.canvas.width() // 2
+                )
+                self.assertGreater(
+                    docked_hist.cursor_hud.y(), docked_hist.canvas.height() // 2
+                )
+            finally:
+                docked_hist.close()
+
+            # Scrolling over a docked figure canvas in the Figures tab scrolls the panel up and down
+            from PySide6.QtCore import QPoint
+            from PySide6.QtGui import QWheelEvent
+
+            from pypolar.ui.results_panel import DockedFiguresWidget
+
+            docked_panel = DockedFiguresWidget(win.icons)
+            try:
+                docked_panel.resize(640, 420)
+                docked_panel._cols_combo.setCurrentText("1")
+                first_cw = None
+                for idx in range(3):
+                    df = Figure()
+                    df.add_subplot(111)
+                    cw = docked_panel.add_figure(df, f"Docked Fig {idx + 1}")
+                    if first_cw is None:
+                        first_cw = cw
+                docked_panel.show()
+                app.processEvents()
+                assert first_cw is not None
+                vbar = docked_panel._scroll.verticalScrollBar()
+                self.assertGreater(vbar.maximum(), 0)
+                self.assertEqual(vbar.value(), 0)
+
+                def _send_wheel(target: object, dy: int) -> None:
+                    ev = QWheelEvent(
+                        QPointF(60.0, 60.0),
+                        QPointF(60.0, 60.0),
+                        QPoint(0, 0),
+                        QPoint(0, dy),
+                        Qt.MouseButton.NoButton,
+                        Qt.KeyboardModifier.NoModifier,
+                        Qt.ScrollPhase.NoScrollPhase,
+                        False,
+                    )
+                    QApplication.sendEvent(target, ev)
+                    app.processEvents()
+
+                _send_wheel(first_cw.canvas, -120)
+                self.assertGreater(vbar.value(), 0)
+                _send_wheel(first_cw.canvas, 120)
+                self.assertEqual(vbar.value(), 0)
+
+                # Undocking a figure exposes a Redock button that returns the live canvas to Figures tab
+                first_fig = docked_panel.figures[0]
+                undocked_win = docked_panel.undock_figure(first_fig)
+                self.assertIsNotNone(undocked_win)
+                assert undocked_win is not None
+                app.processEvents()
+                self.assertNotIn(first_fig, docked_panel.figures)
+                self.assertIsNotNone(undocked_win.redock_btn)
+                assert undocked_win.redock_btn is not None
+                self.assertEqual(undocked_win.redock_btn.text(), "Redock")
+                self.assertFalse(undocked_win.redock_btn.icon().isNull())
+
+                undocked_win.redock_btn.click()
+                self.assertTrue(undocked_win.was_redocked)
+                app.processEvents()
+                self.assertIn(first_fig, docked_panel.figures)
+                self.assertEqual(len(docked_panel.figures), 3)
+                # Wheel scrolling over the redocked figure works again
+                _send_wheel(first_cw.canvas, -120)
+                self.assertGreater(vbar.value(), 0)
+            finally:
+                docked_panel.close()
+
+            # Angle tool, contrast, Ilow, Merge Data, Dark, Rotation, Subtraction & Edge Detection tooltips
+            self.assertIn(
+                "counter-clockwise from the horizontal axis",
+                win.compute_angle_button.toolTip(),
+            )
+            self.assertIn(
+                "chosen contrast will be the one used for the intensity images in figures",
+                win.contrast_intensity_button.toolTip(),
+            )
+            self.assertIn("does not affect analysis", win.contrast_thrsh_button.toolTip().lower())
+            self.assertIn("Use the slider or enter the value manually", win.ilow_slider.toolTip())
+            self.assertIn("Use the slider or enter the value manually", win.ilow_input.toolTip())
+            self.assertIn("To concatenate data, select the type of data", win.merge_data_btn.toolTip())
+            self.assertEqual(win.dark_input.toolTip(), "For 1PF use a dark value greater than 480")
+            self.assertIn("negative value for clockwise rotation", win.stick_rotation_spin.toolTip())
+            self.assertIn("negative value for clockwise rotation", win.figure_rotation_spin.toolTip())
+            self.assertIn("defined in the rotated figure", win.reference_angle_spin.toolTip())
+            self.assertNotIn("sampled", win.noise_factor_spin.toolTip().lower())
+            win._insert_edge_detection_tab()
+            try:
+                self.assertIn("below this value are not edges", win.canny_low_spin.toolTip())
+                self.assertIn("larger than this value are sure to be edges", win.canny_high_spin.toolTip())
+                self.assertEqual(win.canny_len_spin.toolTip(), "Minimum length for a contour")
+                self.assertIn("smoothing contours", win.canny_smooth_spin.toolTip())
+            finally:
+                win._remove_edge_detection()
+
+            # Holding x / y locks Pan and Zoom to that axis on PyPOLARCanvasWidget
+            from matplotlib.backend_bases import MouseButton, MouseEvent
+            from PySide6.QtGui import QKeyEvent
+
+            nav_fig = Figure()
+            nav_ax = nav_fig.add_subplot(111)
+            nav_ax.plot([0, 100], [0, 100])
+            nav_ax.set_xlim(0.0, 100.0)
+            nav_ax.set_ylim(0.0, 100.0)
+            nav_cw = PyPOLARCanvasWidget(nav_fig, tab_title="NavTest")
+            try:
+                nav_cw.resize(400, 400)
+                nav_cw.show()
+                app.processEvents()
+                self.assertEqual(
+                    nav_cw.canvas.focusPolicy(), Qt.FocusPolicy.StrongFocus
+                )
+                nav_cw.canvas.draw()
+                p0 = nav_ax.transData.transform((20.0, 20.0))
+                p1 = nav_ax.transData.transform((60.0, 70.0))
+
+                def _make_mouse_ev(
+                    ev_name: str, pt: object, btn: object, *, held: bool = False
+                ) -> MouseEvent:
+                    ev = MouseEvent(
+                        ev_name,
+                        nav_cw.canvas,
+                        float(pt[0]),  # type: ignore[index]
+                        float(pt[1]),  # type: ignore[index]
+                        button=btn,
+                    )
+                    if held:
+                        ev.buttons = frozenset({btn})  # type: ignore[attr-defined]
+                    return ev
+
+                # Pan with 'x' held -> xlim shifts, ylim stays fixed
+                nav_cw.toolbar.pan()
+                QApplication.sendEvent(
+                    nav_cw.canvas,
+                    QKeyEvent(
+                        QEvent.Type.KeyPress,
+                        Qt.Key.Key_X,
+                        Qt.KeyboardModifier.NoModifier,
+                        "x",
+                    ),
+                )
+                nav_cw.toolbar.press_pan(
+                    _make_mouse_ev("button_press_event", p0, MouseButton.LEFT)
+                )
+                nav_cw.toolbar.drag_pan(
+                    _make_mouse_ev("motion_notify_event", p1, MouseButton.LEFT, held=True)
+                )
+                nav_cw.toolbar.release_pan(
+                    _make_mouse_ev("button_release_event", p1, MouseButton.LEFT)
+                )
+                self.assertNotAlmostEqual(nav_ax.get_xlim()[0], 0.0, places=2)
+                self.assertAlmostEqual(nav_ax.get_ylim()[0], 0.0, places=4)
+                self.assertAlmostEqual(nav_ax.get_ylim()[1], 100.0, places=4)
+                QApplication.sendEvent(
+                    nav_cw.canvas,
+                    QKeyEvent(
+                        QEvent.Type.KeyRelease,
+                        Qt.Key.Key_X,
+                        Qt.KeyboardModifier.NoModifier,
+                        "x",
+                    ),
+                )
+
+                # Reset and Zoom with 'y' held -> ylim zooms, xlim stays fixed
+                nav_ax.set_xlim(0.0, 100.0)
+                nav_ax.set_ylim(0.0, 100.0)
+                nav_cw.canvas.draw()
+                nav_cw.toolbar.zoom()
+                QApplication.sendEvent(
+                    nav_cw.canvas,
+                    QKeyEvent(
+                        QEvent.Type.KeyPress,
+                        Qt.Key.Key_Y,
+                        Qt.KeyboardModifier.NoModifier,
+                        "y",
+                    ),
+                )
+                nav_cw.toolbar.press_zoom(
+                    _make_mouse_ev("button_press_event", p0, MouseButton.LEFT)
+                )
+                nav_cw.toolbar.drag_zoom(
+                    _make_mouse_ev("motion_notify_event", p1, MouseButton.LEFT, held=True)
+                )
+                nav_cw.toolbar.release_zoom(
+                    _make_mouse_ev("button_release_event", p1, MouseButton.LEFT)
+                )
+                self.assertAlmostEqual(nav_ax.get_xlim()[0], 0.0, places=4)
+                self.assertAlmostEqual(nav_ax.get_xlim()[1], 100.0, places=4)
+                self.assertGreater(nav_ax.get_ylim()[0], 5.0)
+                self.assertLess(nav_ax.get_ylim()[1], 95.0)
+            finally:
+                nav_cw.close()
         finally:
             win.close()
 

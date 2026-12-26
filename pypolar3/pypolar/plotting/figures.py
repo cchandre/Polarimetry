@@ -238,6 +238,7 @@ def add_roi_patches(
     rotation_deg: float = 0.0,
     apply_rotation: bool = True,
     highlighted_roi_indx: Optional[int] = None,
+    color: str = "white",
 ) -> None:
     """Draw selected ROI polygon outlines and index labels onto ``ax``."""
     selected_rois = [r for r in datastack.rois if r.get("select")]
@@ -257,7 +258,7 @@ def add_roi_patches(
             highlighted_roi_indx is not None
             and roi.get("indx") == highlighted_roi_indx
         )
-        edge_color = ORANGE[0] if is_highlighted else "white"
+        edge_color = ORANGE[0] if is_highlighted else color
         line_width = 2.6 if is_highlighted else 1.2
         z_ord = 6 if is_highlighted else 4
         ax.add_patch(
@@ -284,7 +285,7 @@ def add_roi_patches(
             label_pos[0],
             label_pos[1],
             str(roi["indx"]),
-            color=(ORANGE[0] if is_highlighted else "w"),
+            color=(ORANGE[0] if is_highlighted else color),
             ha="center",
             va="center",
             fontweight="bold",

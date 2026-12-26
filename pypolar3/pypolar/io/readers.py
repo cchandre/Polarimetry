@@ -71,17 +71,151 @@ def load_tiff_stack(file: Path, default_dark: Optional[float] = None) -> Stack:
     return stack
 
 
-def load_mask_file(mask_folder: Path, datastack: DataStack) -> Optional[np.ndarray]:
-    """Load and normalize a ``.png`` segmentation mask matching ``datastack.name``."""
-    mask_file = (Path(mask_folder) / datastack.name).with_suffix(".png")
-    if not mask_file.exists():
-        return None
-    with Image.open(mask_file) as im:
+def list_mask_files(folder: Path) -> List[Path]:
+    """Return all non-hidden ``.png`` mask files in ``folder`` sorted case-insensitively."""
+    return sorted(
+        (
+            p
+            for p in Path(folder).iterdir()
+            if p.is_file()
+            and not p.name.startswith(".")
+            and p.suffix.lower() == ".png"
+        ),
+        key=lambda p: p.name.lower(),
+    )
+
+
+def list_roi_files(folder: Path) -> List[Path]:
+    """Return all non-hidden ROI files (``.pyroi``, ``.roi``, ``.zip``) in ``folder``."""
+    return sorted(
+        (
+            p
+            for p in Path(folder).iterdir()
+            if p.is_file()
+            and not p.name.startswith(".")
+            and p.suffix.lower() in ROI_SUFFIXES
+        ),
+        key=lambda p: p.name.lower(),
+    )
+
+
+def load_mask_from_file(mask_file: Path) -> np.ndarray:
+    """Load and normalize a ``.png`` segmentation mask from ``mask_file``."""
+    with Image.open(Path(mask_file)) as im:
         im_binarized = np.asarray(im, dtype=np.float64)
     if im_binarized.ndim == 3:
         im_binarized = im_binarized[..., 0]
     peak = float(np.amax(im_binarized))
     return im_binarized / peak if peak > 0 else np.zeros_like(im_binarized)
+
+
+def load_and_validate_mask_file(
+    mask_file: Path, expected_shape: Tuple[int, int]
+) -> np.ndarray:
+    """Load a ``.png`` mask and verify it is a valid binary mask matching ``expected_shape``.
+
+    Raises :class:`ValueError` with a user-facing explanation if the file is
+    unreadable, not a binary segmentation mask, empty, or has mismatched
+    dimensions compared to ``expected_shape = (height, width)``.
+    """
+    path = Path(mask_file)
+    try:
+        with Image.open(path) as im:
+            raw = np.asarray(im)
+    except Exception as exc:
+        raise ValueError(
+            f"'{path.name}' could not be read as a valid PNG image:\n{exc}"
+        ) from exc
+
+    if raw.ndim == 2:
+        plane = raw.astype(np.float64)
+    elif raw.ndim == 3 and raw.shape[2] in (3, 4):
+        if not (
+            np.array_equal(raw[..., 0], raw[..., 1])
+            and np.array_equal(raw[..., 0], raw[..., 2])
+        ):
+            raise ValueError(
+                f"'{path.name}' is a color image, not a binary segmentation mask."
+            )
+        plane = raw[..., 0].astype(np.float64)
+    else:
+        raise ValueError(
+            f"'{path.name}' has unsupported image shape {raw.shape} for a 2D mask."
+        )
+
+    expected_h, expected_w = int(expected_shape[0]), int(expected_shape[1])
+    if plane.shape != (expected_h, expected_w):
+        raise ValueError(
+            f"Mask dimensions ({plane.shape[1]} \u00D7 {plane.shape[0]} px) do not match "
+            f"the opened stack ({expected_w} \u00D7 {expected_h} px)."
+        )
+
+    if not np.all(np.isfinite(plane)):
+        raise ValueError(f"'{path.name}' contains non-finite pixel values.")
+
+    unique_vals = np.unique(plane)
+    if unique_vals.size > 2:
+        raise ValueError(
+            f"'{path.name}' is not a binary mask (found {unique_vals.size} distinct "
+            "pixel values; expected at most 2)."
+        )
+    if unique_vals.size == 2 and float(unique_vals[0]) != 0.0:
+        raise ValueError(
+            f"'{path.name}' is not a binary mask (background pixels must be 0, "
+            f"found values {unique_vals[0]:g} and {unique_vals[1]:g})."
+        )
+
+    peak = float(np.amax(plane))
+    if peak <= 0.0:
+        raise ValueError(
+            f"'{path.name}' is empty (contains no non-zero foreground pixels)."
+        )
+    return plane / peak
+
+
+def resolve_mask_for_stack(
+    mask_source: Path, stack_name: str, *, enforce_match: bool = False
+) -> Optional[Path]:
+    """Resolve the ``.png`` mask file for ``stack_name`` from a file or folder.
+
+    - A single mask file (or a folder containing exactly one ``.png`` mask) is
+      used directly without requiring its filename to match ``stack_name``.
+    - A folder with multiple (or zero) masks looks for ``<stack_stem>.png``;
+      when ``enforce_match=True`` (batch analysis), a missing match raises
+      :class:`FileNotFoundError`.
+    """
+    source = Path(mask_source)
+    if source.is_file():
+        return source
+    if not source.is_dir():
+        if enforce_match:
+            raise FileNotFoundError(
+                f"Mask source '{source}' does not exist for stack '{stack_name}'."
+            )
+        return None
+    candidate = (source / stack_name).with_suffix(".png")
+    if candidate.exists():
+        return candidate
+    pngs = list_mask_files(source)
+    if len(pngs) == 1:
+        return pngs[0]
+    if enforce_match:
+        raise FileNotFoundError(
+            f"No matching mask '{candidate.name}' found in '{source}' for stack '{stack_name}'."
+        )
+    return None
+
+
+def load_mask_file(
+    mask_folder: Path, datastack: DataStack, *, enforce_match: bool = False
+) -> Optional[np.ndarray]:
+    """Load and normalize a ``.png`` segmentation mask for ``datastack``."""
+    resolved = resolve_mask_for_stack(
+        mask_folder, datastack.name, enforce_match=enforce_match
+    )
+    if resolved is None:
+        return None
+    return load_mask_from_file(resolved)
 
 
 def load_rois_from_file(file: Path) -> List[Dict[str, Any]]:
@@ -104,16 +238,52 @@ def load_rois_from_file(file: Path) -> List[Dict[str, Any]]:
     return []
 
 
-def load_rois_for_stack(
-    roi_folder: Path, stack_name: str
-) -> Optional[List[Dict[str, Any]]]:
-    """Find and load ROIs matching ``stack_name`` (``.pyroi``, ``.zip``, or ``.roi``)."""
-    base = Path(roi_folder) / stack_name
+def resolve_rois_for_stack(
+    roi_source: Path, stack_name: str, *, enforce_match: bool = False
+) -> Optional[Path]:
+    """Resolve the ROI file (``.pyroi``/``.zip``/``.roi``) for ``stack_name``.
+
+    - A single ROI file (or a folder containing exactly one ROI file) is used
+      directly without requiring its filename to match ``stack_name``.
+    - A folder with multiple (or zero) ROI files looks for ``<stack_stem>``
+      with ``.pyroi``, ``.zip``, or ``.roi``; when ``enforce_match=True``
+      (batch analysis), a missing match raises :class:`FileNotFoundError`.
+    """
+    source = Path(roi_source)
+    if source.is_file():
+        return source
+    if not source.is_dir():
+        if enforce_match:
+            raise FileNotFoundError(
+                f"ROI source '{source}' does not exist for stack '{stack_name}'."
+            )
+        return None
+    base = source / stack_name
     for suffix in (".pyroi", ".zip", ".roi"):
         candidate = base.with_suffix(suffix)
         if candidate.exists():
-            return load_rois_from_file(candidate)
+            return candidate
+    roi_files = list_roi_files(source)
+    if len(roi_files) == 1:
+        return roi_files[0]
+    if enforce_match:
+        stem = Path(stack_name).stem
+        raise FileNotFoundError(
+            f"No matching ROI file ('{stem}.pyroi/.roi/.zip') found in '{source}' for stack '{stack_name}'."
+        )
     return None
+
+
+def load_rois_for_stack(
+    roi_folder: Path, stack_name: str, *, enforce_match: bool = False
+) -> Optional[List[Dict[str, Any]]]:
+    """Find and load ROIs for ``stack_name`` (``.pyroi``, ``.zip``, or ``.roi``)."""
+    resolved = resolve_rois_for_stack(
+        roi_folder, stack_name, enforce_match=enforce_match
+    )
+    if resolved is None:
+        return None
+    return load_rois_from_file(resolved)
 
 
 def has_mask_or_roi(stack_path: Path) -> bool:
@@ -181,6 +351,7 @@ def classify_dropped_paths(paths: Sequence[Path]) -> DropPayload:
     - Multiple TIFF files -> ``'tiff_files'``
     - A ``.pyfig`` file -> ``'pyfig'``
     - A ``.pyroi``, ``.roi``, or ``.zip`` file -> ``'roi_file'``
+    - A ``.png`` segmentation mask -> ``'mask_file'``
     - A ``.pyreg`` file -> ``'pyreg'``
     - A ``.json`` parameters file -> ``'parameters'``
     """
@@ -210,6 +381,8 @@ def classify_dropped_paths(paths: Sequence[Path]) -> DropPayload:
         return DropPayload(kind="pyfig", paths=[first], source=first)
     if suffix in ROI_SUFFIXES:
         return DropPayload(kind="roi_file", paths=[first], source=first)
+    if suffix == ".png":
+        return DropPayload(kind="mask_file", paths=[first], source=first)
     if suffix == ".pyreg":
         return DropPayload(kind="pyreg", paths=[first], source=first)
     if suffix == ".json":

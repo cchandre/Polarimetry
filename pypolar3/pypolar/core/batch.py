@@ -35,7 +35,9 @@ class BatchJobConfig:
     registration: Optional[Dict[str, Any]] = None
     polar_order_indices: Optional[Tuple[int, ...]] = None
     mask_folder: Optional[Path] = None
+    mask_file: Optional[Path] = None
     roi_folder: Optional[Path] = None
+    roi_file: Optional[Path] = None
     # Edge detection settings (None when disabled)
     edge_method: Optional[str] = None
     edge_mask: Optional[np.ndarray] = None
@@ -112,6 +114,48 @@ def _compute_contours_for_stack(
     return None
 
 
+def validate_batch_matching_files(
+    files: Sequence[Path], config: BatchJobConfig
+) -> List[str]:
+    """Verify matching mask / ROI filenames exist for every stack in a batch folder job.
+
+    Matching filenames are enforced when ``config.is_folder_batch`` is ``True`` and
+    a folder with multiple (or zero) masks/ROIs is selected. Single mask files,
+    single ROI files (or folders containing only one mask/ROI file), and single-stack
+    analyses do not enforce matching names.
+    """
+    if not config.is_folder_batch or not files:
+        return []
+    from pypolar.io.readers import resolve_mask_for_stack, resolve_rois_for_stack
+
+    errors: List[str] = []
+    if (
+        config.analysis_option == "Mask"
+        and config.mask_file is None
+        and config.mask_folder is not None
+    ):
+        for stack_path in files:
+            try:
+                resolve_mask_for_stack(
+                    config.mask_folder, stack_path.name, enforce_match=True
+                )
+            except FileNotFoundError as exc:
+                errors.append(str(exc))
+    elif (
+        config.analysis_option == "ROI"
+        and config.roi_file is None
+        and config.roi_folder is not None
+    ):
+        for stack_path in files:
+            try:
+                resolve_rois_for_stack(
+                    config.roi_folder, stack_path.name, enforce_match=True
+                )
+            except FileNotFoundError as exc:
+                errors.append(str(exc))
+    return errors
+
+
 def process_single_stack(
     file: Path,
     config: BatchJobConfig,
@@ -127,9 +171,11 @@ def process_single_stack(
     execute inside a background thread.
     """
     from pypolar.io.readers import (
-        load_mask_file,
-        load_rois_for_stack,
+        load_mask_from_file,
+        load_rois_from_file,
         load_tiff_stack,
+        resolve_mask_for_stack,
+        resolve_rois_for_stack,
     )
     from pypolar.io.writers import (
         append_stats_excel,
@@ -159,31 +205,53 @@ def process_single_stack(
     datastack.method = params.method
     datastack.dark = dark
 
-    # Resolve mask & ROIs
+    # Resolve mask & ROIs (enforce matching names for batch multi-file folders only)
     if preloaded_mask is not None:
         base_mask = preloaded_mask
-    elif config.analysis_option == "Mask" and config.mask_folder is not None:
-        loaded_mask = load_mask_file(config.mask_folder, datastack)
-        if loaded_mask is not None and loaded_mask.shape != (
-            datastack.height,
-            datastack.width,
-        ):
-            raise ValueError(
-                f"Mask for '{datastack.name}' has shape {loaded_mask.shape}, "
-                f"expected {(datastack.height, datastack.width)}."
+    elif config.analysis_option == "Mask":
+        mask_source = config.mask_file or config.mask_folder
+        if mask_source is not None:
+            resolved_mask = resolve_mask_for_stack(
+                mask_source,
+                datastack.name,
+                enforce_match=bool(config.is_folder_batch and config.mask_file is None),
             )
-        base_mask = (
-            loaded_mask
-            if loaded_mask is not None
-            else np.ones((datastack.height, datastack.width))
-        )
+            loaded_mask = (
+                load_mask_from_file(resolved_mask) if resolved_mask is not None else None
+            )
+            if loaded_mask is not None and loaded_mask.shape != (
+                datastack.height,
+                datastack.width,
+            ):
+                raise ValueError(
+                    f"Mask for '{datastack.name}' has shape {loaded_mask.shape}, "
+                    f"expected {(datastack.height, datastack.width)}."
+                )
+            base_mask = (
+                loaded_mask
+                if loaded_mask is not None
+                else np.ones((datastack.height, datastack.width))
+            )
+        else:
+            base_mask = np.ones((datastack.height, datastack.width))
     else:
         base_mask = np.ones((datastack.height, datastack.width))
 
     if preloaded_rois is not None:
         datastack.rois = preloaded_rois
-    elif config.analysis_option == "ROI" and config.roi_folder is not None:
-        datastack.rois = load_rois_for_stack(config.roi_folder, datastack.name) or []
+    elif config.analysis_option == "ROI":
+        roi_source = config.roi_file or config.roi_folder
+        if roi_source is not None:
+            resolved_roi = resolve_rois_for_stack(
+                roi_source,
+                datastack.name,
+                enforce_match=bool(config.is_folder_batch and config.roi_file is None),
+            )
+            datastack.rois = (
+                load_rois_from_file(resolved_roi) if resolved_roi is not None else []
+            )
+        else:
+            datastack.rois = []
     else:
         datastack.rois = []
 

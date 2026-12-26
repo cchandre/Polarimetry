@@ -3,23 +3,27 @@
 from __future__ import annotations
 
 import argparse
+import io
 import math
 import os
 import platform
+import plistlib
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 PKG_DIR = ROOT_DIR / "pypolar"
 SPEC_FILE = ROOT_DIR / "installer" / "pypolar.spec"
 DIST_DIR = ROOT_DIR / "dist"
+LICENSE_FILE = ROOT_DIR / "LICENSE"
 
 REQUIRED_ASSET_DIRS = (
     ("icons", "*.png"),
@@ -151,7 +155,8 @@ def generate_dmg_background(
     overlay = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
 
-    # Subtle rounded drop-zone cards behind PyPOLAR.app and Applications icons
+    # Light off-white drop-zone cards behind PyPOLAR.app and Applications icons so
+    # macOS Finder's forced black icon labels remain high-contrast on the dark DMG.
     card_half_w = 72 * scale
     card_half_h = 72 * scale
     for cx_pt, cy_pt in (DMG_APP_POS, DMG_APPS_POS):
@@ -162,11 +167,23 @@ def generate_dmg_background(
             cx + card_half_w,
             cy + card_half_h + 14 * scale,
         ]
+        # Soft drop shadow under each light card
+        shadow_rect = [
+            rect[0],
+            rect[1] + 4 * scale,
+            rect[2],
+            rect[3] + 5 * scale,
+        ]
+        od.rounded_rectangle(
+            shadow_rect,
+            radius=18 * scale,
+            fill=(0, 0, 0, 85),
+        )
         od.rounded_rectangle(
             rect,
             radius=18 * scale,
-            fill=(35, 39, 47, 130),
-            outline=(68, 76, 92, 165),
+            fill=(242, 244, 248, 245),
+            outline=(212, 218, 228, 255),
             width=2,
         )
 
@@ -761,6 +778,463 @@ def macos_dmg_filename(
     return f"PyPOLAR-{version}-macOS-{arch_label}.dmg"
 
 
+_UDIF_KOLY_SIZE = 512
+_UDIF_XML_OFFSET_POS = 0x0D8
+_UDIF_XML_LENGTH_POS = 0x0E0
+
+
+def resolve_license_file(license_path: Optional[Path] = None) -> Path:
+    """Return the path to PyPOLAR's ``LICENSE`` file."""
+    if license_path is not None:
+        return Path(license_path)
+    for candidate in (LICENSE_FILE, ROOT_DIR.parent / "LICENSE"):
+        if candidate.is_file():
+            return candidate
+    return LICENSE_FILE
+
+
+def _render_license_logo_png_bytes(
+    pkg_dir: Path = PKG_DIR, size: int = 88
+) -> Optional[bytes]:
+    """Render a crisp PNG of the PyPOLAR app badge for embedding in RTF license sheets."""
+    try:
+        from PIL import Image, ImageDraw
+    except Exception:
+        return None
+
+    icns_src = Path(pkg_dir) / "main_icon.icns"
+    if icns_src.is_file():
+        try:
+            with Image.open(icns_src) as im:
+                badge = im.convert("RGBA").resize(
+                    (size, size), Image.Resampling.LANCZOS
+                )
+            buf = io.BytesIO()
+            badge.save(buf, format="PNG", optimize=True)
+            return buf.getvalue()
+        except Exception:
+            pass
+
+    png_src = Path(pkg_dir) / "icons" / "blur_circular-512.png"
+    if png_src.is_file():
+        try:
+            badge = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(badge)
+            draw.rounded_rectangle(
+                [0, 0, size - 1, size - 1],
+                radius=max(6, size // 5),
+                fill=(27, 31, 38, 255),
+                outline=(68, 76, 92, 255),
+                width=2,
+            )
+            inner = int(round(size * 0.72))
+            with Image.open(png_src) as im:
+                glyph = im.convert("RGBA").resize(
+                    (inner, inner), Image.Resampling.LANCZOS
+                )
+            alpha = glyph.getchannel("A")
+            tinted = Image.new("RGBA", (inner, inner), (255, 127, 79, 255))
+            tinted.putalpha(alpha)
+            off = (size - inner) // 2
+            badge.alpha_composite(tinted, (off, off))
+            buf = io.BytesIO()
+            badge.save(buf, format="PNG", optimize=True)
+            return buf.getvalue()
+        except Exception:
+            pass
+    return None
+
+
+def _license_text_to_rtf(
+    license_text: str,
+    *,
+    version: Optional[str] = None,
+    release_date: Optional[str] = None,
+    pkg_dir: Path = PKG_DIR,
+) -> bytes:
+    """Convert plain-text license text into a PyPOLAR-branded RTF document (Template 4).
+
+    Uses PyPOLAR's visual aesthetic—embedded app logo, PyPOLAR orange (``#FF7F4F``)
+    accent bars and clause numerals, clean divider rules, hanging-indent clauses,
+    a left-accented warranty disclaimer callout, and adaptive ``\\cf0`` system
+    foreground color so the window renders cleanly in both Light and Dark Mode
+    across macOS DMG SLA sheets and Windows Inno Setup.
+    """
+    normalized = license_text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+    if release_date is None:
+        try:
+            sys.path.insert(0, str(ROOT_DIR))
+            from pypolar.config import __version_date__
+
+            release_date = __version_date__
+        except Exception:
+            release_date = ""
+
+    def _escape_rtf(text: str) -> str:
+        out: List[str] = []
+        for ch in text:
+            code = ord(ch)
+            if ch in ("\\", "{", "}"):
+                out.append("\\" + ch)
+            elif 32 <= code <= 126:
+                out.append(ch)
+            else:
+                out.append(f"\\u{code}?")
+        return "".join(out)
+
+    def _reflow(block: str) -> str:
+        return " ".join(part.strip() for part in block.splitlines() if part.strip())
+
+    blocks = [b.strip() for b in re.split(r"\n\s*\n", normalized) if b.strip()]
+
+    # Detect short license title on block 0 (e.g. "BSD 2-Clause License")
+    license_title = ""
+    start_idx = 0
+    if blocks:
+        first_lines = [ln.strip() for ln in blocks[0].splitlines() if ln.strip()]
+        if len(first_lines) == 1 and len(first_lines[0]) <= 80:
+            license_title = first_lines[0]
+            start_idx = 1
+
+    short_license = re.sub(r"\s+License$", "", license_title, flags=re.IGNORECASE).strip()
+    if not short_license:
+        short_license = "BSD 2-Clause"
+
+    # Extract copyright lines if they immediately follow the title
+    copyright_lines: List[str] = []
+    if start_idx < len(blocks):
+        cand_lines = [ln.strip() for ln in blocks[start_idx].splitlines() if ln.strip()]
+        if cand_lines and cand_lines[0].lower().startswith("copyright"):
+            copyright_lines = cand_lines
+            start_idx += 1
+
+    body_parts: List[str] = []
+
+    # 1. Branded top header banner (PyPOLAR logo + title/version/metadata + bottom divider)
+    logo_px = 88
+    logo_twips = 880  # 44 pt square (2x Retina PNG)
+    logo_png = _render_license_logo_png_bytes(pkg_dir=pkg_dir, size=logo_px)
+
+    ver_suffix = (
+        f"\\b0\\fs22\\cf2   v{_escape_rtf(version)}" if version else ""
+    )
+    meta_parts = [f"\\b License:\\b0  {_escape_rtf(short_license)}"]
+    if release_date:
+        meta_parts.append(f"\\b Released:\\b0  {_escape_rtf(release_date)}")
+    meta_line = "   \\u183?   ".join(meta_parts)
+
+    header_text_rtf = (
+        f"\\f0\\b\\fs38\\cf1 PyPOLAR{ver_suffix}"
+        f"\\line\\f0\\b0\\fs20\\cf2 Polarization-Resolved Microscopy Analysis"
+        f"\\line\\f0\\fs19\\cf2 {meta_line}"
+    )
+
+    if logo_png is not None:
+        hex_raw = logo_png.hex()
+        hex_wrapped = "\n".join(
+            hex_raw[i : i + 128] for i in range(0, len(hex_raw), 128)
+        )
+        pict_rtf = (
+            f"{{\\pict\\pngblip\\picw{logo_px}\\pich{logo_px}"
+            f"\\picwgoal{logo_twips}\\pichgoal{logo_twips}\n"
+            f"{hex_wrapped}\n}}"
+        )
+        body_parts.append(
+            "\\trowd\\trftsWidth2\\trwWidth5000"
+            "\\trpaddl40\\trpaddfl3\\trpaddr80\\trpaddfr3"
+            "\\trpaddt40\\trpaddft3\\trpaddb140\\trpaddfb3"
+            "\\clvertalc\\clftsWidth2\\clwWidth700"
+            "\\clbrdrb\\brdrs\\brdrw15\\brdrcf3\\cellx1120"
+            "\\clvertalc\\clftsWidth2\\clwWidth4300"
+            "\\clbrdrb\\brdrs\\brdrw15\\brdrcf3\\cellx8600\n"
+            f"\\pard\\intbl\\qc\\sb0\\sa0 {pict_rtf}\\cell\n"
+            f"\\pard\\intbl\\ql\\sb0\\sa0\\sl270\\slmult1 {header_text_rtf}\\cell\n"
+            "\\row"
+        )
+    else:
+        body_parts.append(
+            "\\trowd\\trftsWidth2\\trwWidth5000"
+            "\\trpaddl140\\trpaddfl3\\trpaddr80\\trpaddfr3"
+            "\\trpaddt40\\trpaddft3\\trpaddb140\\trpaddfb3"
+            "\\clvertalc\\clftsWidth2\\clwWidth5000"
+            "\\clbrdrl\\brdrs\\brdrw45\\brdrcf1"
+            "\\clbrdrb\\brdrs\\brdrw15\\brdrcf3\\cellx8600\n"
+            f"\\pard\\intbl\\ql\\sb0\\sa0\\sl270\\slmult1 {header_text_rtf}\\cell\n"
+            "\\row"
+        )
+
+    # Small vertical breathing space after header rule
+    body_parts.append("\\pard\\sb0\\sa80\\fs12\\par")
+
+    # 2. Card-style license title + copyright anchored with PyPOLAR's orange left accent bar
+    if license_title or copyright_lines:
+        title_block_parts: List[str] = []
+        if license_title:
+            title_block_parts.append(
+                f"\\f0\\b\\fs26\\cf0 {_escape_rtf(license_title)}\\b0"
+            )
+        if copyright_lines:
+            joined_cp = "  \\u183?  ".join(
+                _escape_rtf(ln.replace("(c)", "\u00A9").replace("(C)", "\u00A9"))
+                for ln in copyright_lines
+            )
+            title_block_parts.append(f"\\f0\\b0\\fs20\\cf2 {joined_cp}")
+        body_parts.append(
+            "\\trowd\\trftsWidth2\\trwWidth5000"
+            "\\trpaddl140\\trpaddfl3\\trpaddr100\\trpaddfr3"
+            "\\trpaddt30\\trpaddft3\\trpaddb30\\trpaddfb3"
+            "\\clftsWidth2\\clwWidth5000"
+            "\\clbrdrl\\brdrs\\brdrw45\\brdrcf1\\cellx8600\n"
+            "\\pard\\intbl\\ql\\sb0\\sa0\\sl276\\slmult1 "
+            + "\\line ".join(title_block_parts)
+            + "\\cell\n\\row"
+        )
+        body_parts.append("\\pard\\sb0\\sa80\\fs12\\par")
+
+    # 3. License terms, numbered clauses, and left-accented warranty disclaimer callout
+    for block in blocks[start_idx:]:
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        if not lines:
+            continue
+
+        reflowed = _reflow(block)
+
+        # Numbered clause (e.g. "1. Redistributions...") -> bold orange numeral + hanging indent
+        num_match = re.match(r"^(\d+\.)\s+(.*)$", reflowed)
+        if num_match:
+            num_tok, clause_text = num_match.group(1), num_match.group(2)
+            body_parts.append(
+                f"\\pard\\tx400\\li400\\fi-240\\ri120\\sb0\\sa110\\sl284\\slmult1"
+                f"\\f0\\b\\fs22\\cf1 {_escape_rtf(num_tok)}\\tab\\b0\\cf0 "
+                f"{_escape_rtf(clause_text)}\\par"
+            )
+            continue
+
+        # All-caps warranty disclaimer -> PyPOLAR left-accent callout box
+        alpha_chars = [c for c in reflowed if c.isalpha()]
+        is_all_caps = bool(alpha_chars) and (
+            sum(1 for c in alpha_chars if c.isupper()) / len(alpha_chars) > 0.85
+        )
+        if is_all_caps:
+            body_parts.append("\\pard\\sb0\\sa60\\fs10\\par")
+            body_parts.append(
+                "\\trowd\\trftsWidth2\\trwWidth5000"
+                "\\trpaddl160\\trpaddfl3\\trpaddr120\\trpaddfr3"
+                "\\trpaddt80\\trpaddft3\\trpaddb80\\trpaddfb3"
+                "\\clftsWidth2\\clwWidth5000"
+                "\\clbrdrl\\brdrs\\brdrw45\\brdrcf1\\cellx8600\n"
+                "\\pard\\intbl\\ql\\sb0\\sa0\\sl264\\slmult1"
+                "\\f0\\b\\fs18\\cf1 WARRANTY DISCLAIMER"
+                f"\\line\\f0\\b0\\fs19\\cf2 {_escape_rtf(reflowed)}\\cell\n"
+                "\\row"
+            )
+            continue
+
+        # Standard prose paragraph
+        body_parts.append(
+            f"\\pard\\tx560\\li120\\ri120\\sb0\\sa130\\sl284\\slmult1"
+            f"\\f0\\b0\\fs22\\cf0 {_escape_rtf(reflowed)}\\par"
+        )
+
+    # 4. Subtle branded footer with top divider and PyPOLAR links
+    body_parts.append("\\pard\\sb0\\sa100\\fs10\\par")
+    body_parts.append(
+        "\\trowd\\trftsWidth2\\trwWidth5000"
+        "\\trpaddl80\\trpaddfl3\\trpaddr80\\trpaddfr3"
+        "\\trpaddt100\\trpaddft3\\trpaddb20\\trpaddfb3"
+        "\\clftsWidth2\\clwWidth5000"
+        "\\clbrdrt\\brdrs\\brdrw10\\brdrcf3\\cellx8600\n"
+        "\\pard\\intbl\\ql\\sb0\\sa0\\sl252\\slmult1"
+        "\\f0\\b0\\fs18\\cf2 Institut Fresnel & Institut de Math\\u233?matiques de Marseille (CNRS)"
+        "\\line\\f0\\b\\fs18\\cf1 fresnel.fr/polarimetry"
+        "\\b0\\cf2    \\u183?   "
+        "\\b\\cf1 github.com/cchandre/Polarimetry\\b0\\cell\n"
+        "\\row"
+    )
+
+    rtf = (
+        "{\\rtf1\\ansi\\ansicpg1252\\cocoartf2761\n"
+        "{\\fonttbl{\\f0\\fswiss\\fcharset0 Helvetica Neue;}}\n"
+        "{\\colortbl;\\red255\\green127\\blue79;\\red138\\green146\\blue160;\\red92\\green100\\blue114;}\n"
+        "\\vieww9600\\viewh8400\\viewkind0\n"
+        + "\n".join(body_parts)
+        + "\n}"
+    )
+    return rtf.encode("ascii")
+
+
+def generate_installer_license_rtf(
+    output_path: Optional[Path] = None,
+    *,
+    license_path: Optional[Path] = None,
+    version: Optional[str] = None,
+    release_date: Optional[str] = None,
+    pkg_dir: Path = PKG_DIR,
+) -> Path:
+    """Write PyPOLAR's styled Template 4 license RTF to ``output_path`` (e.g. ``installer/LICENSE.rtf``)."""
+    lic_file = resolve_license_file(license_path)
+    if not lic_file.is_file():
+        raise FileNotFoundError(f"License file not found: {lic_file}")
+    if version is None:
+        try:
+            sys.path.insert(0, str(ROOT_DIR))
+            from pypolar.config import __version__
+
+            version = __version__
+        except Exception:
+            version = None
+    dest = Path(output_path) if output_path is not None else (ROOT_DIR / "installer" / "LICENSE.rtf")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    rtf_bytes = _license_text_to_rtf(
+        lic_file.read_text(encoding="utf-8"),
+        version=version,
+        release_date=release_date,
+        pkg_dir=pkg_dir,
+    )
+    dest.write_bytes(rtf_bytes)
+    return dest
+
+
+def build_dmg_license_resources(
+    license_text: str,
+    *,
+    version: Optional[str] = None,
+    release_date: Optional[str] = None,
+    pkg_dir: Path = PKG_DIR,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Build Apple UDIF ``resource-fork`` SLA entries (``LPic``, ``STR#``, ``TEXT``, ``RTF ``)."""
+    # LPic 5000: default_lang=0 (English), count=1, entry=(lang=0, offset=0, multibyte=0)
+    lpic_data = struct.pack(">HHHHH", 0, 1, 0, 0, 0)
+
+    # STR# 5000: classic Mac Pascal string table for English Agree/Disagree dialog
+    ui_strings = (
+        "English",
+        "Agree",
+        "Disagree",
+        "Print",
+        "Save...",
+        'If you agree to the terms of this license, click "Agree" to access the software. '
+        'If you do not agree, press "Disagree".',
+    )
+    str_buf = bytearray(struct.pack(">H", len(ui_strings)))
+    for s in ui_strings:
+        encoded = s.encode("mac_roman", errors="replace")[:255]
+        str_buf.append(len(encoded))
+        str_buf.extend(encoded)
+
+    plain_cr = (
+        license_text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r")
+    )
+    text_data = plain_cr.encode("mac_roman", errors="replace")
+    rtf_data = _license_text_to_rtf(
+        license_text,
+        version=version,
+        release_date=release_date,
+        pkg_dir=pkg_dir,
+    )
+
+    return {
+        "LPic": [
+            {
+                "Attributes": "0x0000",
+                "Data": lpic_data,
+                "ID": "5000",
+                "Name": "",
+            }
+        ],
+        "STR#": [
+            {
+                "Attributes": "0x0000",
+                "Data": bytes(str_buf),
+                "ID": "5000",
+                "Name": "English",
+            }
+        ],
+        "TEXT": [
+            {
+                "Attributes": "0x0000",
+                "Data": text_data,
+                "ID": "5000",
+                "Name": "English",
+            }
+        ],
+        "RTF ": [
+            {
+                "Attributes": "0x0000",
+                "Data": rtf_data,
+                "ID": "5000",
+                "Name": "English",
+            }
+        ],
+    }
+
+
+def attach_macos_dmg_license(
+    dmg_path: Path,
+    *,
+    license_path: Optional[Path] = None,
+    version: Optional[str] = None,
+    release_date: Optional[str] = None,
+    pkg_dir: Path = PKG_DIR,
+) -> Path:
+    """Embed a native macOS Software License Agreement (SLA) directly into a UDIF ``.dmg``.
+
+    Updates the UDIF XML property list's ``resource-fork`` section with ``LPic``,
+    ``STR#``, ``TEXT``, and ``RTF `` resources and adjusts ``XMLLength`` in the
+    512-byte ``koly`` trailer—requiring neither deprecated ``Rez`` nor ``hdiutil udifrez``.
+    """
+    dmg_path = Path(dmg_path)
+    lic_file = resolve_license_file(license_path)
+    if not lic_file.is_file():
+        raise FileNotFoundError(f"License file not found: {lic_file}")
+    license_text = lic_file.read_text(encoding="utf-8")
+    sla_resources = build_dmg_license_resources(
+        license_text,
+        version=version,
+        release_date=release_date,
+        pkg_dir=pkg_dir,
+    )
+
+    with dmg_path.open("r+b") as fh:
+        fh.seek(0, os.SEEK_END)
+        file_size = fh.tell()
+        if file_size < _UDIF_KOLY_SIZE:
+            raise ValueError(f"File too small to be a UDIF DMG: {dmg_path}")
+        fh.seek(file_size - _UDIF_KOLY_SIZE)
+        trailer = fh.read(_UDIF_KOLY_SIZE)
+        if trailer[:4] != b"koly":
+            raise ValueError(f"Not a UDIF DMG (missing 'koly' trailer): {dmg_path}")
+
+        (xml_offset,) = struct.unpack_from(">Q", trailer, _UDIF_XML_OFFSET_POS)
+        (xml_length,) = struct.unpack_from(">Q", trailer, _UDIF_XML_LENGTH_POS)
+        if xml_length == 0 or xml_offset + xml_length > file_size - _UDIF_KOLY_SIZE:
+            raise ValueError(
+                f"Invalid UDIF XML plist bounds ({xml_offset}, {xml_length}) in {dmg_path}"
+            )
+
+        fh.seek(xml_offset)
+        plist_obj = plistlib.loads(fh.read(xml_length))
+        if not isinstance(plist_obj, dict):
+            raise ValueError(f"Unexpected UDIF plist structure in {dmg_path}")
+
+        resource_fork = plist_obj.setdefault("resource-fork", {})
+        if not isinstance(resource_fork, dict):
+            raise ValueError(f"Unexpected UDIF resource-fork structure in {dmg_path}")
+        resource_fork.update(sla_resources)
+
+        new_xml = plistlib.dumps(plist_obj, fmt=plistlib.FMT_XML)
+        new_trailer = bytearray(trailer)
+        struct.pack_into(">Q", new_trailer, _UDIF_XML_LENGTH_POS, len(new_xml))
+
+        fh.seek(xml_offset)
+        fh.write(new_xml)
+        fh.write(new_trailer)
+        fh.truncate()
+
+    return dmg_path
+
+
 def create_macos_dmg(
     app_path: Path,
     version: str,
@@ -890,7 +1364,14 @@ def create_macos_dmg(
                 check=True,
             )
 
-        # 4. Also attach the custom PyPOLAR disk icon to the .dmg file itself in Finder
+        # 4. Embed the native macOS Software License Agreement (Agree/Disagree window)
+        lic_file = resolve_license_file()
+        if lic_file.is_file():
+            attach_macos_dmg_license(
+                dmg_path, license_path=lic_file, version=version, pkg_dir=pkg_dir
+            )
+
+        # 5. Also attach the custom PyPOLAR disk icon to the .dmg file itself in Finder
         if staged_vol_icon.exists():
             set_custom_file_icon(dmg_path, staged_vol_icon)
     return dmg_path
@@ -1054,6 +1535,12 @@ def stage_linux_appdir(
         if src_icon.exists():
             shutil.copyfile(src_icon, mime_icon_dir / f"{icon_name}.png")
 
+    lic_file = resolve_license_file()
+    if lic_file.is_file():
+        doc_dir = appdir / "usr" / "share" / "doc" / "pypolar"
+        doc_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(lic_file, doc_dir / "LICENSE")
+
     return appdir
 
 
@@ -1141,6 +1628,13 @@ def stage_linux_deb_dir(
         src_icon = Path(pkg_dir) / "icons" / f"{stem}.png"
         if src_icon.exists():
             shutil.copyfile(src_icon, mime_icon_dir / f"{icon_name}.png")
+
+    lic_file = resolve_license_file()
+    if lic_file.is_file():
+        doc_dir = deb_root / "usr" / "share" / "doc" / "pypolar"
+        doc_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(lic_file, doc_dir / "copyright")
+        shutil.copyfile(lic_file, opt_dir / "LICENSE")
 
     # Compute Installed-Size in KiB
     total_bytes = sum(
@@ -1272,10 +1766,22 @@ def main(argv: List[str] | None = None) -> int:
         action="store_true",
         help="On Linux (Debian/Ubuntu), also package dist/PyPOLAR into a .deb installer (requires dpkg-deb).",
     )
+    parser.add_argument(
+        "--license-rtf",
+        action="store_true",
+        help="Generate installer/LICENSE.rtf (Template 4 with PyPOLAR logo) and exit.",
+    )
     args = parser.parse_args(argv)
 
     sys.path.insert(0, str(ROOT_DIR))
-    from pypolar.config import __version__
+    from pypolar.config import __version__, __version_date__
+
+    if args.license_rtf:
+        rtf_out = generate_installer_license_rtf(
+            version=__version__, release_date=__version_date__
+        )
+        print(f"Generated installer license RTF: {rtf_out}")
+        return 0
 
     problems = validate_assets()
     if problems:
@@ -1332,6 +1838,11 @@ def main(argv: List[str] | None = None) -> int:
     else:
         bundle = DIST_DIR / "PyPOLAR"
         print(f"Built standalone directory: {bundle}")
+        if sys.platform.startswith("win") and resolve_license_file().is_file():
+            rtf_out = generate_installer_license_rtf(
+                version=__version__, release_date=__version_date__
+            )
+            print(f"Generated Windows installer license RTF: {rtf_out}")
         if args.zip and bundle.exists():
             zf = create_zip_archive(bundle, __version__)
             print(f"Created ZIP archive: {zf}")

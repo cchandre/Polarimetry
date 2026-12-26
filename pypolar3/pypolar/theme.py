@@ -511,8 +511,9 @@ QTabBar {{
 QTabBar::tab {{
     background-color: transparent;
     color: {p.text_secondary};
+    font-size: 15px;
     font-weight: 600;
-    padding: 9px 18px;
+    padding: 9px 16px;
     border: none;
     border-bottom: 3px solid transparent;
     border-top-left-radius: 6px;
@@ -530,13 +531,15 @@ QTabBar::tab:selected {{
     background-color: {p.bg_window};
 }}
 
-/* Buttons */
+/* Buttons (fixed vertical height — never stretch when window is resized) */
 QPushButton {{
     background-color: {p.bg_input};
     color: {p.text_primary};
     border: 1px solid {p.border_color};
     border-radius: 7px;
-    padding: 7px 14px;
+    padding: 6px 14px;
+    min-height: 20px;
+    max-height: 20px;
     font-weight: 600;
 }}
 QPushButton:hover {{
@@ -556,6 +559,8 @@ QPushButton[variant="accent"] {{
     background-color: {p.orange[0]};
     color: {p.text_on_accent};
     border: none;
+    min-height: 22px;
+    max-height: 22px;
 }}
 QPushButton[variant="accent"]:hover {{
     background-color: {p.orange[1]};
@@ -569,7 +574,9 @@ QPushButton[variant="primary"] {{
     background-color: {p.green[0]};
     color: #FFFFFF;
     border: none;
-    padding: 10px 16px;
+    padding: 9px 16px;
+    min-height: 22px;
+    max-height: 22px;
     font-size: 14px;
     font-weight: 700;
 }}
@@ -580,11 +587,28 @@ QPushButton[variant="primary"]:disabled {{
     background-color: {p.bg_card};
     color: {p.text_disabled};
 }}
+QPushButton[variant="primary-danger"] {{
+    background-color: {p.red[0]};
+    color: #FFFFFF;
+    border: none;
+    padding: 9px 16px;
+    min-height: 22px;
+    max-height: 22px;
+    font-size: 14px;
+    font-weight: 700;
+}}
+QPushButton[variant="primary-danger"]:hover {{
+    background-color: {p.red[1]};
+}}
+QPushButton[variant="primary-danger"]:disabled {{
+    background-color: {p.bg_card};
+    color: {p.text_disabled};
+}}
 QPushButton[variant="primary-inline"] {{
     background-color: {p.green[0]};
     color: #FFFFFF;
     border: 1px solid {p.green[0]};
-    padding: 7px 14px;
+    padding: 6px 14px;
     font-weight: 700;
 }}
 QPushButton[variant="primary-inline"]:hover {{
@@ -601,7 +625,7 @@ QPushButton[variant="danger"] {{
     background-color: transparent;
     color: {p.danger_text};
     border: 1px solid {p.red[0]};
-    padding: 8px 14px;
+    padding: 7px 14px;
 }}
 QPushButton[variant="danger"]:hover {{
     background-color: {p.red[0]};
@@ -618,7 +642,7 @@ QPushButton[variant="sidebar"] {{
     color: {p.text_primary};
     border: 1px solid {p.border_color};
     text-align: left;
-    padding: 8px 12px;
+    padding: 7px 12px;
 }}
 QPushButton[variant="sidebar"]:hover {{
     background-color: {p.bg_hover};
@@ -639,6 +663,8 @@ QFrame#SplitButtonGroup {{
     background-color: {p.bg_card};
     border: 1px solid {p.border_color};
     border-radius: 7px;
+    min-height: 34px;
+    max-height: 34px;
 }}
 QFrame#SplitButtonGroup:hover {{
     border-color: {p.orange[0]};
@@ -659,7 +685,7 @@ QPushButton[variant="split-left"] {{
     border-top-right-radius: 0px;
     border-bottom-right-radius: 0px;
     text-align: left;
-    padding: 8px 12px;
+    padding: 7px 12px;
 }}
 QPushButton[variant="split-left"]:hover {{
     background-color: {p.bg_hover};
@@ -677,6 +703,8 @@ QPushButton[variant="split-right"] {{
     border-top-right-radius: 6px;
     border-bottom-right-radius: 6px;
     padding: 0px;
+    min-height: 34px;
+    max-height: 34px;
 }}
 QPushButton[variant="split-right"]:hover {{
     background-color: {p.bg_hover};
@@ -687,7 +715,7 @@ QPushButton[variant="card-action"] {{
     color: {p.text_primary};
     border: 1px solid {p.border_color};
     text-align: left;
-    padding: 7px 14px;
+    padding: 6px 14px;
 }}
 QPushButton[variant="card-action"]:hover {{
     background-color: {p.bg_hover};
@@ -709,6 +737,8 @@ QPushButton[variant="tool"], QPushButton[variant="tool-blue"] {{
     border: 1px solid {p.border_color};
     border-radius: 7px;
     padding: 4px;
+    min-height: 0px;
+    max-height: 1000px;
 }}
 QPushButton[variant="tool"]:hover {{
     background-color: {p.bg_hover};
@@ -735,6 +765,10 @@ QPushButton[variant="tool-primary"] {{
     border: none;
     border-radius: 7px;
     padding: 0px;
+    min-width: 40px;
+    max-width: 40px;
+    min-height: 40px;
+    max-height: 40px;
 }}
 QPushButton[variant="tool-primary"]:hover {{
     background-color: {p.green[1]};
@@ -742,11 +776,38 @@ QPushButton[variant="tool-primary"]:hover {{
 QPushButton[variant="tool-primary"]:disabled {{
     background-color: {p.bg_card};
 }}
+QPushButton[variant="tool-danger-filled"] {{
+    background-color: {p.red[0]};
+    border: none;
+    border-radius: 7px;
+    padding: 0px;
+    min-width: 40px;
+    max-width: 40px;
+    min-height: 40px;
+    max-height: 40px;
+}}
+QPushButton[variant="tool-danger-filled"]:hover {{
+    background-color: {p.red[1]};
+}}
+QPushButton[variant="tool-danger-filled"]:disabled {{
+    background-color: {p.bg_card};
+}}
+QPushButton#MiniAnalysisButton {{
+    border: none;
+    border-radius: 7px;
+    padding: 0px;
+    min-width: 40px;
+    max-width: 40px;
+    min-height: 40px;
+    max-height: 40px;
+}}
 QPushButton[variant="tool-danger"] {{
     background-color: transparent;
     border: 1px solid {p.red[0]};
     border-radius: 7px;
     padding: 0px;
+    min-height: 0px;
+    max-height: 1000px;
 }}
 QPushButton[variant="tool-danger"]:hover {{
     background-color: {p.red[0]};
@@ -760,6 +821,8 @@ QPushButton[variant="ghost"] {{
     background-color: transparent;
     border: none;
     padding: 4px 8px;
+    min-height: 0px;
+    max-height: 1000px;
 }}
 QPushButton[variant="ghost"]:hover {{
     background-color: {p.bg_hover};
@@ -771,10 +834,29 @@ QPushButton[variant="ghost-icon"] {{
     border: 1px solid transparent;
     border-radius: 6px;
     padding: 0px;
+    min-height: 0px;
+    max-height: 1000px;
 }}
 QPushButton[variant="ghost-icon"]:hover {{
     background-color: {p.bg_hover};
     border-color: {p.orange[0]};
+}}
+QPushButton#ThemeToggleButton {{
+    min-width: 26px;
+    max-width: 26px;
+    min-height: 26px;
+    max-height: 26px;
+}}
+QPushButton#SidebarBrandButton {{
+    min-height: 36px;
+    max-height: 36px;
+}}
+QPushButton#SidebarToggleWedge {{
+    background: transparent;
+    border: none;
+    padding: 0px;
+    min-height: 56px;
+    max-height: 56px;
 }}
 
 QPushButton::menu-indicator {{
@@ -811,6 +893,11 @@ QSpinBox, QDoubleSpinBox {{
     max-width: 160px;
     padding: 0px 6px;
     qproperty-alignment: AlignCenter;
+}}
+QSpinBox[compact="true"], QDoubleSpinBox[compact="true"] {{
+    min-width: 110px;
+    max-width: 118px;
+    padding: 0px 2px;
 }}
 QSpinBox::down-button, QDoubleSpinBox::down-button {{
     subcontrol-origin: border;
@@ -1214,6 +1301,35 @@ QToolTip {{
 """
 
 
+def _build_pypolar_style() -> Any:
+    """Return a Fusion-based ``QProxyStyle`` that jumps every ``QSlider`` directly to click position."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QProxyStyle, QStyle
+
+    left_btn = int(
+        getattr(Qt.MouseButton.LeftButton, "value", Qt.MouseButton.LeftButton)
+    )
+    no_btn = int(getattr(Qt.MouseButton.NoButton, "value", Qt.MouseButton.NoButton))
+
+    class _PyPOLARStyle(QProxyStyle):
+        def styleHint(
+            self,
+            hint: QStyle.StyleHint,
+            option: Any = None,
+            widget: Any = None,
+            returnData: Any = None,
+        ) -> int:
+            if hint == QStyle.StyleHint.SH_Slider_AbsoluteSetButtons:
+                return left_btn
+            if hint == QStyle.StyleHint.SH_Slider_PageSetButtons:
+                return no_btn
+            return super().styleHint(hint, option, widget, returnData)
+
+    style = _PyPOLARStyle("Fusion")
+    style.setObjectName("PyPOLARFusionStyle")
+    return style
+
+
 def apply_theme(
     app: Any,
     font_family: str = DEFAULT_FONTNAME,
@@ -1228,7 +1344,18 @@ def apply_theme(
     _PALETTE_OVERRIDDEN = True
     p = get_palette(mode)
 
-    app.setStyle("Fusion")
+    cur_style = app.style() if hasattr(app, "style") else None
+    base_style = (
+        cur_style.baseStyle()
+        if cur_style is not None and hasattr(cur_style, "baseStyle")
+        else None
+    )
+    already_installed = (
+        getattr(cur_style, "objectName", lambda: "")() == "PyPOLARFusionStyle"
+        or getattr(base_style, "objectName", lambda: "")() == "PyPOLARFusionStyle"
+    )
+    if not already_installed:
+        app.setStyle(_build_pypolar_style())
     palette = QPalette()
     palette.setColor(QPalette.ColorRole.Window, QColor(p.bg_window))
     palette.setColor(QPalette.ColorRole.WindowText, QColor(p.text_primary))

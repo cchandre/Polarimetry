@@ -35,7 +35,7 @@ VERSION_DATES: Dict[str, str] = {
     "2.9.2": "April 29, 2026",
     "2.9.3": "June 22, 2026",
     "2.9.4": "August 24, 2026",
-    "3.0.0": "December 21, 2026",
+    "3.0.0": "December 26, 2026",
 }
 
 __version_date__ = VERSION_DATES.get(

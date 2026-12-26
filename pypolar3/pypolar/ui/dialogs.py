@@ -148,7 +148,8 @@ class CropManagerDialog(QDialog):
                 "Resize",
                 "resize",
                 self.resize_plt_windows,
-                "Match all open figures to the active figure's window size",
+                "Match all open figures to the active figure's window size\n"
+                "(double-click a figure to define it as the active one)",
             ),
             (
                 "Create ROI",

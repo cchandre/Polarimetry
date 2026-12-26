@@ -47,6 +47,7 @@ class ColorbarVariableInfo:
     latex: str
     colormaps: Tuple[str, str]  # (standard, colorblind)
     default_range: Tuple[float, float]
+    allowed_range: Tuple[float, float]
 
 
 COLORBAR_VARIABLES: Dict[str, ColorbarVariableInfo] = {
@@ -56,6 +57,7 @@ COLORBAR_VARIABLES: Dict[str, ColorbarVariableInfo] = {
         latex=r"$\rho$",
         colormaps=("hsv", COLORWHEEL_TOKEN),
         default_range=(0.0, 180.0),
+        allowed_range=(0.0, 180.0),
     ),
     "Rho_contour": ColorbarVariableInfo(
         name="Rho_contour",
@@ -63,6 +65,7 @@ COLORBAR_VARIABLES: Dict[str, ColorbarVariableInfo] = {
         latex=r"$\rho_c$",
         colormaps=("hsv", COLORWHEEL_TOKEN),
         default_range=(0.0, 180.0),
+        allowed_range=(0.0, 180.0),
     ),
     "Rho_angle": ColorbarVariableInfo(
         name="Rho_angle",
@@ -70,6 +73,7 @@ COLORBAR_VARIABLES: Dict[str, ColorbarVariableInfo] = {
         latex=r"$\rho_a$",
         colormaps=("hsv", COLORWHEEL_TOKEN),
         default_range=(0.0, 180.0),
+        allowed_range=(0.0, 180.0),
     ),
     "Psi": ColorbarVariableInfo(
         name="Psi",
@@ -77,6 +81,7 @@ COLORBAR_VARIABLES: Dict[str, ColorbarVariableInfo] = {
         latex=r"$\psi$",
         colormaps=("jet", "viridis"),
         default_range=(40.0, 180.0),
+        allowed_range=(0.0, 180.0),
     ),
     "Eta": ColorbarVariableInfo(
         name="Eta",
@@ -84,6 +89,7 @@ COLORBAR_VARIABLES: Dict[str, ColorbarVariableInfo] = {
         latex=r"$\eta$",
         colormaps=("plasma", "plasma"),
         default_range=(0.0, 90.0),
+        allowed_range=(0.0, 90.0),
     ),
     "S2": ColorbarVariableInfo(
         name="S2",
@@ -91,6 +97,7 @@ COLORBAR_VARIABLES: Dict[str, ColorbarVariableInfo] = {
         latex=r"$S_2$",
         colormaps=("jet", "viridis"),
         default_range=(0.0, 1.0),
+        allowed_range=(0.0, 1.0),
     ),
     "S4": ColorbarVariableInfo(
         name="S4",
@@ -98,6 +105,7 @@ COLORBAR_VARIABLES: Dict[str, ColorbarVariableInfo] = {
         latex=r"$S_4$",
         colormaps=("jet", "viridis"),
         default_range=(-1.0, 1.0),
+        allowed_range=(-1.0, 1.0),
     ),
     "S_SHG": ColorbarVariableInfo(
         name="S_SHG",
@@ -105,6 +113,7 @@ COLORBAR_VARIABLES: Dict[str, ColorbarVariableInfo] = {
         latex=r"$S_\mathrm{SHG}$",
         colormaps=("jet", "viridis"),
         default_range=(-1.0, 1.0),
+        allowed_range=(-1.0, 1.0),
     ),
 }
 
@@ -142,6 +151,12 @@ class ColorbarSpec:
     save_extension: str = ".tif"
     resolution: int = 150
     value_range: Optional[Tuple[float, float]] = None
+
+    def allowed_bounds(self) -> Tuple[float, float]:
+        """Return the physical ``(min_allowed, max_allowed)`` bounds for this variable/type."""
+        if self.colorbar_type == "polar90":
+            return (0.0, 90.0)
+        return COLORBAR_VARIABLES[self.variable].allowed_range
 
     def effective_range(self) -> Tuple[float, float]:
         """Return ``(vmin, vmax)`` honoring explicit overrides and ``polar90`` defaults."""
@@ -206,6 +221,14 @@ def build_colorbar_figure(
         to_rgb(spec.color)
     except ValueError as exc:
         raise ValueError(f"Invalid Matplotlib color {spec.color!r}: {exc}") from exc
+
+    lim_lo, lim_hi = spec.allowed_bounds()
+    vmin_check, vmax_check = spec.effective_range()
+    if vmin_check < lim_lo or vmax_check > lim_hi:
+        raise ValueError(
+            f"Value range [{vmin_check:g}, {vmax_check:g}] for {spec.variable!r} "
+            f"must stay within [{lim_lo:g}, {lim_hi:g}]."
+        )
 
     nbr_ticks = max(2, int(spec.nbr_ticks))
     figsize = max(1.0, float(spec.figsize))
@@ -395,7 +418,14 @@ def build_colorbar_figure(
                 ax.plot([angle_rad, angle_rad], [0.0, 5.0], lw=2.0, color=spec.color)
             ax.set_rmax(outer_radius)
 
-        fig.tight_layout()
+        try:
+            import warnings
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                fig.tight_layout()
+        except Exception:
+            pass
     return fig
 
 

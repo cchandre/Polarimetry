@@ -479,6 +479,207 @@ class TestIOAndCalibration(unittest.TestCase):
             np.testing.assert_allclose(merged["Rho"], [45.0])
             np.testing.assert_allclose(merged["Psi"], [90.0])
 
+    def test_mask_and_roi_name_matching_rules_for_batch_vs_single(self) -> None:
+        from PIL import Image
+
+        from pypolar.core.analysis import AnalysisParams
+        from pypolar.core.batch import (
+            BatchJobConfig,
+            process_single_stack,
+            validate_batch_matching_files,
+        )
+        from pypolar.io.readers import resolve_mask_for_stack, resolve_rois_for_stack
+
+        def _write_shg_tiff(path: Path) -> None:
+            import tifffile
+
+            nangle, h, w = 8, 8, 8
+            angles = np.linspace(0.0, np.pi, nangle, endpoint=False)
+            signal = 200.0 + 100.0 * np.cos(2.0 * (angles - np.deg2rad(30.0)))
+            stack = np.broadcast_to(signal[:, None, None], (nangle, h, w)).astype(
+                np.uint16
+            )
+            tifffile.imwrite(str(path), stack)
+
+        sample_roi = [
+            {
+                "indx": 1,
+                "label": (4.0, 4.0),
+                "vertices": np.array([[1.0, 6.0, 6.0, 1.0], [1.0, 1.0, 6.0, 6.0]]),
+                "ILow": "0",
+                "label 1": "cell",
+                "label 2": "",
+                "label 3": "",
+                "select": True,
+            }
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s1 = root / "stack1.tif"
+            s2 = root / "stack2.tif"
+            _write_shg_tiff(s1)
+            _write_shg_tiff(s2)
+
+            # 1. Batch with folder of multiple masks enforces matching names
+            multi_mask_dir = root / "masks_multi"
+            multi_mask_dir.mkdir()
+            mask_img = Image.fromarray(np.full((8, 8), 255, dtype=np.uint8))
+            mask_img.save(multi_mask_dir / "stack1.png")
+            mask_img.save(multi_mask_dir / "other_name.png")
+
+            cfg_batch_masks = BatchJobConfig(
+                params=AnalysisParams(method="SHG", ilow=0.0),
+                analysis_option="Mask",
+                mask_folder=multi_mask_dir,
+                is_folder_batch=True,
+            )
+            missing = validate_batch_matching_files([s1, s2], cfg_batch_masks)
+            self.assertEqual(len(missing), 1)
+            self.assertIn("stack2.png", missing[0])
+            # Matching stack succeeds, non-matching stack raises FileNotFoundError
+            process_single_stack(s1, cfg_batch_masks)
+            with self.assertRaises(FileNotFoundError):
+                process_single_stack(s2, cfg_batch_masks)
+
+            # 2. Batch with a SINGLE mask (either single file or 1-file folder) does NOT enforce matching names
+            single_mask_dir = root / "masks_single"
+            single_mask_dir.mkdir()
+            shared_mask = single_mask_dir / "arbitrary_mask.png"
+            mask_img.save(shared_mask)
+            self.assertEqual(
+                resolve_mask_for_stack(single_mask_dir, "stack2.tif", enforce_match=True),
+                shared_mask,
+            )
+            cfg_single_mask_folder = BatchJobConfig(
+                params=AnalysisParams(method="SHG", ilow=0.0),
+                analysis_option="Mask",
+                mask_folder=single_mask_dir,
+                is_folder_batch=True,
+            )
+            self.assertEqual(
+                validate_batch_matching_files([s1, s2], cfg_single_mask_folder), []
+            )
+            process_single_stack(s2, cfg_single_mask_folder)
+
+            # 3. Batch with folder of multiple .pyroi files enforces matching names
+            multi_roi_dir = root / "rois_multi"
+            multi_roi_dir.mkdir()
+            save_rois_pyroi(sample_roi, multi_roi_dir / "stack1.pyroi")
+            save_rois_pyroi(sample_roi, multi_roi_dir / "unrelated.pyroi")
+
+            cfg_batch_rois = BatchJobConfig(
+                params=AnalysisParams(method="SHG", ilow=0.0),
+                analysis_option="ROI",
+                roi_folder=multi_roi_dir,
+                is_folder_batch=True,
+            )
+            missing_rois = validate_batch_matching_files([s1, s2], cfg_batch_rois)
+            self.assertEqual(len(missing_rois), 1)
+            self.assertIn("stack2.pyroi", missing_rois[0])
+            res1 = process_single_stack(s1, cfg_batch_rois)
+            self.assertEqual(len(res1.datastack.rois), 1)
+            with self.assertRaises(FileNotFoundError):
+                process_single_stack(s2, cfg_batch_rois)
+
+            # 4. Batch with a SINGLE ROI file (file or 1-file folder) does NOT enforce matching names
+            single_roi_dir = root / "rois_single"
+            single_roi_dir.mkdir()
+            shared_roi = single_roi_dir / "common_rois.pyroi"
+            save_rois_pyroi(sample_roi, shared_roi)
+            self.assertEqual(
+                resolve_rois_for_stack(single_roi_dir, "stack2.tif", enforce_match=True),
+                shared_roi,
+            )
+            cfg_single_roi_folder = BatchJobConfig(
+                params=AnalysisParams(method="SHG", ilow=0.0),
+                analysis_option="ROI",
+                roi_folder=single_roi_dir,
+                is_folder_batch=True,
+            )
+            self.assertEqual(
+                validate_batch_matching_files([s1, s2], cfg_single_roi_folder), []
+            )
+            res2 = process_single_stack(s2, cfg_single_roi_folder)
+            self.assertEqual(len(res2.datastack.rois), 1)
+
+            # 5. Single-stack analysis does NOT enforce matching names for masks or ROIs
+            cfg_single_stack_mask = BatchJobConfig(
+                params=AnalysisParams(method="SHG", ilow=0.0),
+                analysis_option="Mask",
+                mask_file=shared_mask,
+                is_folder_batch=False,
+            )
+            process_single_stack(s2, cfg_single_stack_mask)
+            cfg_single_stack_roi = BatchJobConfig(
+                params=AnalysisParams(method="SHG", ilow=0.0),
+                analysis_option="ROI",
+                roi_file=shared_roi,
+                is_folder_batch=False,
+            )
+            res_single = process_single_stack(s2, cfg_single_stack_roi)
+            self.assertEqual(len(res_single.datastack.rois), 1)
+            # Even with a multi-file folder, single-stack analysis does not raise on non-matching name
+            cfg_single_stack_multi_dir = BatchJobConfig(
+                params=AnalysisParams(method="SHG", ilow=0.0),
+                analysis_option="Mask",
+                mask_folder=multi_mask_dir,
+                is_folder_batch=False,
+            )
+            process_single_stack(s2, cfg_single_stack_multi_dir)
+
+    def test_drag_and_drop_png_mask_classification_and_validation(self) -> None:
+        from PIL import Image
+
+        from pypolar.io.readers import load_and_validate_mask_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            valid_mask = root / "any_mask_name.png"
+            arr = np.zeros((8, 10), dtype=np.uint8)
+            arr[2:6, 3:8] = 255
+            Image.fromarray(arr).save(valid_mask)
+
+            # Drag-and-drop classifies .png as mask_file
+            payload = classify_dropped_paths([valid_mask])
+            self.assertEqual(payload.kind, "mask_file")
+            self.assertEqual(payload.source, valid_mask)
+
+            # Valid binary mask matching (8, 10) loads normalized to {0.0, 1.0}
+            loaded = load_and_validate_mask_file(valid_mask, (8, 10))
+            self.assertEqual(loaded.shape, (8, 10))
+            self.assertEqual(set(np.unique(loaded).tolist()), {0.0, 1.0})
+
+            # Wrong dimensions rejected
+            with self.assertRaisesRegex(ValueError, "do not match"):
+                load_and_validate_mask_file(valid_mask, (12, 12))
+
+            # Color RGB image rejected
+            rgb_png = root / "photo.png"
+            rgb = np.zeros((8, 10, 3), dtype=np.uint8)
+            rgb[:, :, 0] = 255
+            Image.fromarray(rgb).save(rgb_png)
+            with self.assertRaisesRegex(ValueError, "color image"):
+                load_and_validate_mask_file(rgb_png, (8, 10))
+
+            # Non-binary multi-level grayscale image rejected
+            gray_png = root / "gradient.png"
+            Image.fromarray(np.arange(80, dtype=np.uint8).reshape(8, 10)).save(gray_png)
+            with self.assertRaisesRegex(ValueError, "not a binary mask"):
+                load_and_validate_mask_file(gray_png, (8, 10))
+
+            # All-zero empty mask rejected
+            empty_png = root / "empty.png"
+            Image.fromarray(np.zeros((8, 10), dtype=np.uint8)).save(empty_png)
+            with self.assertRaisesRegex(ValueError, "empty"):
+                load_and_validate_mask_file(empty_png, (8, 10))
+
+            # Corrupt PNG rejected
+            bad_png = root / "corrupt.png"
+            bad_png.write_bytes(b"not a png file")
+            with self.assertRaisesRegex(ValueError, "valid PNG"):
+                load_and_validate_mask_file(bad_png, (8, 10))
+
 
 if __name__ == "__main__":
     unittest.main()

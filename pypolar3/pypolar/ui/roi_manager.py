@@ -8,11 +8,11 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QDialog,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
-    QMenu,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -116,15 +116,18 @@ class ROIManager(QDialog):
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         header = self.table.horizontalHeader()
+        header.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         for col in range(1, 5):
             header.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(self.COL_SELECT, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(self.COL_DELETE, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(self.COL_SELECT, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(self.COL_DELETE, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(self.COL_SELECT, 68)
+        self.table.setColumnWidth(self.COL_DELETE, 68)
         self.table.itemChanged.connect(self._on_item_changed)
         layout.addWidget(self.table, stretch=1)
 
-        # Bottom action buttons (with ImageJ-style 'More >>' menu)
+        # Bottom action buttons
         bottom_bar = QHBoxLayout()
         bottom_bar.setSpacing(10)
 
@@ -147,51 +150,6 @@ class ROIManager(QDialog):
         )
         self.load_button.clicked.connect(self.load_rois)
 
-        self.more_button = QPushButton("More \u00BB", self)
-        self.more_button.setIcon(icons.get("gear", size=18))
-        self.more_button.setToolTip(
-            "ImageJ-style ROI options (Specify, Rotate, Translate, Scale, Enlarge, Fit, Duplicate)\n"
-            "Applies to highlighted row(s), or all Select-checked ROIs if none highlighted."
-        )
-        more_menu = QMenu(self.more_button)
-        more_menu.addAction(
-            icons.get("build", size=16), "Specify...", self._action_specify
-        )
-        more_menu.addSeparator()
-        more_menu.addAction(
-            icons.get("clockwise", size=16), "Rotate...", self._action_rotate
-        )
-        more_menu.addAction(
-            icons.get("pan", size=16), "Translate...", self._action_translate
-        )
-        more_menu.addAction(
-            icons.get("crop", size=16), "Scale...", self._action_scale
-        )
-        more_menu.addAction(
-            icons.get("zoom", size=16), "Enlarge / Shrink...", self._action_enlarge
-        )
-        more_menu.addSeparator()
-        more_menu.addAction(
-            icons.get("roi", size=16),
-            "Fit Rectangle",
-            lambda: self._apply_geometry(fit_rectangle_roi),
-        )
-        more_menu.addAction(
-            icons.get("roi", size=16),
-            "Fit Ellipse",
-            lambda: self._apply_geometry(fit_ellipse_roi),
-        )
-        more_menu.addAction(
-            icons.get("mask", size=16),
-            "Convex Hull",
-            lambda: self._apply_geometry(convex_hull_roi),
-        )
-        more_menu.addSeparator()
-        more_menu.addAction(
-            icons.get("copy_table", size=16), "Duplicate", self._action_duplicate
-        )
-        self.more_button.setMenu(more_menu)
-
         self.delete_button = QPushButton("Delete Selected", self)
         self.delete_button.setIcon(icons.get("delete", color=ORANGE[0], size=18))
         self.delete_button.setProperty("variant", "danger")
@@ -203,7 +161,6 @@ class ROIManager(QDialog):
         bottom_bar.addWidget(self.save_button)
         bottom_bar.addWidget(self.export_imagej_button)
         bottom_bar.addWidget(self.load_button)
-        bottom_bar.addWidget(self.more_button)
         bottom_bar.addStretch(1)
         bottom_bar.addWidget(self.delete_button)
         layout.addLayout(bottom_bar)
@@ -254,38 +211,60 @@ class ROIManager(QDialog):
         finally:
             self._syncing = False
 
+    def _make_checkbox_cell(self, checked: bool, col: int) -> QWidget:
+        """Build a centered, app-styled ``QCheckBox`` cell widget for Select / Delete columns."""
+        container = QWidget(self.table)
+        container.setStyleSheet("background: transparent;")
+        box_layout = QHBoxLayout(container)
+        box_layout.setContentsMargins(0, 0, 0, 0)
+        box_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        cb = QCheckBox(container)
+        cb.setStyleSheet("QCheckBox { spacing: 0px; background: transparent; }")
+        cb.setCursor(Qt.CursorShape.PointingHandCursor)
+        cb.setChecked(bool(checked))
+        if col == self.COL_SELECT:
+            cb.toggled.connect(self._on_select_checkbox_toggled)
+        box_layout.addWidget(cb)
+        container._checkbox = cb  # type: ignore[attr-defined]
+        return container
+
+    def _cell_checkbox(self, row: int, col: int) -> Optional[QCheckBox]:
+        """Return the ``QCheckBox`` embedded in ``(row, col)``, if present."""
+        cell_w = self.table.cellWidget(row, col)
+        if cell_w is None:
+            return None
+        cb = getattr(cell_w, "_checkbox", None)
+        return cb if isinstance(cb, QCheckBox) else cell_w.findChild(QCheckBox)
+
+    def _on_select_checkbox_toggled(self, _checked: bool) -> None:
+        if self._syncing:
+            return
+        self.sync_to_rois()
+        self.rois_changed.emit()
+
     def _append_row(self, roi: Dict[str, Any]) -> None:
         row_idx = self.table.rowCount()
         self.table.insertRow(row_idx)
         for col_idx, key in enumerate(self.FIELD_KEYS):
             item = QTableWidgetItem(str(roi.get(key, "")))
-            align = (
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                if col_idx in (0, 1)
-                else Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-            )
-            item.setTextAlignment(align)
+            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             if col_idx == 0:
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self.table.setItem(row_idx, col_idx, item)
 
-        select_item = QTableWidgetItem()
-        select_item.setFlags(
-            Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled
-        )
-        select_item.setCheckState(
-            Qt.CheckState.Checked
-            if roi.get("select", True)
-            else Qt.CheckState.Unchecked
-        )
-        self.table.setItem(row_idx, self.COL_SELECT, select_item)
-
-        delete_item = QTableWidgetItem()
-        delete_item.setFlags(
-            Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled
-        )
-        delete_item.setCheckState(Qt.CheckState.Unchecked)
-        self.table.setItem(row_idx, self.COL_DELETE, delete_item)
+        for col, is_checked in (
+            (self.COL_SELECT, bool(roi.get("select", True))),
+            (self.COL_DELETE, False),
+        ):
+            placeholder = QTableWidgetItem()
+            placeholder.setFlags(
+                Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+            )
+            self.table.setItem(row_idx, col, placeholder)
+            self.table.setCellWidget(
+                row_idx, col, self._make_checkbox_cell(is_checked, col)
+            )
 
     def sync_to_rois(self) -> List[Dict[str, Any]]:
         """Write current table cell values back into the underlying ROI dicts."""
@@ -305,26 +284,25 @@ class ROIManager(QDialog):
                 cell = self.table.item(row_idx, col)
                 if cell is not None:
                     roi[key] = cell.text()
-            sel_item = self.table.item(row_idx, self.COL_SELECT)
-            if sel_item is not None:
-                roi["select"] = sel_item.checkState() == Qt.CheckState.Checked
+            sel_cb = self._cell_checkbox(row_idx, self.COL_SELECT)
+            if sel_cb is not None:
+                roi["select"] = sel_cb.isChecked()
         return self._rois
 
     def _on_item_changed(self, item: QTableWidgetItem) -> None:
         if self._syncing:
             return
-        if item.column() != self.COL_DELETE:
+        if item.column() not in (self.COL_SELECT, self.COL_DELETE):
             self.sync_to_rois()
             self.rois_changed.emit()
 
     def _set_column_checked(self, col: int, checked: bool) -> None:
-        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
         self._syncing = True
         try:
             for row_idx in range(self.table.rowCount()):
-                cell = self.table.item(row_idx, col)
-                if cell is not None:
-                    cell.setCheckState(state)
+                cb = self._cell_checkbox(row_idx, col)
+                if cb is not None:
+                    cb.setChecked(checked)
         finally:
             self._syncing = False
         if col == self.COL_SELECT:
@@ -335,8 +313,7 @@ class ROIManager(QDialog):
         all_checked = (
             self.table.rowCount() > 0
             and all(
-                (item := self.table.item(r, col)) is not None
-                and item.checkState() == Qt.CheckState.Checked
+                (cb := self._cell_checkbox(r, col)) is not None and cb.isChecked()
                 for r in range(self.table.rowCount())
             )
         )
@@ -363,8 +340,8 @@ class ROIManager(QDialog):
         marked = [
             r
             for r in range(self.table.rowCount())
-            if (item := self.table.item(r, self.COL_DELETE)) is not None
-            and item.checkState() == Qt.CheckState.Checked
+            if (cb := self._cell_checkbox(r, self.COL_DELETE)) is not None
+            and cb.isChecked()
         ]
         if not marked:
             return

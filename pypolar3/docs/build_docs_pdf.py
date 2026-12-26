@@ -390,7 +390,7 @@ def _build_html() -> str:
       <span class="badge"><span class="k">PyPI</span><span class="v-blue">Polarimetry</span></span>
       <span class="badge"><span class="k">license</span><span class="v-gray">BSD-2-Clause</span></span>
     </div>
-    <div class="version-line">Version 3.0.0 (December 21, 2026)</div>
+    <div class="version-line">Version 3.0.0 (December 26, 2026)</div>
     <h1>PyPOLAR Documentation</h1>
     <p>PyPOLAR is a Python-based desktop and command-line application designed to analyze polarization-resolved microscopy data, enabling the measurement of molecular orientation and order in biological samples.</p>
   </div>

@@ -6,7 +6,7 @@ import csv
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -293,10 +293,32 @@ class SummaryTableWidget(QWidget):
             )
 
 
+class _DockedWheelScrollFilter(QObject):
+    """Forward wheel/trackpad scroll events from docked figure canvases to the Figures scroll area."""
+
+    def __init__(
+        self, scroll_area: QScrollArea, parent: Optional[QObject] = None
+    ) -> None:
+        super().__init__(parent)
+        self._scroll = scroll_area
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Wheel:
+            pdelta = event.pixelDelta()  # type: ignore[attr-defined]
+            adelta = event.angleDelta()  # type: ignore[attr-defined]
+            if pdelta.y() != 0 or adelta.y() != 0:
+                QApplication.sendEvent(self._scroll.verticalScrollBar(), event)
+            if pdelta.x() != 0 or adelta.x() != 0:
+                QApplication.sendEvent(self._scroll.horizontalScrollBar(), event)
+            return True
+        return False
+
+
 class UndockedFigureWindow(QMainWindow):
     """Standalone window hosting a Matplotlib figure undocked from :class:`DockedFiguresWidget`."""
 
     closed = Signal(object)
+    redock_requested = Signal(object)
 
     def __init__(
         self,
@@ -304,20 +326,84 @@ class UndockedFigureWindow(QMainWindow):
         canvas_widget: PyPOLARCanvasWidget,
         title: str,
         *,
+        icons: Optional[IconRegistry] = None,
+        on_redock: Optional[Callable[["UndockedFigureWindow"], Any]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.figure = fig
         self.canvas_widget = canvas_widget
+        self.title = title
+        self._on_redock = on_redock
+        self._redocking: bool = False
+        self.was_redocked: bool = False
+        self._redock_action: Any = None
+        self.redock_btn: Optional[QPushButton] = None
+
         self.setWindowTitle(title)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         canvas_widget.setParent(self)
         self.setCentralWidget(canvas_widget)
+
+        toolbar = getattr(canvas_widget, "toolbar", None)
+        if toolbar is not None:
+            btn = QPushButton("Redock", toolbar)
+            btn.setObjectName("UndockedRedockButton")
+            if icons is not None:
+                btn.setIcon(icons.get("dock_in", size=16))
+                btn.setIconSize(QSize(16, 16))
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip("Redock this figure back into the Figures tab")
+            btn.setStyleSheet(
+                "QPushButton#UndockedRedockButton {"
+                " padding: 3px 10px; min-height: 20px; max-height: 20px;"
+                " font-size: 12px; }"
+            )
+            btn.clicked.connect(self.redock)
+            self.redock_btn = btn
+            self._redock_action = toolbar.addWidget(btn)
+
         self.resize(720, 620)
         fig._undocked_window = self  # type: ignore[attr-defined]
         canvas_widget.canvas.draw_idle()
 
+    def _cleanup_redock_button(self) -> None:
+        toolbar = getattr(self.canvas_widget, "toolbar", None)
+        if toolbar is not None and self._redock_action is not None:
+            try:
+                toolbar.removeAction(self._redock_action)
+            except RuntimeError:
+                pass
+            self._redock_action = None
+        if self.redock_btn is not None:
+            try:
+                self.redock_btn.setParent(None)
+                self.redock_btn.deleteLater()
+            except RuntimeError:
+                pass
+            self.redock_btn = None
+
+    def redock(self) -> None:
+        """Return this figure and its live canvas widget back to the Figures tab."""
+        if self._redocking:
+            return
+        self._redocking = True
+        self.was_redocked = True
+        self._cleanup_redock_button()
+        detached = self.takeCentralWidget()
+        if detached is not None:
+            detached.setParent(None)
+        try:
+            self.figure._undocked_window = None  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        if self._on_redock is not None:
+            self._on_redock(self)
+        self.redock_requested.emit(self)
+        self.close()
+
     def closeEvent(self, event: Any) -> None:
+        self._cleanup_redock_button()
         try:
             self.figure._undocked_window = None  # type: ignore[attr-defined]
         except Exception:
@@ -356,7 +442,7 @@ class DockedFiguresWidget(QWidget):
         bar = QHBoxLayout()
         bar.setSpacing(8)
         self._count_label = QLabel(
-            "Enable 'Dock output figures in Figures tab' (Options) and run analysis to view figures here.",
+            "Enable 'Dock figures in Figures tab' (Options) and run analysis to view figures here.",
             self,
         )
         self._count_label.setObjectName("MutedLabel")
@@ -378,6 +464,7 @@ class DockedFiguresWidget(QWidget):
 
         self._scroll = QScrollArea(self)
         self._scroll.setWidgetResizable(True)
+        self._wheel_scroll_filter = _DockedWheelScrollFilter(self._scroll, parent=self)
         self._container = QWidget(self._scroll)
         self._grid = QGridLayout(self._container)
         self._grid.setContentsMargins(4, 4, 4, 4)
@@ -389,8 +476,14 @@ class DockedFiguresWidget(QWidget):
     def figures(self) -> List[Any]:
         return list(self._figures)
 
-    def add_figure(self, fig: Any, title: str) -> PyPOLARCanvasWidget:
-        """Embed a Matplotlib ``Figure`` into a titled card with its own toolbar."""
+    def add_figure(
+        self,
+        fig: Any,
+        title: str,
+        *,
+        canvas_widget: Optional[PyPOLARCanvasWidget] = None,
+    ) -> PyPOLARCanvasWidget:
+        """Embed a Matplotlib ``Figure`` (or reuse an existing live canvas widget) in a card."""
         card = QFrame(self._container)
         card.setObjectName("Card")
         card.setMinimumHeight(360)
@@ -434,7 +527,15 @@ class DockedFiguresWidget(QWidget):
         hdr.addWidget(close_btn)
         card_layout.addLayout(hdr)
 
-        canvas_widget = PyPOLARCanvasWidget(fig, parent=card, tab_title=title)
+        if canvas_widget is None:
+            canvas_widget = PyPOLARCanvasWidget(
+                fig, parent=card, tab_title=title, hud_position="bottom-right"
+            )
+        else:
+            canvas_widget.setParent(card)
+            canvas_widget.show()
+            canvas_widget.canvas.draw_idle()
+        canvas_widget.canvas.installEventFilter(self._wheel_scroll_filter)
         card_layout.addWidget(canvas_widget, stretch=1)
 
         fig.docked_title = title  # type: ignore[attr-defined]
@@ -462,6 +563,7 @@ class DockedFiguresWidget(QWidget):
             self._figures.remove(fig)
 
         if canvas_widget is not None:
+            canvas_widget.canvas.removeEventFilter(self._wheel_scroll_filter)
             layout = card.layout()
             if layout is not None:
                 layout.removeWidget(canvas_widget)
@@ -476,7 +578,13 @@ class DockedFiguresWidget(QWidget):
         if self._on_figure_undocked is not None:
             return self._on_figure_undocked(fig, canvas_widget, title)
 
-        win = UndockedFigureWindow(fig, canvas_widget, title)
+        win = UndockedFigureWindow(
+            fig,
+            canvas_widget,
+            title,
+            icons=self._icons,
+            on_redock=self._on_standalone_redock,
+        )
         win.closed.connect(
             lambda w: self._standalone_windows.remove(w)
             if w in self._standalone_windows
@@ -487,6 +595,11 @@ class DockedFiguresWidget(QWidget):
         win.raise_()
         win.activateWindow()
         return win
+
+    def _on_standalone_redock(self, win: UndockedFigureWindow) -> None:
+        if win in self._standalone_windows:
+            self._standalone_windows.remove(win)
+        self.add_figure(win.figure, win.title, canvas_widget=win.canvas_widget)
 
     def remove_figure(self, fig: Any) -> None:
         """Remove a docked figure card matching ``fig`` if present."""
@@ -544,5 +657,5 @@ class DockedFiguresWidget(QWidget):
             self._count_label.setText(f"{len(self._cards)} docked figure(s)")
         else:
             self._count_label.setText(
-                "No docked figures — enable 'Dock output figures in Figures tab' (Options) and run analysis."
+                "No docked figures — enable 'Dock figures in Figures tab' (Options) and run analysis."
             )

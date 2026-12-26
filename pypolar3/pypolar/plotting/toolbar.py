@@ -14,12 +14,18 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolb
 from PySide6.QtCore import QEvent, QObject, QSize, Qt, Signal
 from PySide6.QtGui import QFontDatabase, QIcon
 from PySide6.QtWidgets import (
+    QApplication,
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QSizePolicy,
+    QSpinBox,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -76,6 +82,43 @@ def _tint_existing_icon(
         tinted.addPixmap(active_pm, QIcon.Mode.Normal, QIcon.State.On)
         tinted.addPixmap(active_pm, QIcon.Mode.Active, QIcon.State.On)
     return tinted
+
+
+def remove_pan_zoom_from_toolbar(toolbar: Optional[NavigationToolbar2QT]) -> None:
+    """Remove Pan and Zoom actions from ``toolbar`` (used for Histogram figures)."""
+    if toolbar is None:
+        return
+    if hasattr(toolbar, "reset_mode"):
+        try:
+            toolbar.reset_mode()
+        except Exception:
+            pass
+    elif getattr(toolbar, "mode", _Mode.NONE) in (_Mode.PAN, _Mode.ZOOM):
+        try:
+            if toolbar.mode == _Mode.PAN:
+                toolbar.pan()
+            elif toolbar.mode == _Mode.ZOOM:
+                toolbar.zoom()
+        except Exception:
+            pass
+    actions_map: Dict[str, Any] = getattr(toolbar, "_actions", {}) or {}
+    for key in ("pan", "zoom"):
+        act = actions_map.pop(key, None)
+        if act is not None:
+            toolbar.removeAction(act)
+    toolbar.pan = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
+    toolbar.zoom = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
+
+
+def _position_hud_bottom_right(
+    hud: "CursorOverlayHUD", canvas: QWidget, *, margin: int = 10
+) -> None:
+    """Pin ``hud`` cleanly to the bottom-right corner of ``canvas``."""
+    hud.adjustSize()
+    x = max(margin, canvas.width() - hud.width() - margin)
+    y = max(margin, canvas.height() - hud.height() - margin)
+    hud.move(x, y)
+    hud.raise_()
 
 
 def style_matplotlib_toolbar(
@@ -151,14 +194,72 @@ def style_matplotlib_toolbar(
     if loc_label is not None:
         loc_label.setObjectName("MutedLabel")
 
+    fig = getattr(getattr(toolbar, "canvas", None), "figure", None)
+    if getattr(fig, "type", None) == "Histogram":
+        remove_pan_zoom_from_toolbar(toolbar)
+
+    _install_axis_lock_support(toolbar)
+
     if not isinstance(toolbar, PyPOLARToolbar) and not getattr(
         toolbar, "_pypolar_hud_installed", False
     ):
         _install_cursor_hud_on_toolbar(toolbar)
 
 
+def _install_axis_lock_support(toolbar: NavigationToolbar2QT) -> None:
+    """Ensure holding ``x`` or ``y`` reliably locks Pan and Zoom to that axis."""
+    canvas = getattr(toolbar, "canvas", None)
+    if isinstance(canvas, QWidget):
+        canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+    for act in toolbar.actions():
+        btn = toolbar.widgetForAction(act)
+        if isinstance(btn, QWidget):
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    if getattr(toolbar, "_pypolar_axis_lock_installed", False):
+        return
+    toolbar._axis_lock_key = None  # type: ignore[attr-defined]
+
+    actions_map: Dict[str, Any] = getattr(toolbar, "_actions", {}) or {}
+    for key in ("pan", "zoom"):
+        act = actions_map.get(key)
+        if act is not None and hasattr(act, "toggled"):
+            def _focus_canvas_on_toggle(checked: bool, target_canvas: Any = canvas) -> None:
+                if checked and isinstance(target_canvas, QWidget):
+                    target_canvas.setFocus(Qt.FocusReason.OtherFocusReason)
+                else:
+                    toolbar._axis_lock_key = None  # type: ignore[attr-defined]
+
+            act.toggled.connect(_focus_canvas_on_toggle)
+
+    def _inject_axis_key(event: Any) -> None:
+        if event is None:
+            return
+        cur_key = getattr(event, "key", None)
+        if isinstance(cur_key, str) and cur_key in ("X", "Y"):
+            event.key = cur_key.lower()
+            return
+        lock_key = getattr(toolbar, "_axis_lock_key", None)
+        if lock_key in ("x", "y") and cur_key in (None, ""):
+            event.key = lock_key
+
+    for method_name in ("press_pan", "drag_pan", "press_zoom", "drag_zoom", "release_zoom"):
+        orig = getattr(toolbar, method_name, None)
+        if callable(orig):
+            def _make_wrapper(fn: Any):
+                def _wrapped(event: Any, *args: Any, **kwargs: Any) -> Any:
+                    _inject_axis_key(event)
+                    return fn(event, *args, **kwargs)
+
+                return _wrapped
+
+            setattr(toolbar, method_name, _make_wrapper(orig))
+
+    toolbar._pypolar_axis_lock_installed = True  # type: ignore[attr-defined]
+
+
 def _install_cursor_hud_on_toolbar(toolbar: NavigationToolbar2QT) -> None:
-    """Replace Matplotlib's plain ``locLabel`` with PyPOLAR's styled cursor readout capsule."""
+    """Replace Matplotlib's plain ``locLabel`` with PyPOLAR's bottom-right canvas cursor capsule."""
     loc_label = getattr(toolbar, "locLabel", None)
     if loc_label is not None:
         for act in toolbar.actions():
@@ -167,26 +268,15 @@ def _install_cursor_hud_on_toolbar(toolbar: NavigationToolbar2QT) -> None:
                 break
         loc_label.hide()
 
-    spacer = QWidget(toolbar)
-    spacer.setSizePolicy(
-        QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
-    )
-    spacer.setStyleSheet("background: transparent;")
-    toolbar.addWidget(spacer)
-
-    hud = CursorOverlayHUD(toolbar)
-    hud_action = toolbar.addWidget(hud)
-    hud_action.setVisible(False)
-
-    right_pad = QWidget(toolbar)
-    right_pad.setFixedWidth(4)
-    right_pad.setStyleSheet("background: transparent;")
-    toolbar.addWidget(right_pad)
+    canvas = getattr(toolbar, "canvas", None)
+    hud_parent = canvas if isinstance(canvas, QWidget) else toolbar
+    hud = CursorOverlayHUD(hud_parent)
 
     def _on_message(msg: str) -> None:
         hud.set_readout(msg)
         has_content = bool(hud.raw_message)
-        hud_action.setVisible(has_content)
+        if has_content and isinstance(canvas, QWidget):
+            _position_hud_bottom_right(hud, canvas)
         hud.setVisible(has_content)
 
     orig_set_message = toolbar.set_message
@@ -197,14 +287,14 @@ def _install_cursor_hud_on_toolbar(toolbar: NavigationToolbar2QT) -> None:
 
     toolbar.set_message = _wrapped_set_message  # type: ignore[method-assign]
 
-    canvas = getattr(toolbar, "canvas", None)
     if canvas is not None and hasattr(canvas, "installEventFilter"):
-        leave_filter = _CanvasLeaveFilter(toolbar, parent=toolbar)
-        canvas.installEventFilter(leave_filter)
-        toolbar._canvas_leave_filter = leave_filter  # type: ignore[attr-defined]
+        hud_filter = _CanvasLeaveFilter(
+            toolbar, hud=hud, bottom_right=True, parent=toolbar
+        )
+        canvas.installEventFilter(hud_filter)
+        toolbar._canvas_leave_filter = hud_filter  # type: ignore[attr-defined]
 
     toolbar.cursor_hud = hud  # type: ignore[attr-defined]
-    toolbar._hud_action = hud_action  # type: ignore[attr-defined]
     toolbar._pypolar_hud_installed = True  # type: ignore[attr-defined]
 
 
@@ -371,17 +461,67 @@ class CursorOverlayHUD(QFrame):
 
 
 class _CanvasLeaveFilter(QObject):
-    """Clear the toolbar cursor readout immediately when the pointer leaves the canvas."""
+    """Clear the cursor readout on canvas leave and keep bottom-right HUDs aligned on resize."""
 
     def __init__(
-        self, toolbar: NavigationToolbar2QT, parent: Optional[QObject] = None
+        self,
+        toolbar: NavigationToolbar2QT,
+        *,
+        hud: Optional[CursorOverlayHUD] = None,
+        bottom_right: bool = False,
+        margin: int = 10,
+        parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
         self._toolbar = toolbar
+        self._hud = hud
+        self._bottom_right = bool(bottom_right)
+        self._margin = int(margin)
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
-        if event.type() == QEvent.Type.Leave:
+        ev_type = event.type()
+        if ev_type == QEvent.Type.Leave:
             self._toolbar.set_message("")
+        elif ev_type == QEvent.Type.Enter:
+            if (
+                self._toolbar.mode in (_Mode.PAN, _Mode.ZOOM)
+                and isinstance(obj, QWidget)
+                and not isinstance(
+                    QApplication.focusWidget(),
+                    (QLineEdit, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QTextEdit),
+                )
+            ):
+                obj.setFocus(Qt.FocusReason.MouseFocusReason)
+        elif ev_type == QEvent.Type.MouseButtonPress:
+            if self._toolbar.mode in (_Mode.PAN, _Mode.ZOOM) and isinstance(
+                obj, QWidget
+            ):
+                obj.setFocus(Qt.FocusReason.MouseFocusReason)
+        elif ev_type == QEvent.Type.KeyPress:
+            key = getattr(event, "key", lambda: None)()
+            if key == Qt.Key.Key_X:
+                self._toolbar._axis_lock_key = "x"  # type: ignore[attr-defined]
+            elif key == Qt.Key.Key_Y:
+                self._toolbar._axis_lock_key = "y"  # type: ignore[attr-defined]
+        elif ev_type == QEvent.Type.KeyRelease:
+            is_auto = getattr(event, "isAutoRepeat", lambda: False)()
+            if not is_auto:
+                key = getattr(event, "key", lambda: None)()
+                cur = getattr(self._toolbar, "_axis_lock_key", None)
+                if (key == Qt.Key.Key_X and cur == "x") or (
+                    key == Qt.Key.Key_Y and cur == "y"
+                ):
+                    self._toolbar._axis_lock_key = None  # type: ignore[attr-defined]
+        elif ev_type == QEvent.Type.FocusOut:
+            self._toolbar._axis_lock_key = None  # type: ignore[attr-defined]
+        elif (
+            ev_type == QEvent.Type.Resize
+            and self._bottom_right
+            and self._hud is not None
+            and isinstance(obj, QWidget)
+            and not self._hud.isHidden()
+        ):
+            _position_hud_bottom_right(self._hud, obj, margin=self._margin)
         return False
 
 
@@ -411,9 +551,13 @@ class PyPOLARToolbar(NavigationToolbar2QT):
         tab_title: str = "",
         *,
         show_toolbar_coords: bool = False,
+        embed_cursor_hud: bool = True,
     ) -> None:
         self._tab_title = tab_title
         self._show_toolbar_coords = bool(show_toolbar_coords)
+        self._embed_cursor_hud = bool(embed_cursor_hud)
+        self._external_hud: Optional[CursorOverlayHUD] = None
+        self._external_hud_canvas: Optional[QWidget] = None
         super().__init__(canvas, parent, coordinates=False)
         self.setMovable(False)
         self.setFloatable(False)
@@ -444,6 +588,16 @@ class PyPOLARToolbar(NavigationToolbar2QT):
         right_pad.setStyleSheet("background: transparent;")
         self.addWidget(right_pad)
 
+    def set_external_cursor_hud(
+        self, hud: CursorOverlayHUD, canvas: QWidget
+    ) -> None:
+        """Route cursor readouts to a bottom-right floating ``hud`` overlaid on ``canvas``."""
+        self._external_hud = hud
+        self._external_hud_canvas = canvas
+        self._embed_cursor_hud = False
+        self._hud_action.setVisible(False)
+        self.cursor_hud.hide()
+
     def reset_mode(self) -> None:
         """Deactivate active Zoom/Pan mode, releasing Matplotlib's mouse callbacks & widgetlock."""
         if self.mode == _Mode.ZOOM:
@@ -462,10 +616,19 @@ class PyPOLARToolbar(NavigationToolbar2QT):
         clean = s.replace("\n", "   ")
         self._coord_label.setText(clean)
         if not self._show_toolbar_coords:
-            self.cursor_hud.set_readout(s)
-            has_content = bool(self.cursor_hud.raw_message)
-            self._hud_action.setVisible(has_content)
-            self.cursor_hud.setVisible(has_content)
+            if self._external_hud is not None:
+                self._external_hud.set_readout(s)
+                has_content = bool(self._external_hud.raw_message)
+                if has_content and self._external_hud_canvas is not None:
+                    _position_hud_bottom_right(
+                        self._external_hud, self._external_hud_canvas
+                    )
+                self._external_hud.setVisible(has_content)
+            elif self._embed_cursor_hud:
+                self.cursor_hud.set_readout(s)
+                has_content = bool(self.cursor_hud.raw_message)
+                self._hud_action.setVisible(has_content)
+                self.cursor_hud.setVisible(has_content)
         self.cursor_message_changed.emit(clean)
 
     def _mouse_event_to_message(self, event: MouseEvent) -> str:
@@ -544,6 +707,8 @@ class PyPOLARCanvasWidget(QWidget):
         fig: Any,
         parent: Optional[QWidget] = None,
         tab_title: str = "",
+        *,
+        hud_position: str = "toolbar",
     ) -> None:
         super().__init__(parent)
         layout = QVBoxLayout(self)
@@ -559,17 +724,26 @@ class PyPOLARCanvasWidget(QWidget):
         toolbar_container.setObjectName("ToolbarContainer")
         tb_layout = QHBoxLayout(toolbar_container)
         tb_layout.setContentsMargins(0, 0, 0, 0)
+        use_bottom_right = hud_position == "bottom-right"
         self.toolbar = PyPOLARToolbar(
             self.canvas,
             parent=toolbar_container,
             tab_title=tab_title,
             show_toolbar_coords=False,
+            embed_cursor_hud=not use_bottom_right,
         )
         tb_layout.addWidget(self.toolbar)
 
-        # Expose the right-aligned toolbar cursor readout capsule and clear on canvas leave
-        self.cursor_hud = self.toolbar.cursor_hud
-        self._canvas_leave_filter = _CanvasLeaveFilter(self.toolbar, parent=self)
+        if use_bottom_right:
+            self.cursor_hud = CursorOverlayHUD(self.canvas)
+            self.toolbar.set_external_cursor_hud(self.cursor_hud, self.canvas)
+            self._canvas_leave_filter = _CanvasLeaveFilter(
+                self.toolbar, hud=self.cursor_hud, bottom_right=True, parent=self
+            )
+        else:
+            # Expose the right-aligned toolbar cursor readout capsule and clear on canvas leave
+            self.cursor_hud = self.toolbar.cursor_hud
+            self._canvas_leave_filter = _CanvasLeaveFilter(self.toolbar, parent=self)
         self.canvas.installEventFilter(self._canvas_leave_filter)
 
         layout.addWidget(toolbar_container)
