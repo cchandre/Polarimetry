@@ -1222,11 +1222,88 @@ class Polarimetry(QMainWindow):
         self.mini_logo_btn.clicked.connect(self.toggle_about_tab)
         layout.addWidget(self.mini_logo_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
 
-        # Gap matching Workflow section + Regions of interest header
-        self._mini_gap_workflow = self._make_mini_gap(content, 224)
-        layout.addWidget(self._mini_gap_workflow)
+        # Gap matching Workflow header + Polarimetry Method label
+        self._mini_gap_brand_to_method = self._make_mini_gap(content, 52)
+        layout.addWidget(self._mini_gap_brand_to_method)
 
-        # 2. Add ROI
+        # 2. Polarimetry Method
+        self.mini_method_btn = IconToolButton(
+            self.icons.get("microscope", size=18),
+            tooltip=f"Polarimetry Method: {self.method_combo.currentText()}",
+            parent=content,
+            variant="tool",
+            size=32,
+        )
+        self.mini_method_btn.setFixedSize(42, 32)
+        self.mini_method_btn.setIconSize(QSize(18, 18))
+        self.mini_method_btn.clicked.connect(self._open_mini_method_menu)
+        layout.addWidget(
+            self.mini_method_btn, alignment=Qt.AlignmentFlag.AlignHCenter
+        )
+
+        self._mini_gap_method_to_open = self._make_mini_gap(content, 28)
+        layout.addWidget(self._mini_gap_method_to_open)
+
+        # 3. Open Data
+        self.mini_open_btn = IconToolButton(
+            self.icons.get("folder_open", size=18),
+            tooltip="Open Data — File, Folder, or Figure",
+            parent=content,
+            variant="tool",
+            size=32,
+        )
+        self.mini_open_btn.setFixedSize(42, 32)
+        self.mini_open_btn.setIconSize(QSize(18, 18))
+        self.mini_open_btn.clicked.connect(self._open_mini_data_menu)
+        layout.addWidget(
+            self.mini_open_btn, alignment=Qt.AlignmentFlag.AlignHCenter
+        )
+
+        self._mini_gap_open_to_mode = self._make_mini_gap(content, 28)
+        layout.addWidget(self._mini_gap_open_to_mode)
+
+        # 4. Analysis Mode
+        self.mini_mode_btn = IconToolButton(
+            self.icons.get("threshold", size=18),
+            tooltip=f"Analysis Mode: {self.option_combo.currentText()}",
+            parent=content,
+            variant="tool",
+            size=32,
+        )
+        self.mini_mode_btn.setFixedSize(42, 32)
+        self.mini_mode_btn.setIconSize(QSize(18, 18))
+        self.mini_mode_btn.setEnabled(self.option_combo.isEnabled())
+        self.mini_mode_btn.clicked.connect(self._open_mini_mode_menu)
+        layout.addWidget(
+            self.mini_mode_btn, alignment=Qt.AlignmentFlag.AlignHCenter
+        )
+
+        self.method_combo.currentTextChanged.connect(
+            lambda _text="": self._sync_mini_workflow_buttons()
+        )
+        self.option_combo.currentTextChanged.connect(
+            lambda _text="": self._sync_mini_workflow_buttons()
+        )
+
+        class _OptionComboSyncFilter(QObject):
+            def __init__(self, owner: "Polarimetry") -> None:
+                super().__init__(owner)
+                self._owner = owner
+
+            def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+                if event.type() == QEvent.Type.EnabledChange:
+                    self._owner._sync_mini_workflow_buttons()
+                return False
+
+        self._option_combo_sync_filter = _OptionComboSyncFilter(self)
+        self.option_combo.installEventFilter(self._option_combo_sync_filter)
+        self._sync_mini_workflow_buttons()
+
+        # Gap matching Regions of interest header
+        self._mini_gap_mode_to_roi = self._make_mini_gap(content, 36)
+        layout.addWidget(self._mini_gap_mode_to_roi)
+
+        # 5. Add ROI
         self.mini_add_roi_btn = IconToolButton(
             self.icons.get("roi", size=18, active_color=TEXT_ON_ACCENT),
             tooltip=self.add_roi_button.toolTip(),
@@ -1338,6 +1415,9 @@ class Polarimetry(QMainWindow):
             sb_layout.activate()
 
         brand = self._sidebar_brand_btn
+        method_cmb = self.method_combo
+        open_cmb = self.open_combo
+        mode_cmb = self.option_combo
         roi_split = self._sidebar_roi_split
         roi_mgr = self._sidebar_roi_mgr_btn
         crop_mgr = self._sidebar_crop_mgr_btn
@@ -1351,6 +1431,9 @@ class Polarimetry(QMainWindow):
             return max(24, h or fallback)
 
         brand_h = _h(brand, 36)
+        method_h = _h(method_cmb, 32)
+        open_h = _h(open_cmb, 32)
+        mode_h = _h(mode_cmb, 32)
         roi_h = _h(roi_split, 32)
         roi_mgr_h = _h(roi_mgr, 32)
         crop_h = _h(crop_mgr, 32)
@@ -1358,6 +1441,9 @@ class Polarimetry(QMainWindow):
         close_h = _h(close_figs, roi_mgr_h)
 
         self.mini_logo_btn.setFixedSize(44, brand_h)
+        self.mini_method_btn.setFixedSize(42, method_h)
+        self.mini_open_btn.setFixedSize(42, open_h)
+        self.mini_mode_btn.setFixedSize(42, mode_h)
         self.mini_add_roi_btn.setFixedSize(42, roi_h)
         self.mini_roi_mgr_btn.setFixedSize(42, roi_mgr_h)
         self.mini_crop_mgr_btn.setFixedSize(42, crop_h)
@@ -1366,15 +1452,106 @@ class Polarimetry(QMainWindow):
 
         # Only override spacer heights when full sidebar has been laid out with real y coords
         if roi_split.y() > brand.y() + brand_h:
-            gap1 = max(0, roi_split.y() - (brand.y() + brand_h))
+            gap_brand_method = max(0, method_cmb.y() - (brand.y() + brand_h))
+            gap_method_open = max(0, open_cmb.y() - (method_cmb.y() + method_h))
+            gap_open_mode = max(0, mode_cmb.y() - (open_cmb.y() + open_h))
+            gap_mode_roi = max(0, roi_split.y() - (mode_cmb.y() + mode_h))
             gap_rois = max(0, roi_mgr.y() - (roi_split.y() + roi_h))
             gap2 = max(0, crop_mgr.y() - (roi_mgr.y() + roi_mgr_h))
             gap_actions = max(0, close_figs.y() - (analysis.y() + analysis_h))
 
-            self._mini_gap_workflow.setFixedHeight(gap1)
+            self._mini_gap_brand_to_method.setFixedHeight(gap_brand_method)
+            self._mini_gap_method_to_open.setFixedHeight(gap_method_open)
+            self._mini_gap_open_to_mode.setFixedHeight(gap_open_mode)
+            self._mini_gap_mode_to_roi.setFixedHeight(gap_mode_roi)
             self._mini_gap_between_rois.setFixedHeight(gap_rois)
             self._mini_gap_figures.setFixedHeight(gap2)
             self._mini_gap_between_actions.setFixedHeight(gap_actions)
+
+    def _sync_mini_workflow_buttons(self) -> None:
+        """Keep compact mini-sidebar workflow icons, tooltips, and enabled states synced."""
+        if hasattr(self, "mini_method_btn"):
+            cur_method = self.method_combo.currentText()
+            self.mini_method_btn.setToolTip(
+                f"Polarimetry Method: {cur_method}\n(Click to switch method)"
+            )
+        if hasattr(self, "mini_mode_btn"):
+            cur_mode = self.option_combo.currentText()
+            icon_map = {
+                "Thresholding": "threshold",
+                "Mask": "mask",
+                "ROI": "roi",
+            }
+            stem = icon_map.get(cur_mode, "threshold")
+            self.mini_mode_btn.setIcon(self.icons.get(stem, size=18))
+            self.mini_mode_btn.setEnabled(self.option_combo.isEnabled())
+            self.mini_mode_btn.setToolTip(
+                f"Analysis Mode: {cur_mode}\n(Click to switch mode)"
+            )
+
+    def _open_mini_method_menu(self) -> None:
+        menu = QMenu(self.mini_method_btn)
+        microscope_icon = self.icons.get("microscope", size=16)
+        current = self.method_combo.currentText()
+        for method_name in POLARIMETRY_METHODS:
+            act = menu.addAction(microscope_icon, method_name)
+            act.setCheckable(True)
+            act.setChecked(method_name == current)
+            act.triggered.connect(
+                lambda _c=False, m=method_name: self.method_combo.setCurrentText(m)
+            )
+        menu.exec(
+            self.mini_method_btn.mapToGlobal(
+                QPoint(self.mini_method_btn.width() + 4, 0)
+            )
+        )
+
+    def _open_mini_data_menu(self) -> None:
+        menu = QMenu(self.mini_open_btn)
+        items = (
+            (0, "photo_fill", "Open File..."),
+            (1, "folder_open", "Open Folder..."),
+            (2, "imagesmode", "Open Figure..."),
+        )
+        for idx, stem, label in items:
+            act = menu.addAction(self.icons.get(stem, size=16), label)
+
+            def _trigger(_c: bool = False, i: int = idx) -> None:
+                self.open_combo.setCurrentIndex(i)
+                self._on_open_combo_activated(i)
+
+            act.triggered.connect(_trigger)
+        menu.exec(
+            self.mini_open_btn.mapToGlobal(
+                QPoint(self.mini_open_btn.width() + 4, 0)
+            )
+        )
+
+    def _open_mini_mode_menu(self) -> None:
+        if not self.option_combo.isEnabled():
+            return
+        menu = QMenu(self.mini_mode_btn)
+        current = self.option_combo.currentText()
+        items = (
+            (0, "threshold", "Thresholding"),
+            (1, "mask", "Mask"),
+            (2, "roi", "ROI"),
+        )
+        for idx, stem, label in items:
+            act = menu.addAction(self.icons.get(stem, size=16), label)
+            act.setCheckable(True)
+            act.setChecked(label == current)
+
+            def _trigger(_c: bool = False, i: int = idx) -> None:
+                self.option_combo.setCurrentIndex(i)
+                self._on_option_activated(i)
+
+            act.triggered.connect(_trigger)
+        menu.exec(
+            self.mini_mode_btn.mapToGlobal(
+                QPoint(self.mini_mode_btn.width() + 4, 0)
+            )
+        )
 
     def _sync_mini_add_roi_state(self, checked: bool) -> None:
         if hasattr(self, "mini_add_roi_btn"):
@@ -2328,9 +2505,24 @@ class Polarimetry(QMainWindow):
             pick_btn, alignment=Qt.AlignmentFlag.AlignHCenter
         )
 
+        removal_status_row = QHBoxLayout()
+        removal_status_row.setContentsMargins(0, 0, 0, 0)
+        removal_status_row.setSpacing(8)
         self.intensity_removal_label = QLabel("Removed intensity value = 0")
         self.intensity_removal_label.setObjectName("MutedLabel")
-        rem_card.body_layout.addWidget(self.intensity_removal_label)
+        removal_status_row.addWidget(self.intensity_removal_label, stretch=1)
+
+        self.reset_intensity_removal_btn = IconToolButton(
+            self.icons.get("reset", size=18),
+            tooltip="Reset removed intensity value to 0",
+            size=32,
+        )
+        self.reset_intensity_removal_btn.setIconSize(QSize(18, 18))
+        self.reset_intensity_removal_btn.clicked.connect(
+            self.reset_intensity_removal_callback
+        )
+        removal_status_row.addWidget(self.reset_intensity_removal_btn)
+        rem_card.body_layout.addLayout(removal_status_row)
         rem_card.body_layout.addStretch(1)
         grid.addWidget(rem_card, 2, 1)
 
@@ -3636,6 +3828,12 @@ class Polarimetry(QMainWindow):
         self.noise_h_spin.setValue(3)
         self.removed_intensity = 0.0
         self.intensity_removal_label.setText("Removed intensity value = 0")
+
+    def reset_intensity_removal_callback(self) -> None:
+        """Recover the state before background intensity removal (value = 0)."""
+        self.removed_intensity = 0.0
+        self.intensity_removal_label.setText("Removed intensity value = 0")
+        self._update_status_bar("Background intensity removal reset to 0")
 
     def initialize(self) -> None:
         self.initialize_slider()

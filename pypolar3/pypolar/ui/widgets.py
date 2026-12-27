@@ -1330,6 +1330,7 @@ class ActionPromptDialog(QDialog):
         layout.addLayout(btn_row)
         if any_icon:
             apply_uniform_icon_spacing(self)
+        install_close_shortcut(self)
 
     def _choose(self, label: str) -> None:
         self.selected_label = label

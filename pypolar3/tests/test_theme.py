@@ -324,6 +324,9 @@ class TestTheme(unittest.TestCase):
 
             full_ys = (
                 win._sidebar_brand_btn.y(),
+                win.method_combo.y(),
+                win.open_combo.y(),
+                win.option_combo.y(),
                 win._sidebar_roi_split.y(),
                 win._sidebar_roi_mgr_btn.y(),
                 win._sidebar_crop_mgr_btn.y(),
@@ -331,7 +334,7 @@ class TestTheme(unittest.TestCase):
                 win._sidebar_close_figs_btn.y(),
             )
 
-            # Click wedge to collapse left panel -> shows compact 6-icon mini rail aligned with full mode
+            # Click wedge to collapse left panel -> shows compact 9-icon mini rail aligned with full mode
             win.sidebar_toggle_btn.click()
             app.processEvents()
             self.assertTrue(win.sidebar.isHidden())
@@ -341,6 +344,9 @@ class TestTheme(unittest.TestCase):
             self.assertIn("Show left panel", win.sidebar_toggle_btn.toolTip())
             mini_btns = (
                 win.mini_logo_btn,
+                win.mini_method_btn,
+                win.mini_open_btn,
+                win.mini_mode_btn,
                 win.mini_add_roi_btn,
                 win.mini_roi_mgr_btn,
                 win.mini_crop_mgr_btn,
@@ -354,12 +360,68 @@ class TestTheme(unittest.TestCase):
                     2,
                     f"Mini sidebar button y={mini_btn.y()} did not align with full y={expected_y}",
                 )
-            # Run Analysis and Close Figures match ROI Manager button size in compact mode
+            # All compact action/workflow icon buttons share uniform size & sync state
             ref_size = win.mini_roi_mgr_btn.size()
-            self.assertEqual(win.mini_add_roi_btn.size(), ref_size)
-            self.assertEqual(win.mini_crop_mgr_btn.size(), ref_size)
-            self.assertEqual(win.mini_analysis_btn.size(), ref_size)
-            self.assertEqual(win.mini_close_figs_btn.size(), ref_size)
+            for mb in (
+                win.mini_method_btn,
+                win.mini_open_btn,
+                win.mini_mode_btn,
+                win.mini_add_roi_btn,
+                win.mini_crop_mgr_btn,
+                win.mini_analysis_btn,
+                win.mini_close_figs_btn,
+            ):
+                self.assertEqual(mb.size(), ref_size)
+            self.assertFalse(win.mini_mode_btn.isEnabled())
+            win.option_combo.setEnabled(True)
+            app.processEvents()
+            self.assertTrue(win.mini_mode_btn.isEnabled())
+            win.option_combo.setEnabled(False)
+            app.processEvents()
+            self.assertFalse(win.mini_mode_btn.isEnabled())
+
+            # Background Intensity Removal reset button restores removed_intensity to 0
+            win.removed_intensity = 42.0
+            win.intensity_removal_label.setText("Removed intensity value = 42")
+            self.assertFalse(win.reset_intensity_removal_btn.icon().isNull())
+            win.reset_intensity_removal_btn.click()
+            app.processEvents()
+            self.assertEqual(win.removed_intensity, 0.0)
+            self.assertEqual(
+                win.intensity_removal_label.text(), "Removed intensity value = 0"
+            )
+
+            # Cmd+W / Ctrl+W closes ActionPromptDialog (Edge Detection & Export Mask query windows)
+            from PySide6.QtCore import QEvent as _QEv, Qt as _Qt
+            from PySide6.QtGui import QKeyEvent as _QKE
+            from pypolar.ui.widgets import ActionPromptDialog
+
+            for title, labels in (
+                ("Edge Detection", ("Download Mask", "Compute from Threshold", "Cancel")),
+                ("Export Mask", ("ROI", "Intensity", "ROI \u00D7 Intensity", "Cancel")),
+            ):
+                pdlg = ActionPromptDialog(
+                    message=f"Test {title}",
+                    button_labels=labels,
+                    parent=win,
+                    title=title,
+                    modal=False,
+                )
+                pdlg.show()
+                app.processEvents()
+                self.assertTrue(pdlg.isVisible())
+                QApplication.sendEvent(
+                    pdlg,
+                    _QKE(
+                        _QEv.Type.KeyPress,
+                        _Qt.Key.Key_W,
+                        _Qt.KeyboardModifier.ControlModifier,
+                        "w",
+                    ),
+                )
+                app.processEvents()
+                self.assertFalse(pdlg.isVisible())
+                self.assertIsNone(pdlg.selected_label)
 
             # While analysis is running in compact mode, mini Run Analysis keeps the exact same size
             win._set_analysis_running_ui(True, total=2)

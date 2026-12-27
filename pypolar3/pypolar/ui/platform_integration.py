@@ -804,9 +804,12 @@ def show_about_dialog(parent: Any) -> None:
     from PySide6.QtGui import QPixmap
     from PySide6.QtWidgets import QDialog, QLabel, QPushButton, QVBoxLayout
 
+    from pypolar.ui.widgets import install_close_shortcut
+
     dlg = QDialog(parent)
     dlg.setWindowTitle("About PyPOLAR")
     dlg.setFixedSize(340, 360)
+    install_close_shortcut(dlg)
 
     layout = QVBoxLayout(dlg)
     layout.setContentsMargins(24, 20, 24, 18)
