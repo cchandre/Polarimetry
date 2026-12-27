@@ -1,4 +1,4 @@
-# <img src="https://raw.githubusercontent.com/cchandre/Polarimetry/master/pypolar3/pypolar/icons/blur_circular_orange.png" alt="PyPOLAR Icon" valign="middle" width="50"/> [PyPOLAR](https://www.fresnel.fr/polarimetry)
+<a href="https://www.fresnel.fr/polarimetry"><img src="https://raw.githubusercontent.com/cchandre/Polarimetry/master/pypolar3/pypolar/icons/pypolar_title_orange.png" alt="PyPOLAR" height="50"/></a>
 
 ![Version](https://img.shields.io/badge/version-v3.0.0-orange)
 ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-blue)
