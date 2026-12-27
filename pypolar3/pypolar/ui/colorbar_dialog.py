@@ -51,6 +51,7 @@ from pypolar.ui.widgets import (
     IconRegistry,
     ToggleSwitch,
     apply_uniform_icon_spacing,
+    install_close_shortcut,
 )
 
 
@@ -95,6 +96,7 @@ class ColorbarFigureWindow(QDialog):
         self.setWindowTitle(
             f"PyPOLAR Colorbar \u2014 {spec.variable} ({spec.colorbar_type})"
         )
+        install_close_shortcut(self)
         self.setWindowFlag(Qt.WindowType.Window, True)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.resize(620, 520)
@@ -184,6 +186,7 @@ class ColorbarDialog(QDialog):
         self._preview_timer.timeout.connect(self.refresh_preview)
 
         self.setWindowTitle("PyPOLAR Colorbar Generator")
+        install_close_shortcut(self)
         self.setWindowFlag(Qt.WindowType.Window, True)
         self.setMinimumWidth(620)
         self.setMinimumHeight(380)
@@ -743,7 +746,7 @@ class ColorbarDialog(QDialog):
         self._last_theme_default_color = new_default
 
         self.refresh_preview()
-        bg = get_palette().plot_bg
+        bg = get_palette().figure_bg
         for win in list(self._open_windows):
             try:
                 win.figure.set_facecolor(bg)
@@ -758,7 +761,7 @@ class ColorbarDialog(QDialog):
         """Build the colorbar figure and display it in a new figure window."""
         try:
             spec = self.current_spec()
-            fig = build_colorbar_figure(spec, preview_bg=get_palette().plot_bg)
+            fig = build_colorbar_figure(spec, preview_bg=get_palette().figure_bg)
         except Exception as exc:
             QMessageBox.warning(
                 self,

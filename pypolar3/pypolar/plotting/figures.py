@@ -458,7 +458,7 @@ def build_sticks_collection(
 def apply_matplotlib_theme(theme_mode: Optional[str] = None) -> None:
     """Update Matplotlib ``rcParams`` defaults to match PyPOLAR's active Dark/Light theme."""
     p = get_palette(theme_mode)
-    bg = p.plot_bg
+    bg = p.figure_bg
     fg = p.text_primary
     plt.rcParams["figure.facecolor"] = bg
     plt.rcParams["axes.facecolor"] = bg
@@ -478,7 +478,7 @@ def apply_figure_theme(
 ) -> None:
     """Apply PyPOLAR's Dark or Light palette to ``fig`` and all of its axes."""
     p = get_palette(theme_mode)
-    bg = p.plot_bg
+    bg = p.figure_bg
     fg = p.text_primary
     fg_muted = p.text_secondary
     border = p.border_color
@@ -541,7 +541,7 @@ def apply_figure_theme(
 def _new_figure_and_axes(
     figsize: Tuple[float, float], *, docked: bool
 ) -> Tuple[Any, Any]:
-    bg = get_palette().plot_bg
+    bg = get_palette().figure_bg
     if docked:
         fig = Figure(figsize=figsize, facecolor=bg)
         ax = fig.add_subplot(111)

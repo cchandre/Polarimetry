@@ -40,7 +40,12 @@ from PySide6.QtWidgets import (
 from pypolar.core.analysis import format_summary_tsv
 from pypolar.plotting.toolbar import PyPOLARCanvasWidget
 from pypolar.ui.platform_integration import format_shortcut
-from pypolar.ui.widgets import IconRegistry, IconToolButton, prompt_action
+from pypolar.ui.widgets import (
+    IconRegistry,
+    IconToolButton,
+    install_close_shortcut,
+    prompt_action,
+)
 
 
 def _is_numeric_cell(val: Any) -> bool:
@@ -351,6 +356,7 @@ class UndockedFigureWindow(QMainWindow):
         self.redock_btn: Optional[QPushButton] = None
 
         self.setWindowTitle(title)
+        install_close_shortcut(self)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         canvas_widget.setParent(self)
         self.setCentralWidget(canvas_widget)

@@ -21,7 +21,12 @@ from PySide6.QtWidgets import (
 
 from pypolar.plotting.figures import PixelModulationData
 from pypolar.theme import get_palette
-from pypolar.ui.widgets import IconRegistry, ToggleSwitch, apply_uniform_icon_spacing
+from pypolar.ui.widgets import (
+    IconRegistry,
+    ToggleSwitch,
+    apply_uniform_icon_spacing,
+    install_close_shortcut,
+)
 
 _ALPHA_XLABEL = r"Polarization angle $\alpha$ ($^\circ$)"
 
@@ -45,6 +50,7 @@ class LiveFitInspectorDialog(QDialog):
         self._last_pixel: Optional[Tuple[int, int]] = None
 
         self.setWindowTitle("PyPOLAR Live Fit Inspector")
+        install_close_shortcut(self)
         self.setWindowFlag(Qt.WindowType.Window, True)
         self.setModal(False)
         self.setWindowModality(Qt.WindowModality.NonModal)
@@ -182,7 +188,7 @@ class LiveFitInspectorDialog(QDialog):
         p = get_palette()
         self.figure.set_facecolor(p.bg_card)
         for ax in (self._ax_signal, self._ax_resid):
-            ax.set_facecolor(p.plot_bg)
+            ax.set_facecolor(p.figure_bg)
             ax.tick_params(colors=p.text_secondary, labelsize=9.5)
             ax.xaxis.label.set_color(p.text_primary)
             ax.yaxis.label.set_color(p.text_primary)

@@ -50,15 +50,38 @@ class TestTheme(unittest.TestCase):
         self.assertIn('"Inter"', qss)
 
     def test_build_stylesheet_light_theme_mode(self) -> None:
+        from PIL import Image
+        from pypolar.config import ICONS_DIR
+        from pypolar.theme import DARK_PALETTE
+
         qss = build_stylesheet(theme_mode="light")
         self.assertIn(LIGHT_PALETTE.bg_window, qss)
         self.assertIn(LIGHT_PALETTE.bg_card, qss)
+        self.assertEqual(DARK_PALETTE.orange, ("#FF7F4F", "#FF9870"))
+        self.assertEqual(LIGHT_PALETTE.orange, DARK_PALETTE.orange)
         self.assertIn(LIGHT_PALETTE.orange[0], qss)
         self.assertIn("spin_down_orange.png", qss)
         self.assertIn("check_light.png", qss)
         self.assertEqual(normalize_theme_mode("LIGHT"), "light")
         self.assertEqual(normalize_theme_mode("unknown"), "dark")
         self.assertEqual(get_palette("light"), LIGHT_PALETTE)
+
+        # Verify pre-tinted orange icon assets use exact PyPOLAR orange (#FF7F4F / #FF9870)
+        for fname, expected_rgb in (
+            ("spin_up_orange.png", (255, 127, 79)),
+            ("spin_down_orange.png", (255, 127, 79)),
+            ("spin_up_orange_hover.png", (255, 152, 112)),
+            ("spin_down_orange_hover.png", (255, 152, 112)),
+            ("blur_circular_orange.png", (255, 127, 79)),
+        ):
+            with Image.open(ICONS_DIR / fname) as im:
+                rgba = im.convert("RGBA")
+                opaque = [(r, g, b) for r, g, b, a in rgba.getdata() if a > 200]
+                self.assertTrue(opaque, f"{fname} has no opaque pixels")
+                self.assertTrue(
+                    all(rgb == expected_rgb for rgb in opaque),
+                    f"{fname} pixels did not match {expected_rgb}",
+                )
 
     def test_build_stylesheet_caps_slider_and_spinbox_sizes(self) -> None:
         qss = build_stylesheet()
@@ -82,15 +105,17 @@ class TestTheme(unittest.TestCase):
 
         apply_matplotlib_theme("dark")
         apply_figure_theme(fig, "dark")
-        self.assertEqual(to_hex(fig.get_facecolor()), DARK_PALETTE.plot_bg.lower())
-        self.assertEqual(to_hex(ax.get_facecolor()), DARK_PALETTE.plot_bg.lower())
+        self.assertEqual(to_hex(fig.get_facecolor()), DARK_PALETTE.figure_bg.lower())
+        self.assertEqual(to_hex(ax.get_facecolor()), DARK_PALETTE.figure_bg.lower())
         self.assertEqual(to_hex(ax.title.get_color()), DARK_PALETTE.text_primary.lower())
 
         apply_matplotlib_theme("light")
         apply_figure_theme(fig, "light")
-        self.assertEqual(to_hex(fig.get_facecolor()), LIGHT_PALETTE.plot_bg.lower())
-        self.assertEqual(to_hex(ax.get_facecolor()), LIGHT_PALETTE.plot_bg.lower())
+        self.assertEqual(LIGHT_PALETTE.figure_bg.lower(), "#ffffff")
+        self.assertEqual(to_hex(fig.get_facecolor()), "#ffffff")
+        self.assertEqual(to_hex(ax.get_facecolor()), "#ffffff")
         self.assertEqual(to_hex(ax.title.get_color()), LIGHT_PALETTE.text_primary.lower())
+        self.assertNotEqual(LIGHT_PALETTE.plot_bg.lower(), "#ffffff")
 
         # Restore dark defaults for subsequent tests
         apply_matplotlib_theme("dark")
@@ -1003,6 +1028,21 @@ class TestTheme(unittest.TestCase):
                     )
                     self.assertLessEqual(abs(left_margin - right_margin), 2)
                     self.assertLessEqual(crop_dlg.width(), 560)
+                    # Cmd+W (macOS) / Ctrl+W (Windows & Linux) closes Crop Manager
+                    from PySide6.QtGui import QKeyEvent as _CropKeyEv
+
+                    self.assertTrue(hasattr(crop_dlg, "_pypolar_close_shortcut"))
+                    QApplication.sendEvent(
+                        crop_dlg,
+                        _CropKeyEv(
+                            QEvent.Type.KeyPress,
+                            Qt.Key.Key_W,
+                            Qt.KeyboardModifier.ControlModifier,
+                            "w",
+                        ),
+                    )
+                    app.processEvents()
+                    self.assertFalse(crop_dlg.isVisible())
                 finally:
                     crop_dlg.close()
 
@@ -1014,6 +1054,21 @@ class TestTheme(unittest.TestCase):
                 self.assertEqual(len(rois_sample), 1)
                 self.assertEqual(rois_sample[0]["label 1"], "B")
                 self.assertEqual(rois_sample[0]["indx"], 1)
+                # Cmd+W (macOS) / Ctrl+W (Windows & Linux) closes ROI Manager
+                from PySide6.QtGui import QKeyEvent as _RoiKeyEv
+
+                self.assertTrue(hasattr(roi_mgr, "_pypolar_close_shortcut"))
+                QApplication.sendEvent(
+                    roi_mgr,
+                    _RoiKeyEv(
+                        QEvent.Type.KeyPress,
+                        Qt.Key.Key_W,
+                        Qt.KeyboardModifier.ControlModifier,
+                        "w",
+                    ),
+                )
+                app.processEvents()
+                self.assertFalse(roi_mgr.isVisible())
             finally:
                 roi_mgr.close()
 
@@ -1324,6 +1379,44 @@ class TestTheme(unittest.TestCase):
                 )
                 self.assertGreaterEqual(thr_hbar.value(), 40)
                 self.assertFalse(thr_hbar.isVisible())
+
+                # Intensity & Thresholding/Mask bottom sliders scale smoothly with main window width
+                # and Intensity tab also hides its horizontal scrollbar
+                self.assertEqual(
+                    win._intensity_bar_strip.horizontalScrollBarPolicy(),
+                    Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
+                )
+                self.assertFalse(win._intensity_bar_strip.horizontalScrollBar().isVisible())
+                narrow_stack_w = win.stack_slider.width()
+                narrow_ilow_w = win.ilow_slider.width()
+                narrow_trans_w = win.transparency_slider.width()
+                win.resize(1120, 760)
+                app.processEvents()
+                med_stack_w = win.stack_slider.width()
+                med_ilow_w = win.ilow_slider.width()
+                med_trans_w = win.transparency_slider.width()
+                win.resize(1480, 760)
+                app.processEvents()
+                wide_stack_w = win.stack_slider.width()
+                wide_ilow_w = win.ilow_slider.width()
+                wide_trans_w = win.transparency_slider.width()
+                self.assertLess(narrow_stack_w, med_stack_w)
+                self.assertLess(med_stack_w, wide_stack_w)
+                self.assertLess(narrow_ilow_w, med_ilow_w)
+                self.assertLess(med_ilow_w, wide_ilow_w)
+                self.assertLess(narrow_trans_w, med_trans_w)
+                self.assertLess(med_trans_w, wide_trans_w)
+                # Collapsing left sidebar at medium width widens the sliders automatically
+                win.resize(900, 700)
+                app.processEvents()
+                open_stack_w = win.stack_slider.width()
+                open_ilow_w = win.ilow_slider.width()
+                win.toggle_sidebar(False)
+                app.processEvents()
+                self.assertGreater(win.stack_slider.width(), open_stack_w)
+                self.assertGreater(win.ilow_slider.width(), open_ilow_w)
+                win.toggle_sidebar(True)
+                app.processEvents()
             finally:
                 win.resize(prev_win_sz)
                 app.processEvents()

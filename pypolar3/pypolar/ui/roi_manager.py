@@ -38,7 +38,12 @@ from pypolar.ui.roi_dialogs import (
     SpecifyROIDialog,
     TranslateROIDialog,
 )
-from pypolar.ui.widgets import IconRegistry, apply_uniform_icon_spacing, prompt_action
+from pypolar.ui.widgets import (
+    IconRegistry,
+    apply_uniform_icon_spacing,
+    install_close_shortcut,
+    prompt_action,
+)
 
 
 class ROIManager(QDialog):
@@ -76,6 +81,7 @@ class ROIManager(QDialog):
         super().__init__(parent)
         self.setWindowTitle("PyPOLAR ROI Manager")
         self.resize(740, 380)
+        install_close_shortcut(self)
 
         self._rois: List[Dict[str, Any]] = rois
         self._icons = icons

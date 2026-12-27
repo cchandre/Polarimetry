@@ -323,7 +323,7 @@ def _build_html() -> str:
   }}
   .badge .k {{ background: #4C566A; color: #FFF; padding: 4px 7px; }}
   .badge .v-blue {{ background: #1E75C9; color: #FFF; padding: 4px 7px; }}
-  .badge .v-orange {{ background: #E86B3A; color: #FFF; padding: 4px 7px; }}
+  .badge .v-orange {{ background: #FF7F4F; color: #FFF; padding: 4px 7px; }}
   .badge .v-gray {{ background: #6C757D; color: #FFF; padding: 4px 7px; }}
   .badge .v-green {{ background: #2E8B57; color: #FFF; padding: 4px 7px; }}
   .version-line {{
@@ -531,6 +531,7 @@ def _build_html() -> str:
   <tr><td><code>Ctrl+Z</code> / <code>Ctrl+Shift+Z</code></td><td>Undo / Redo ROI modification</td></tr>
   <tr><td><code>Ctrl+B</code></td><td>Show / Hide Left Panel (compact icon mode)</td></tr>
   <tr><td><code>Ctrl+Shift+T</code></td><td>Toggle Dark / Light theme</td></tr>
+  <tr><td><code>Ctrl+W</code></td><td>Close active manager / dialog window</td></tr>
   <tr><td><code>Ctrl+Shift+W</code> / <code>Ctrl+Q</code></td><td>Close All Figures / Quit PyPOLAR</td></tr>
   <tr><td><code>←</code> / <code>→</code></td><td>Step backward / forward through stack polarization slices</td></tr>
   <tr><td><code>Backspace</code> / <code>Delete</code></td><td>Undo last polygon vertex while drawing an ROI</td></tr>

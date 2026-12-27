@@ -122,6 +122,7 @@ Use the **Open Data** menu in the left sidebar, the **File** menu, or **drag and
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo ROI modification |
 | `Ctrl+B` | Show / Hide Left Panel (compact icon mode) |
 | `Ctrl+Shift+T` | Toggle Dark / Light theme |
+| `Ctrl+W` | Close active manager / dialog window |
 | `Ctrl+Shift+W` | Close All Figures |
 | `←` / `→` | Step backward / forward through stack slices |
 | `Backspace` / `Delete` | Undo last polygon vertex while drawing an ROI |

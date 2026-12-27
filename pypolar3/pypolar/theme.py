@@ -36,6 +36,7 @@ class ThemePalette:
     spin_btn_hover: str
     table_row_hover: str
     plot_bg: str
+    figure_bg: str
 
 
 DARK_PALETTE = ThemePalette(
@@ -58,6 +59,7 @@ DARK_PALETTE = ThemePalette(
     spin_btn_hover="#3E4554",
     table_row_hover="#2D333F",
     plot_bg="#1B1E23",
+    figure_bg="#1B1E23",
 )
 
 LIGHT_PALETTE = ThemePalette(
@@ -72,7 +74,7 @@ LIGHT_PALETTE = ThemePalette(
     text_secondary="#5A6475",
     text_disabled="#9DA6B6",
     text_on_accent="#FFFFFF",
-    orange=("#E8662E", "#F47D48"),
+    orange=("#FF7F4F", "#FF9870"),
     green=("#2F855A", "#389A69"),
     red=("#C0463B", "#D6564A"),
     blue=("#2563EB", "#3B82F6"),
@@ -80,6 +82,7 @@ LIGHT_PALETTE = ThemePalette(
     spin_btn_hover="#DCE3EE",
     table_row_hover="#EEF3FA",
     plot_bg="#C6D0DC",
+    figure_bg="#FFFFFF",
 )
 
 VALID_THEME_MODES: Tuple[str, ...] = ("dark", "light")
@@ -1131,6 +1134,9 @@ QSlider {{
 QSlider:horizontal {{
     max-width: 220px;
     max-height: 24px;
+}}
+QSlider[responsive="true"]:horizontal {{
+    max-width: 400px;
 }}
 QSlider:vertical {{
     max-width: 24px;

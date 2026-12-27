@@ -7,6 +7,8 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 
 from PySide6.QtCore import (
     QEasingCurve,
+    QEvent,
+    QObject,
     QPoint,
     QPointF,
     QRect,
@@ -1111,6 +1113,50 @@ def _resolve_icon_registry(parent: Optional[QWidget] = None) -> IconRegistry:
     if _SHARED_ICON_REGISTRY is None:
         _SHARED_ICON_REGISTRY = IconRegistry()
     return _SHARED_ICON_REGISTRY
+
+
+class _CloseWindowKeyFilter(QObject):
+    """Close ``window`` on ``Cmd+W`` (macOS) / ``Ctrl+W`` (Windows & Linux) key presses."""
+
+    def __init__(self, window: QWidget) -> None:
+        super().__init__(window)
+        self._window = window
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.KeyPress:
+            key = getattr(event, "key", lambda: None)()
+            mods = getattr(event, "modifiers", lambda: Qt.KeyboardModifier.NoModifier)()
+            if (
+                key == Qt.Key.Key_W
+                and bool(mods & Qt.KeyboardModifier.ControlModifier)
+                and not bool(
+                    mods
+                    & (
+                        Qt.KeyboardModifier.ShiftModifier
+                        | Qt.KeyboardModifier.AltModifier
+                        | Qt.KeyboardModifier.MetaModifier
+                    )
+                )
+            ):
+                if self._window.isVisible():
+                    self._window.close()
+                event.accept()
+                return True
+        return False
+
+
+def install_close_shortcut(window: QWidget) -> Any:
+    """Bind ``Cmd+W`` (macOS) / ``Ctrl+W`` (Windows & Linux) to close ``window``."""
+    from PySide6.QtGui import QKeySequence, QShortcut
+
+    shortcut = QShortcut(QKeySequence("Ctrl+W"), window)
+    shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+    shortcut.activated.connect(window.close)
+    key_filter = _CloseWindowKeyFilter(window)
+    window.installEventFilter(key_filter)
+    window._pypolar_close_shortcut = shortcut  # type: ignore[attr-defined]
+    window._pypolar_close_key_filter = key_filter  # type: ignore[attr-defined]
+    return shortcut
 
 
 class ActionPromptDialog(QDialog):

@@ -1513,7 +1513,7 @@ class Polarimetry(QMainWindow):
         bar_outer.setContentsMargins(16, 10, 16, 10)
         bar_outer.setSpacing(0)
 
-        bar_strip = _HScrollStrip(bar)
+        bar_strip = _HScrollStrip(bar, show_scrollbar=False)
         self._intensity_bar_strip = bar_strip
         bar_row_widget = QWidget(bar_strip)
         bar_row_widget.setObjectName("ControlBarScrollContent")
@@ -1535,10 +1535,12 @@ class Polarimetry(QMainWindow):
         bar_layout.addWidget(stack_lbl)
 
         self.stack_slider = QSlider(Qt.Orientation.Horizontal, bar_row_widget)
+        self.stack_slider.setProperty("responsive", True)
         self.stack_slider.setRange(0, 18)
         self.stack_slider.setValue(0)
-        self.stack_slider.setFixedSize(180, 24)
-        self.stack_slider.setMaximumSize(180, 24)
+        self.stack_slider.setFixedHeight(24)
+        self.stack_slider.setMinimumWidth(80)
+        self.stack_slider.setMaximumWidth(360)
         self.stack_slider.setEnabled(False)
         self.stack_slider.setToolTip(
             "Leftmost position (T) shows total intensity; drag to inspect individual slices"
@@ -1704,10 +1706,12 @@ class Polarimetry(QMainWindow):
         bar_layout.addWidget(ilow_lbl)
 
         self.ilow_slider = QSlider(Qt.Orientation.Horizontal, bar_row_widget)
+        self.ilow_slider.setProperty("responsive", True)
         self.ilow_slider.setRange(0, 1000)
         self.ilow_slider.setValue(0)
-        self.ilow_slider.setFixedSize(180, 24)
-        self.ilow_slider.setMaximumSize(180, 24)
+        self.ilow_slider.setFixedHeight(24)
+        self.ilow_slider.setMinimumWidth(76)
+        self.ilow_slider.setMaximumWidth(360)
         self.ilow_slider.setToolTip(ilow_tip)
         self.ilow_slider.valueChanged.connect(self.ilow_slider_callback)
         bar_layout.addWidget(self.ilow_slider)
@@ -1728,10 +1732,12 @@ class Polarimetry(QMainWindow):
         bar_layout.addWidget(trans_lbl)
 
         self.transparency_slider = QSlider(Qt.Orientation.Horizontal, bar_row_widget)
+        self.transparency_slider.setProperty("responsive", True)
         self.transparency_slider.setRange(0, 100)
         self.transparency_slider.setValue(0)
-        self.transparency_slider.setFixedSize(150, 24)
-        self.transparency_slider.setMaximumSize(150, 24)
+        self.transparency_slider.setFixedHeight(24)
+        self.transparency_slider.setMinimumWidth(64)
+        self.transparency_slider.setMaximumWidth(280)
         self.transparency_slider.setToolTip("Adjust visibility of below-threshold background pixels")
         self.transparency_slider.valueChanged.connect(
             self.transparency_slider_callback
@@ -1747,7 +1753,29 @@ class Polarimetry(QMainWindow):
         bar_strip.setWidget(bar_row_widget)
         bar_outer.addWidget(bar_strip)
         outer.addWidget(bar)
+        self._update_thrsh_slider_widths()
         return tab
+
+    def _update_thrsh_slider_widths(self) -> None:
+        """Adjust Intensity and Thresholding / Mask bottom slider lengths to main window width."""
+        side_w = (
+            self.sidebar.width()
+            if hasattr(self, "sidebar") and not self.sidebar.isHidden()
+            else (self.mini_sidebar.width() if hasattr(self, "mini_sidebar") else 68)
+        )
+        avail_w = max(220, self.width() - side_w - 48)
+        if hasattr(self, "stack_slider"):
+            stack_w = max(80, min(360, int(round((avail_w - 220) * 0.42))))
+            if self.stack_slider.width() != stack_w:
+                self.stack_slider.setFixedWidth(stack_w)
+        if hasattr(self, "ilow_slider") and hasattr(self, "transparency_slider"):
+            budget = int(round((avail_w - 320) * 0.85))
+            ilow_w = max(76, min(360, int(round(budget * 0.56))))
+            trans_w = max(64, min(280, int(round(budget * 0.44))))
+            if self.ilow_slider.width() != ilow_w:
+                self.ilow_slider.setFixedWidth(ilow_w)
+            if self.transparency_slider.width() != trans_w:
+                self.transparency_slider.setFixedWidth(trans_w)
 
     def _build_scrollable_grid_tab(self) -> Tuple[QScrollArea, QGridLayout]:
         scroll = QScrollArea(self)
@@ -2550,6 +2578,7 @@ class Polarimetry(QMainWindow):
             ),
             (format_shortcut("Ctrl+B"), "Show / Hide Left Panel"),
             (format_shortcut("Ctrl+Shift+T"), "Toggle Dark / Light Theme"),
+            (format_shortcut("Ctrl+W"), "Close Active Manager / Dialog"),
             (format_shortcut("Ctrl+Shift+W"), "Close All Figures"),
             ("\u2190 / \u2192", "Step through stack slices"),
             ("Esc / Backspace", "Cancel ROI / Undo last polygon vertex"),
@@ -2978,6 +3007,7 @@ class Polarimetry(QMainWindow):
                         self._mini_sidebar_scroll.verticalScrollBar().value()
                     )
         self._update_sidebar_toggle_ui(target)
+        self._update_thrsh_slider_widths()
         if hasattr(self, "_drop_overlay") and self._drop_overlay.isVisible():
             self._show_drop_overlay()
         return target
@@ -4220,7 +4250,7 @@ class Polarimetry(QMainWindow):
                 fig.axes[0]._pypolar_show_axes = show_axes  # type: ignore[attr-defined]
                 fig.axes[0].tick_params(
                     colors=p.text_primary,
-                    labelcolor=p.text_primary if show_axes else p.plot_bg,
+                    labelcolor=p.text_primary if show_axes else p.figure_bg,
                 )
                 fig.canvas.draw_idle()
 
@@ -8836,6 +8866,7 @@ class Polarimetry(QMainWindow):
 
     def resizeEvent(self, event: Any) -> None:
         super().resizeEvent(event)
+        self._update_thrsh_slider_widths()
         if hasattr(self, "_drop_overlay") and self._drop_overlay.isVisible():
             self._show_drop_overlay()
 

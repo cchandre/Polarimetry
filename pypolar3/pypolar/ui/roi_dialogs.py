@@ -29,6 +29,7 @@ from pypolar.ui.widgets import (
     IconRegistry,
     _resolve_icon_registry,
     apply_uniform_icon_spacing,
+    install_close_shortcut,
 )
 
 
@@ -45,6 +46,7 @@ class SpecifyROIDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Specify ROI")
+        install_close_shortcut(self)
         self.setModal(True)
         self.setMinimumWidth(340)
 
@@ -162,6 +164,7 @@ class _LiveROITransformDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
+        install_close_shortcut(self)
         self.setModal(True)
         self.setMinimumWidth(340)
 

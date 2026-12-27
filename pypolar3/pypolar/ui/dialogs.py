@@ -80,6 +80,7 @@ from pypolar.ui.widgets import (
     IconRegistry,
     ToggleSwitch,
     apply_uniform_icon_spacing,
+    install_close_shortcut,
     pad_icon_right,
     prompt_action,
 )
@@ -92,6 +93,7 @@ class CropManagerDialog(QDialog):
         super().__init__(parent or app)
         self.app = app
         self.setWindowTitle("PyPOLAR Crop Manager")
+        install_close_shortcut(self)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 12)
@@ -611,6 +613,7 @@ class CalibrationDialog(QDialog):
         self._worker: Optional[CalibrationWorker] = None
 
         self.setWindowTitle("Calibration for 1PF")
+        install_close_shortcut(self)
         self.setMinimumWidth(760)
         self.resize(780, 460)
 
@@ -866,6 +869,7 @@ class RegistrationParamsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("4POLAR Registration Parameters")
+        install_close_shortcut(self)
         self.setModal(True)
         self.setMinimumWidth(380)
 
@@ -984,6 +988,7 @@ class RegistrationQualityDialog(QDialog):
             else f"Registration Failed — {beads_stem}"
         )
         self.setWindowTitle(title or default_title)
+        install_close_shortcut(self)
         self.setWindowFlag(Qt.WindowType.Window, True)
         self.setModal(False)
         self.setWindowModality(Qt.WindowModality.NonModal)
@@ -998,7 +1003,7 @@ class RegistrationQualityDialog(QDialog):
         self._figure: Optional[Figure] = None
         if overlay_images:
             self.resize(880, 740)
-            fig = Figure(figsize=(7.5, 6.2), facecolor=p.plot_bg)
+            fig = Figure(figsize=(7.5, 6.2), facecolor=p.figure_bg)
             self._figure = fig
             axs = fig.subplots(2, 2, sharex=True, sharey=True)
             if manders is not None and pearson is not None:
@@ -1012,7 +1017,7 @@ class RegistrationQualityDialog(QDialog):
                 )
             titles = ("UL", "UR", "LL", "LR")
             for im, title, ax in zip(overlay_images, titles, axs.ravel()):
-                ax.set_facecolor(p.plot_bg)
+                ax.set_facecolor(p.figure_bg)
                 h = ax.imshow(im)
                 fit_axes_to_image(ax, im.shape[1], im.shape[0])
                 h.format_cursor_data = lambda _val: ""
@@ -1123,6 +1128,7 @@ class CalibrationMatrixDialog(QDialog):
         self._condition_number: float = float("nan")
 
         self.setWindowTitle(f"4POLAR {self.dim}D Calibration Matrix")
+        install_close_shortcut(self)
         self.setMinimumWidth(590)
 
         layout = QVBoxLayout(self)
