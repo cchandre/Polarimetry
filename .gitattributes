@@ -1,0 +1,9 @@
+# Exclude legacy PyPOLAR v2, MATLAB, extra files, and repo-only metadata
+# from GitHub Release source archives (`git archive`).
+/pypolar export-ignore
+/Matlab export-ignore
+/AdditionalFiles export-ignore
+/.github export-ignore
+/.vscode export-ignore
+/.gitignore export-ignore
+/.gitattributes export-ignore

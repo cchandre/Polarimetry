@@ -59,6 +59,7 @@ from pypolar.config import (
     DEFAULT_FIGSIZE_INCHES,
     DEFAULT_SIFT_CONTRAST_THRESHOLD,
     DEFAULT_SIFT_SIGMA,
+    DEFAULT_WINDOW_ASPECT,
     DEFAULT_WINDOW_SIZE,
     ICONS_DIR,
     MIN_1PF_DARK_VALUE,
@@ -922,14 +923,6 @@ class Polarimetry(QMainWindow):
         brand_btn.setFixedHeight(36)
         layout.addWidget(brand_btn)
 
-        def _add_section_divider() -> QFrame:
-            layout.addSpacing(4)
-            div = QFrame(content)
-            div.setObjectName("CardDivider")
-            div.setFrameShape(QFrame.Shape.HLine)
-            layout.addWidget(div)
-            return div
-
         # Workflow section
         layout.addWidget(SectionLabel("Workflow", content))
 
@@ -1004,7 +997,6 @@ class Polarimetry(QMainWindow):
         _add_labeled_combo(mode_lbl, self.option_combo)
 
         # Regions of interest section
-        self._sidebar_div_roi = _add_section_divider()
         layout.addWidget(SectionLabel("Regions of interest", content))
 
         roi_split = QFrame(content)
@@ -1138,7 +1130,6 @@ class Polarimetry(QMainWindow):
         layout.addWidget(roi_mgr_btn)
 
         # Figures section
-        self._sidebar_div_figures = _add_section_divider()
         layout.addWidget(SectionLabel("Figures", content))
 
         crop_mgr_btn = QPushButton("Crop Manager", content)
@@ -1157,18 +1148,10 @@ class Polarimetry(QMainWindow):
         fig_to_actions = QVBoxLayout()
         fig_to_actions.setContentsMargins(0, 0, 0, 0)
         fig_to_actions.setSpacing(0)
-        fig_to_actions.addSpacing(4)
-        div_after = QFrame(content)
-        div_after.setObjectName("CardDivider")
-        div_after.setFrameShape(QFrame.Shape.HLine)
-        self._sidebar_div_after_figures = div_after
-        fig_to_actions.addWidget(div_after)
         fig_to_actions.addStretch(1)
-        layout.addLayout(fig_to_actions, stretch=1)
-
-        # Actions pinned at bottom
         self._sidebar_actions_lbl = SectionLabel("Actions", content)
-        layout.addWidget(self._sidebar_actions_lbl)
+        fig_to_actions.addWidget(self._sidebar_actions_lbl)
+        layout.addLayout(fig_to_actions, stretch=1)
 
         self.analysis_button = QPushButton("Run Analysis", content)
         self.analysis_button.setIcon(
@@ -1201,18 +1184,12 @@ class Polarimetry(QMainWindow):
 
         return sidebar
 
-    def _make_mini_gap_with_divider(
-        self, parent: QWidget, default_height: int
-    ) -> Tuple[QWidget, QFrame]:
-        """Create a transparent vertical spacer container holding an optional divider line."""
+    def _make_mini_gap(self, parent: QWidget, default_height: int) -> QWidget:
+        """Create a transparent vertical spacer container for the compact mini sidebar."""
         gap = QWidget(parent)
         gap.setStyleSheet("background: transparent;")
         gap.setFixedHeight(max(0, default_height))
-        div = QFrame(gap)
-        div.setObjectName("CardDivider")
-        div.setFrameShape(QFrame.Shape.HLine)
-        div.setFixedSize(36, 1)
-        return gap, div
+        return gap
 
     def _build_mini_sidebar(self) -> QFrame:
         """Compact single-column icon rail aligned vertically with the full left sidebar."""
@@ -1246,9 +1223,7 @@ class Polarimetry(QMainWindow):
         layout.addWidget(self.mini_logo_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
 
         # Gap matching Workflow section + Regions of interest header
-        self._mini_gap_workflow, self._mini_div_roi = self._make_mini_gap_with_divider(
-            content, 252
-        )
+        self._mini_gap_workflow = self._make_mini_gap(content, 224)
         layout.addWidget(self._mini_gap_workflow)
 
         # 2. Add ROI
@@ -1289,10 +1264,8 @@ class Polarimetry(QMainWindow):
             self.mini_roi_mgr_btn, alignment=Qt.AlignmentFlag.AlignHCenter
         )
 
-        # Gap matching divider + Figures section header
-        self._mini_gap_figures, self._mini_div_figures = self._make_mini_gap_with_divider(
-            content, 48
-        )
+        # Gap matching Figures section header
+        self._mini_gap_figures = self._make_mini_gap(content, 36)
         layout.addWidget(self._mini_gap_figures)
 
         # 4. Crop Manager
@@ -1309,13 +1282,6 @@ class Polarimetry(QMainWindow):
         layout.addWidget(
             self.mini_crop_mgr_btn, alignment=Qt.AlignmentFlag.AlignHCenter
         )
-
-        # Divider below Crop Manager (end of Figures section)
-        self._mini_gap_after_crop, self._mini_div_after_figures = (
-            self._make_mini_gap_with_divider(content, 20)
-        )
-        self._mini_div_after_figures.move(16, 18)
-        layout.addWidget(self._mini_gap_after_crop)
 
         layout.addStretch(1)
 
@@ -1409,19 +1375,6 @@ class Polarimetry(QMainWindow):
             self._mini_gap_between_rois.setFixedHeight(gap_rois)
             self._mini_gap_figures.setFixedHeight(gap2)
             self._mini_gap_between_actions.setFixedHeight(gap_actions)
-
-            div_x = (self.mini_sidebar.width() - self._mini_div_roi.width()) // 2
-            div1_y = max(0, min(gap1 - 1, self._sidebar_div_roi.y() - (brand.y() + brand_h)))
-            self._mini_div_roi.move(div_x, div1_y)
-
-            div2_y = max(0, min(gap2 - 1, self._sidebar_div_figures.y() - (roi_mgr.y() + roi_mgr_h)))
-            self._mini_div_figures.move(div_x, div2_y)
-
-            div3_y = max(0, self._sidebar_div_after_figures.y() - (crop_mgr.y() + crop_h))
-            avail_after_crop = max(4, analysis.y() - (crop_mgr.y() + crop_h))
-            after_crop_h = min(max(div3_y + 2, 12), avail_after_crop)
-            self._mini_gap_after_crop.setFixedHeight(after_crop_h)
-            self._mini_div_after_figures.move(div_x, min(div3_y, max(0, after_crop_h - 1)))
 
     def _sync_mini_add_roi_state(self, checked: bool) -> None:
         if hasattr(self, "mini_add_roi_btn"):
@@ -2800,17 +2753,15 @@ class Polarimetry(QMainWindow):
     def _compute_initial_window_size(
         self, screen: Optional[Any] = None
     ) -> Tuple[int, int]:
-        """Compute initial window size always anchored to 2/3 of the screen height."""
+        """Compute initial window size anchored to 2/3 of screen height with aspect ratio 1.45."""
         target_screen = screen or self.screen() or QGuiApplication.primaryScreen()
-        aspect = DEFAULT_WINDOW_SIZE[0] / DEFAULT_WINDOW_SIZE[1]
         if target_screen is None:
             return DEFAULT_WINDOW_SIZE
         geom = target_screen.geometry()
         avail = target_screen.availableGeometry()
         target_h = int(round(geom.height() * (2.0 / 3.0)))
         target_h = max(self.minimumHeight(), min(avail.height(), target_h))
-        base_min_w = min(940, avail.width())
-        target_w = max(base_min_w, int(round(target_h * aspect)))
+        target_w = int(round(target_h * DEFAULT_WINDOW_ASPECT))
         target_w = max(self.minimumWidth(), min(avail.width(), target_w))
         return target_w, target_h
 

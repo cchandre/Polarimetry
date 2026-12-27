@@ -285,7 +285,15 @@ class TestTheme(unittest.TestCase):
                         int(round(scr.geometry().height() * (2.0 / 3.0))),
                     ),
                 )
+                expected_w = max(
+                    win.minimumWidth(),
+                    min(
+                        scr.availableGeometry().width(),
+                        int(round(expected_h * 1.45)),
+                    ),
+                )
                 self.assertEqual(win.height(), expected_h)
+                self.assertEqual(win.width(), expected_w)
 
             win.resize(1120, 760)
             win.show()
@@ -484,7 +492,7 @@ class TestTheme(unittest.TestCase):
 
             # Resizing down to minimum window size succeeds cleanly with scrollbars
             # while left-panel buttons preserve comfortable minimum spacing
-            from PySide6.QtWidgets import QScrollArea
+            from PySide6.QtWidgets import QFrame, QScrollArea
 
             win.resize(win.minimumWidth(), win.minimumHeight())
             app.processEvents()
@@ -506,8 +514,10 @@ class TestTheme(unittest.TestCase):
             self.assertLessEqual(
                 win._sidebar_actions_lbl.y()
                 - (win._sidebar_crop_mgr_btn.y() + win._sidebar_crop_mgr_btn.height()),
-                28,
+                16,
             )
+            self.assertEqual(win.sidebar.findChildren(QFrame, "CardDivider"), [])
+            self.assertEqual(win.mini_sidebar.findChildren(QFrame, "CardDivider"), [])
             self.assertGreaterEqual(
                 win._sidebar_roi_mgr_btn.y()
                 - (win._sidebar_roi_split.y() + win._sidebar_roi_split.height()),

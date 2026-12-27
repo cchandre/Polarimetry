@@ -114,7 +114,8 @@ MERGEABLE_VARIABLES: Tuple[str, ...] = (
 # Default UI geometry constants
 SIDEBAR_WIDTH: int = 212
 TOOL_RAIL_WIDTH: int = 60
-DEFAULT_WINDOW_SIZE: Tuple[int, int] = (1120, 760)
+DEFAULT_WINDOW_ASPECT: float = 1.45
+DEFAULT_WINDOW_SIZE: Tuple[int, int] = (int(round(760 * DEFAULT_WINDOW_ASPECT)), 760)
 DEFAULT_FIGSIZE_INCHES: Tuple[float, float] = (5.5, 5.5)
 
 # Analysis defaults
