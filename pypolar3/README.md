@@ -1,4 +1,4 @@
-# PyPOLAR
+# <img src="https://raw.githubusercontent.com/cchandre/Polarimetry/master/pypolar3/pypolar/icons/blur_circular_orange.png" alt="PyPOLAR Icon" valign="middle" width="44"/> PyPOLAR
 
 Analysis of polarization-resolved microscopy data (`1PF`, `CARS`, `SRS`, `SHG`, `2PF`, `4POLAR 2D`, and `4POLAR 3D`), built with **PySide6 (Qt 6)** and **Matplotlib QtAgg**.
 

@@ -183,6 +183,7 @@ class CropManagerDialog(QDialog):
         )
         for text, icon_stem, slot, tip in actions:
             btn = QPushButton(text, self)
+            btn.setProperty("compact", True)
             btn.setIcon(self.app.icons.get(icon_stem, size=18))
             btn.setToolTip(tip)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)

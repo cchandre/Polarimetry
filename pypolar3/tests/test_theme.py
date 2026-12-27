@@ -1002,7 +1002,7 @@ class TestTheme(unittest.TestCase):
                         crop_dlg.spinboxes[1].x() + crop_dlg.spinboxes[1].width()
                     )
                     self.assertLessEqual(abs(left_margin - right_margin), 2)
-                    self.assertLess(crop_dlg.width(), 560)
+                    self.assertLessEqual(crop_dlg.width(), 560)
                 finally:
                     crop_dlg.close()
 

@@ -559,6 +559,9 @@ QPushButton:disabled {{
     color: {p.text_disabled};
     border-color: {p.bg_input};
 }}
+QPushButton[compact="true"] {{
+    padding: 5px 10px;
+}}
 
 QPushButton[variant="accent"] {{
     background-color: {p.orange[0]};
