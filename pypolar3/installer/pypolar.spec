@@ -9,6 +9,7 @@ or via the helper script:
 
 from __future__ import annotations
 
+import importlib.util
 import sys
 from pathlib import Path
 
@@ -55,7 +56,6 @@ hiddenimports = [
     "PySide6.QtCore",
     "PySide6.QtGui",
     "PySide6.QtWidgets",
-    "scipy.special._cdflib",
     "scipy.ndimage",
     "scipy.optimize",
     "scipy.interpolate",
@@ -70,6 +70,8 @@ hiddenimports = [
     "joblib",
     "cv2",
 ]
+if importlib.util.find_spec("scipy.special._cdflib") is not None:
+    hiddenimports.append("scipy.special._cdflib")
 hiddenimports += collect_submodules("pypolar")
 
 # Trim unused GUI toolkits & heavy Qt modules to keep bundle size lean

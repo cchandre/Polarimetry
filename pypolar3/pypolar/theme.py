@@ -869,6 +869,7 @@ QPushButton#ThemeToggleButton {{
     max-height: 26px;
 }}
 QPushButton#SidebarBrandButton {{
+    padding: 0px 4px;
     min-height: 36px;
     max-height: 36px;
 }}
@@ -1452,6 +1453,75 @@ def _install_spinbox_frame_filter(app: Any) -> None:
     app._pypolar_spinbox_frame_filter = flt
 
 
+def _install_wheel_guard_filter(app: Any) -> None:
+    """Prevent mouse-wheel/trackpad scrolling from modifying ``QComboBox`` and spinbox values.
+
+    Instead, wheel events over closed option menus or spinners are forwarded to
+    the nearest enclosing scrollable ``QAbstractScrollArea`` so scrolling only
+    moves scroll bars (including open dropdown popup scroll bars).
+    """
+    if getattr(app, "_pypolar_wheel_guard_filter", None) is not None:
+        return
+
+    from PySide6.QtCore import QEvent, QObject
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import (
+        QAbstractScrollArea,
+        QAbstractSpinBox,
+        QApplication,
+        QComboBox,
+        QLineEdit,
+        QWidget,
+    )
+
+    def _forward_to_scroll_area(widget: QWidget, event: QWheelEvent) -> bool:
+        parent = widget.parentWidget()
+        while parent is not None:
+            if isinstance(parent, QAbstractScrollArea):
+                vbar = parent.verticalScrollBar()
+                hbar = parent.horizontalScrollBar()
+                can_v = vbar is not None and vbar.maximum() > vbar.minimum()
+                can_h = hbar is not None and hbar.maximum() > hbar.minimum()
+                vp = parent.viewport()
+                if vp is not None and (can_v or can_h):
+                    ev_copy = QWheelEvent(
+                        vp.mapFromGlobal(event.globalPosition()),
+                        event.globalPosition(),
+                        event.pixelDelta(),
+                        event.angleDelta(),
+                        event.buttons(),
+                        event.modifiers(),
+                        event.phase(),
+                        event.inverted(),
+                    )
+                    QApplication.sendEvent(vp, ev_copy)
+                    if ev_copy.isAccepted():
+                        event.accept()
+                        return True
+            parent = parent.parentWidget()
+        return False
+
+    class _WheelGuardFilter(QObject):
+        def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+            if event.type() == QEvent.Type.Wheel and isinstance(event, QWheelEvent):
+                target: Optional[QWidget] = None
+                if isinstance(obj, (QComboBox, QAbstractSpinBox)):
+                    target = obj
+                elif isinstance(obj, QLineEdit) and isinstance(
+                    obj.parent(), (QComboBox, QAbstractSpinBox)
+                ):
+                    target = obj.parent()  # type: ignore[assignment]
+                if target is not None:
+                    event.ignore()
+                    _forward_to_scroll_area(target, event)
+                    return True
+            return False
+
+    flt = _WheelGuardFilter(app)
+    app.installEventFilter(flt)
+    app._pypolar_wheel_guard_filter = flt
+
+
 def apply_theme(
     app: Any,
     font_family: str = DEFAULT_FONTNAME,
@@ -1494,3 +1564,4 @@ def apply_theme(
     app.setFont(QFont(font_family, DEFAULT_FONTSIZE))
     app.setStyleSheet(build_stylesheet(font_family, theme_mode=mode))
     _install_spinbox_frame_filter(app)
+    _install_wheel_guard_filter(app)

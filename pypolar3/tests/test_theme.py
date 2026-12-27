@@ -495,6 +495,19 @@ class TestTheme(unittest.TestCase):
                 win._brand_title_label.geometry().right(),
                 win._version_badge_label.geometry().left(),
             )
+            self.assertLessEqual(win._sidebar_brand_btn.y(), 8)
+            self.assertEqual(win._sidebar_brand_btn.height(), 36)
+            for lbl, cmb in (
+                (win._sidebar_method_lbl, win.method_combo),
+                (win._sidebar_open_lbl, win.open_combo),
+                (win._sidebar_mode_lbl, win.option_combo),
+            ):
+                self.assertLessEqual(cmb.y() - (lbl.y() + lbl.height()), 4)
+            self.assertLessEqual(
+                win._sidebar_actions_lbl.y()
+                - (win._sidebar_crop_mgr_btn.y() + win._sidebar_crop_mgr_btn.height()),
+                28,
+            )
             self.assertGreaterEqual(
                 win._sidebar_roi_mgr_btn.y()
                 - (win._sidebar_roi_split.y() + win._sidebar_roi_split.height()),
@@ -1616,6 +1629,131 @@ class TestTheme(unittest.TestCase):
                 nav_cw.close()
         finally:
             win.close()
+
+    def test_wheel_scroll_ignores_combos_and_spinners_and_scrolls_scrollbars(
+        self,
+    ) -> None:
+        from PySide6.QtCore import QPoint, QPointF, Qt
+        from PySide6.QtGui import QWheelEvent
+        from PySide6.QtWidgets import (
+            QApplication,
+            QComboBox,
+            QDoubleSpinBox,
+            QLineEdit,
+            QScrollArea,
+            QSpinBox,
+            QVBoxLayout,
+            QWidget,
+        )
+
+        from pypolar.theme import apply_theme
+
+        app = QApplication.instance() or QApplication([])
+        apply_theme(app)
+
+        def _wheel_on(target: QWidget, dy: int = -120) -> None:
+            ev = QWheelEvent(
+                QPointF(6, 6),
+                target.mapToGlobal(QPointF(6, 6)),
+                QPoint(0, 0),
+                QPoint(0, dy),
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+                Qt.ScrollPhase.NoScrollPhase,
+                False,
+            )
+            QApplication.sendEvent(target, ev)
+            app.processEvents()
+
+        scroll = QScrollArea()
+        scroll.resize(320, 140)
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+
+        combo = QComboBox(inner)
+        combo.addItems(["Alpha", "Beta", "Gamma"])
+        combo_ed = QComboBox(inner)
+        combo_ed.setEditable(True)
+        combo_ed.addItems(["150", "300", "600"])
+        spin = QSpinBox(inner)
+        spin.setRange(0, 100)
+        spin.setValue(40)
+        dspin = QDoubleSpinBox(inner)
+        dspin.setRange(0.0, 100.0)
+        dspin.setValue(12.5)
+        lay.addWidget(combo)
+        lay.addWidget(combo_ed)
+        lay.addWidget(spin)
+        lay.addWidget(dspin)
+        for _ in range(18):
+            lay.addWidget(QLineEdit("spacer", inner))
+        scroll.setWidget(inner)
+        scroll.setWidgetResizable(True)
+
+        standalone = QWidget()
+        s_lay = QVBoxLayout(standalone)
+        s_combo = QComboBox(standalone)
+        s_combo.addItems(["One", "Two", "Three"])
+        s_spin = QSpinBox(standalone)
+        s_spin.setRange(0, 100)
+        s_spin.setValue(7)
+        s_lay.addWidget(s_combo)
+        s_lay.addWidget(s_spin)
+
+        try:
+            scroll.show()
+            standalone.show()
+            app.processEvents()
+
+            vbar = scroll.verticalScrollBar()
+            self.assertGreater(vbar.maximum(), 0)
+
+            for target in (
+                combo,
+                combo_ed,
+                combo_ed.lineEdit(),
+                spin,
+                spin.lineEdit(),
+                dspin,
+                dspin.lineEdit(),
+            ):
+                assert target is not None
+                vbar.setValue(0)
+                target.setFocus()
+                app.processEvents()
+                _wheel_on(target, -120)
+                self.assertGreater(vbar.value(), 0)
+                self.assertEqual(combo.currentIndex(), 0)
+                self.assertEqual(combo_ed.currentIndex(), 0)
+                self.assertEqual(spin.value(), 40)
+                self.assertAlmostEqual(dspin.value(), 12.5, places=4)
+
+            # Scrolling inside an open dropdown popup still scrolls its scrollbar
+            big_combo = QComboBox(inner)
+            big_combo.addItems([f"Choice {i}" for i in range(40)])
+            lay.insertWidget(0, big_combo)
+            app.processEvents()
+            big_combo.showPopup()
+            app.processEvents()
+            popup_view = big_combo.view()
+            p_vbar = popup_view.verticalScrollBar()
+            if p_vbar.maximum() > 0:
+                p_vbar.setValue(0)
+                _wheel_on(popup_view.viewport(), -120)
+                self.assertGreater(p_vbar.value(), 0)
+                self.assertEqual(big_combo.currentIndex(), 0)
+            big_combo.hidePopup()
+
+            # Standalone option menu / spinner (no scroll area) ignore wheel completely
+            s_combo.setFocus()
+            _wheel_on(s_combo, -120)
+            s_spin.setFocus()
+            _wheel_on(s_spin, 120)
+            self.assertEqual(s_combo.currentIndex(), 0)
+            self.assertEqual(s_spin.value(), 7)
+        finally:
+            scroll.close()
+            standalone.close()
 
 
 if __name__ == "__main__":

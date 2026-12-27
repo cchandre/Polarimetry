@@ -877,7 +877,7 @@ class Polarimetry(QMainWindow):
         self._sidebar_scroll, self._sidebar_content, layout = _wrap_vertical_scroll(
             sidebar,
             "SidebarScrollContent",
-            margins=(12, 14, 12, 14),
+            margins=(12, 6, 12, 14),
             spacing=9,
         )
         content = self._sidebar_content
@@ -898,7 +898,7 @@ class Polarimetry(QMainWindow):
         brand_btn.clicked.connect(self.toggle_about_tab)
 
         brand_row = QHBoxLayout(brand_btn)
-        brand_row.setContentsMargins(2, 4, 2, 4)
+        brand_row.setContentsMargins(2, 0, 2, 2)
         brand_row.setSpacing(4)
         logo_lbl = QLabel(brand_btn)
         logo_lbl.setFixedSize(24, 24)
@@ -919,7 +919,7 @@ class Polarimetry(QMainWindow):
         )
         self._version_badge_label = ver_badge
         brand_row.addWidget(ver_badge)
-        brand_btn.setFixedHeight(44)
+        brand_btn.setFixedHeight(36)
         layout.addWidget(brand_btn)
 
         def _add_section_divider() -> QFrame:
@@ -933,9 +933,17 @@ class Polarimetry(QMainWindow):
         # Workflow section
         layout.addWidget(SectionLabel("Workflow", content))
 
+        def _add_labeled_combo(lbl: QLabel, combo: QComboBox) -> None:
+            pair = QVBoxLayout()
+            pair.setContentsMargins(0, 0, 0, 0)
+            pair.setSpacing(3)
+            pair.addWidget(lbl)
+            pair.addWidget(combo)
+            layout.addLayout(pair)
+
         method_lbl = QLabel("Polarimetry Method", content)
         method_lbl.setObjectName("MutedLabel")
-        layout.addWidget(method_lbl)
+        self._sidebar_method_lbl = method_lbl
 
         self.method_combo = QComboBox(content)
         self.method_combo.setIconSize(QSize(18, 18))
@@ -951,12 +959,12 @@ class Polarimetry(QMainWindow):
             "4POLAR 2D / 3D: 4-channel polarization fluorescence"
         )
         self.method_combo.currentTextChanged.connect(self.method_dropdown_callback)
-        layout.addWidget(self.method_combo)
+        _add_labeled_combo(method_lbl, self.method_combo)
 
         # Data source selector (styled identically to Polarimetry Method & Analysis Mode)
         open_lbl = QLabel("Open Data", content)
         open_lbl.setObjectName("MutedLabel")
-        layout.addWidget(open_lbl)
+        self._sidebar_open_lbl = open_lbl
 
         self.open_combo = QComboBox(content)
         self.open_combo.setIconSize(QSize(18, 18))
@@ -973,11 +981,11 @@ class Polarimetry(QMainWindow):
             "Open a TIFF stack file, a folder of TIFF stacks, or a saved .pyfig figure"
         )
         self.open_combo.activated.connect(self._on_open_combo_activated)
-        layout.addWidget(self.open_combo)
+        _add_labeled_combo(open_lbl, self.open_combo)
 
         mode_lbl = QLabel("Analysis Mode", content)
         mode_lbl.setObjectName("MutedLabel")
-        layout.addWidget(mode_lbl)
+        self._sidebar_mode_lbl = mode_lbl
 
         self.option_combo = QComboBox(content)
         self.option_combo.setIconSize(QSize(18, 18))
@@ -993,7 +1001,7 @@ class Polarimetry(QMainWindow):
             "or pre-saved ROI files for single or batch analysis"
         )
         self.option_combo.activated.connect(self._on_option_activated)
-        layout.addWidget(self.option_combo)
+        _add_labeled_combo(mode_lbl, self.option_combo)
 
         # Regions of interest section
         self._sidebar_div_roi = _add_section_divider()
@@ -1144,13 +1152,23 @@ class Polarimetry(QMainWindow):
         )
         crop_mgr_btn.clicked.connect(self.crop_figures_callback)
         layout.addWidget(crop_mgr_btn)
-        self._sidebar_div_after_figures = _add_section_divider()
 
-        layout.addSpacing(12)
-        layout.addStretch(1)
+        # Compact minimum gap between Figures and Actions that still stretches on tall windows
+        fig_to_actions = QVBoxLayout()
+        fig_to_actions.setContentsMargins(0, 0, 0, 0)
+        fig_to_actions.setSpacing(0)
+        fig_to_actions.addSpacing(4)
+        div_after = QFrame(content)
+        div_after.setObjectName("CardDivider")
+        div_after.setFrameShape(QFrame.Shape.HLine)
+        self._sidebar_div_after_figures = div_after
+        fig_to_actions.addWidget(div_after)
+        fig_to_actions.addStretch(1)
+        layout.addLayout(fig_to_actions, stretch=1)
 
         # Actions pinned at bottom
-        layout.addWidget(SectionLabel("Actions", content))
+        self._sidebar_actions_lbl = SectionLabel("Actions", content)
+        layout.addWidget(self._sidebar_actions_lbl)
 
         self.analysis_button = QPushButton("Run Analysis", content)
         self.analysis_button.setIcon(
@@ -1210,7 +1228,7 @@ class Polarimetry(QMainWindow):
         ) = _wrap_vertical_scroll(
             rail,
             "MiniSidebarScrollContent",
-            margins=(0, 14, 0, 14),
+            margins=(0, 6, 0, 14),
             spacing=0,
         )
         content = self._mini_sidebar_content
@@ -1221,7 +1239,7 @@ class Polarimetry(QMainWindow):
             tooltip=f"PyPOLAR v{self.__version__} — click to open About tab",
             parent=content,
             variant="ghost-icon",
-            size=44,
+            size=36,
         )
         self.mini_logo_btn.setIconSize(QSize(28, 28))
         self.mini_logo_btn.clicked.connect(self.toggle_about_tab)
@@ -1366,7 +1384,7 @@ class Polarimetry(QMainWindow):
                 h = widget.sizeHint().height()
             return max(24, h or fallback)
 
-        brand_h = _h(brand, 44)
+        brand_h = _h(brand, 36)
         roi_h = _h(roi_split, 32)
         roi_mgr_h = _h(roi_mgr, 32)
         crop_h = _h(crop_mgr, 32)

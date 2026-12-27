@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=65.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,8 @@ name = "Polarimetry"
 version = "3.0.0"
 description = "PyPOLAR: Analysis of polarization-resolved microscopy data"
 readme = "README.md"
-license = {text = "BSD-2-Clause"}
+license = "BSD-2-Clause"
+license-files = ["LICENSE"]
 requires-python = ">=3.9"
 authors = [
     {name = "Cristel Chandre", email = "cristel.chandre@cnrs.fr"},
@@ -29,7 +30,6 @@ keywords = [
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: BSD License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.9",
@@ -69,7 +69,7 @@ build = [
 ]
 release = [
     "build>=1.2",
-    "twine>=5.0",
+    "twine>=6.1",
 ]
 
 [project.scripts]
