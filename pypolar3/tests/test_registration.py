@@ -343,6 +343,34 @@ class TestRegistrationOptimization(unittest.TestCase):
             self.assertEqual(len(quads), 4)
             self.assertGreater(radius, 0)
 
+    def test_registration_quality_dialog_bottom_row_has_only_buttons(self) -> None:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication, QLabel, QPushButton
+
+        from pypolar.ui.dialogs import RegistrationQualityDialog
+
+        QApplication.instance() or QApplication([])
+        overlays = [np.zeros((16, 16, 3), dtype=np.uint8) for _ in range(4)]
+        dlg = RegistrationQualityDialog(
+            beads_stem="sample_beads",
+            message="Registration quality check",
+            overlay_images=overlays,
+            manders=[0.95, 0.94, 0.96, 0.95],
+            pearson=[0.97, 0.96, 0.98, 0.97],
+        )
+        try:
+            footer_labels = dlg._footer.findChildren(QLabel)
+            self.assertEqual(len(footer_labels), 1)
+            self.assertEqual(footer_labels[0].text(), "Registration quality check")
+            for lbl in footer_labels:
+                self.assertNotIn("Tip:", lbl.text())
+            btns = [b.text() for b in dlg._footer.findChildren(QPushButton)]
+            self.assertEqual(btns, ["Validate", "Save", "Optimize", "Change", "Cancel"])
+        finally:
+            dlg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

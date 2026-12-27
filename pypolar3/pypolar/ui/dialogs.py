@@ -1049,14 +1049,6 @@ class RegistrationQualityDialog(QDialog):
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
-        hint = QLabel(
-            "Tip: Use Zoom / Pan above to inspect bead alignment across all 4 quadrants.",
-            footer,
-        )
-        hint.setObjectName("MutedLabel")
-        hint.setStyleSheet("border: none; background: transparent;")
-        if overlay_images:
-            btn_row.addWidget(hint)
         btn_row.addStretch(1)
 
         disabled_set = set(disabled_labels)
@@ -1072,6 +1064,7 @@ class RegistrationQualityDialog(QDialog):
                 btn.setEnabled(False)
             btn.clicked.connect(lambda _checked=False, lbl=label: self._choose(lbl))
             btn_row.addWidget(btn)
+        btn_row.addStretch(1)
         foot_layout.addLayout(btn_row)
         outer.addWidget(footer)
         if icons is not None:
