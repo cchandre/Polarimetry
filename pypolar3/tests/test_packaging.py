@@ -525,10 +525,12 @@ class TestPackaging(unittest.TestCase):
             "PyPOLAR-3.0.0-Linux-x86_64",
         )
 
-        # Windows Inno Setup output filename specifies Windows and prompts to accept LICENSE
+        # Windows Inno Setup output filename specifies Windows, prompts to accept LICENSE,
+        # and expands the wizard window so the full license displays without scrollbars
         iss_text = (SPEC_FILE.parent / "windows_installer.iss").read_text(encoding="utf-8")
         self.assertIn("OutputBaseFilename=PyPOLAR-{#MyAppVersion}-Windows-Setup", iss_text)
         self.assertIn("LicenseFile=..\\LICENSE", iss_text)
+        self.assertIn("WizardSizePercent=130,135", iss_text)
 
     def test_macos_dmg_license_agreement_and_linux_license_bundling(self) -> None:
         import plistlib
@@ -608,6 +610,9 @@ class TestPackaging(unittest.TestCase):
             self.assertIn(
                 b"with or without modification, are permitted provided", rtf_bytes
             )
+            # Balanced readable Template 4 sizing with compact vertical layout
+            self.assertIn(b"\\vieww9000\\viewh6400", rtf_bytes)
+            self.assertIn(b"\\picwgoal760\\pichgoal760", rtf_bytes)
             self.assertIn(b"\\fi-240", rtf_bytes)
 
             # Standalone installer/LICENSE.rtf helper produces matching Template 4 RTF
@@ -618,6 +623,14 @@ class TestPackaging(unittest.TestCase):
             )
             self.assertTrue(out_rtf.is_file())
             self.assertEqual(out_rtf.read_bytes(), rtf_bytes)
+            # Committed installer/LICENSE.rtf stays in sync with compact layout & version date
+            from pypolar.config import __version_date__
+
+            committed_rtf = SPEC_FILE.parent / "LICENSE.rtf"
+            committed_bytes = committed_rtf.read_bytes()
+            self.assertIn(b"\\vieww9000\\viewh6400", committed_bytes)
+            self.assertIn(b"\\picwgoal760\\pichgoal760", committed_bytes)
+            self.assertIn(__version_date__.encode("ascii"), committed_bytes)
 
             # Linux AppDir and DEB staging bundle the license file
             fake_bundle = tmp_path / "PyPOLAR"

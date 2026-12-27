@@ -34,6 +34,7 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+WizardSizePercent=130,135
 ChangesAssociations=yes
 
 [Languages]

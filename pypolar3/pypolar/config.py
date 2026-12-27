@@ -35,7 +35,7 @@ VERSION_DATES: Dict[str, str] = {
     "2.9.2": "April 29, 2026",
     "2.9.3": "June 22, 2026",
     "2.9.4": "August 24, 2026",
-    "3.0.0": "December 26, 2026",
+    "3.0.0": "December 27, 2026",
 }
 
 __version_date__ = VERSION_DATES.get(
@@ -112,7 +112,7 @@ MERGEABLE_VARIABLES: Tuple[str, ...] = (
 )
 
 # Default UI geometry constants
-SIDEBAR_WIDTH: int = 236
+SIDEBAR_WIDTH: int = 212
 TOOL_RAIL_WIDTH: int = 60
 DEFAULT_WINDOW_SIZE: Tuple[int, int] = (1120, 760)
 DEFAULT_FIGSIZE_INCHES: Tuple[float, float] = (5.5, 5.5)

@@ -912,12 +912,13 @@ def _license_text_to_rtf(
     body_parts: List[str] = []
 
     # 1. Branded top header banner (PyPOLAR logo + title/version/metadata + bottom divider)
+    # Balanced readable typography with compact spacing so the full license fits cleanly.
     logo_px = 88
-    logo_twips = 880  # 44 pt square (2x Retina PNG)
+    logo_twips = 760  # 38 pt square (2.3x Retina PNG)
     logo_png = _render_license_logo_png_bytes(pkg_dir=pkg_dir, size=logo_px)
 
     ver_suffix = (
-        f"\\b0\\fs22\\cf2   v{_escape_rtf(version)}" if version else ""
+        f"\\b0\\fs21\\cf2   v{_escape_rtf(version)}" if version else ""
     )
     meta_parts = [f"\\b License:\\b0  {_escape_rtf(short_license)}"]
     if release_date:
@@ -925,9 +926,9 @@ def _license_text_to_rtf(
     meta_line = "   \\u183?   ".join(meta_parts)
 
     header_text_rtf = (
-        f"\\f0\\b\\fs38\\cf1 PyPOLAR{ver_suffix}"
-        f"\\line\\f0\\b0\\fs20\\cf2 Polarization-Resolved Microscopy Analysis"
-        f"\\line\\f0\\fs19\\cf2 {meta_line}"
+        f"\\f0\\b\\fs34\\cf1 PyPOLAR{ver_suffix}"
+        f"\\line\\f0\\b0\\fs19\\cf2 Polarization-Resolved Microscopy Analysis"
+        f"\\line\\f0\\fs18\\cf2 {meta_line}"
     )
 
     row_no_borders = (
@@ -965,56 +966,56 @@ def _license_text_to_rtf(
         )
         body_parts.append(
             f"\\trowd{row_no_borders}\\trftsWidth2\\trwWidth5000"
-            "\\trpaddl40\\trpaddfl3\\trpaddr80\\trpaddfr3"
-            "\\trpaddt40\\trpaddft3\\trpaddb140\\trpaddfb3"
-            f"\\clvertalc{bottom_rule_only}\\clftsWidth2\\clwWidth700\\cellx1120"
-            f"\\clvertalc{bottom_rule_only}\\clftsWidth2\\clwWidth4300\\cellx8600\n"
+            "\\trpaddl20\\trpaddfl3\\trpaddr60\\trpaddfr3"
+            "\\trpaddt20\\trpaddft3\\trpaddb80\\trpaddfb3"
+            f"\\clvertalc{bottom_rule_only}\\clftsWidth2\\clwWidth680\\cellx960"
+            f"\\clvertalc{bottom_rule_only}\\clftsWidth2\\clwWidth4320\\cellx8400\n"
             f"\\pard\\intbl\\qc\\sb0\\sa0 {pict_rtf}\\cell\n"
-            f"\\pard\\intbl\\ql\\sb0\\sa0\\sl270\\slmult1 {header_text_rtf}\\cell\n"
+            f"\\pard\\intbl\\ql\\sb0\\sa0\\sl248\\slmult1 {header_text_rtf}\\cell\n"
             "\\row"
         )
     else:
         body_parts.append(
             f"\\trowd{row_no_borders}\\trftsWidth2\\trwWidth5000"
-            "\\trpaddl140\\trpaddfl3\\trpaddr80\\trpaddfr3"
-            "\\trpaddt40\\trpaddft3\\trpaddb140\\trpaddfb3"
+            "\\trpaddl120\\trpaddfl3\\trpaddr60\\trpaddfr3"
+            "\\trpaddt20\\trpaddft3\\trpaddb80\\trpaddfb3"
             "\\clvertalc\\clbrdrt\\brdrnil\\brdrw0"
             "\\clbrdrl\\brdrs\\brdrw45\\brdrcf1"
             "\\clbrdrb\\brdrs\\brdrw15\\brdrcf3"
             "\\clbrdrr\\brdrnil\\brdrw0"
-            "\\clftsWidth2\\clwWidth5000\\cellx8600\n"
-            f"\\pard\\intbl\\ql\\sb0\\sa0\\sl270\\slmult1 {header_text_rtf}\\cell\n"
+            "\\clftsWidth2\\clwWidth5000\\cellx8400\n"
+            f"\\pard\\intbl\\ql\\sb0\\sa0\\sl248\\slmult1 {header_text_rtf}\\cell\n"
             "\\row"
         )
 
-    # Small vertical breathing space after header rule
-    body_parts.append("\\pard\\sb0\\sa80\\fs12\\par")
+    # Minimal table separator so adjacent tables do not merge
+    body_parts.append("\\pard\\sb0\\sa0\\fs4\\par")
 
-    # 2. License title + copyright anchored with PyPOLAR's orange vertical left accent line
+    # 2. License title + copyright on a single compact line with orange vertical accent
     if license_title or copyright_lines:
         title_block_parts: List[str] = []
         if license_title:
             title_block_parts.append(
-                f"\\f0\\b\\fs26\\cf0 {_escape_rtf(license_title)}\\b0"
+                f"\\f0\\b\\fs23\\cf0 {_escape_rtf(license_title)}\\b0"
             )
         if copyright_lines:
             joined_cp = "  \\u183?  ".join(
                 _escape_rtf(ln.replace("(c)", "\u00A9").replace("(C)", "\u00A9"))
                 for ln in copyright_lines
             )
-            title_block_parts.append(f"\\f0\\b0\\fs20\\cf2 {joined_cp}")
+            title_block_parts.append(f"\\f0\\b0\\fs19\\cf2 {joined_cp}")
         body_parts.append(
             f"\\trowd{row_no_borders}\\trftsWidth2\\trwWidth5000"
-            "\\trpaddl140\\trpaddfl3\\trpaddr100\\trpaddfr3"
-            "\\trpaddt30\\trpaddft3\\trpaddb30\\trpaddfb3"
-            f"{left_orange_only}\\clftsWidth2\\clwWidth5000\\cellx8600\n"
-            "\\pard\\intbl\\ql\\sb0\\sa0\\sl276\\slmult1 "
-            + "\\line ".join(title_block_parts)
+            "\\trpaddl120\\trpaddfl3\\trpaddr80\\trpaddfr3"
+            "\\trpaddt25\\trpaddft3\\trpaddb25\\trpaddfb3"
+            f"{left_orange_only}\\clftsWidth2\\clwWidth5000\\cellx8400\n"
+            "\\pard\\intbl\\ql\\sb0\\sa0\\sl244\\slmult1 "
+            + "   \\u183?   ".join(title_block_parts)
             + "\\cell\n\\row"
         )
-        body_parts.append("\\pard\\sb0\\sa80\\fs12\\par")
 
     # 3. License terms, numbered clauses, and left-accented warranty disclaimer
+    is_first_prose = True
     for block in blocks[start_idx:]:
         lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
         if not lines:
@@ -1027,10 +1028,11 @@ def _license_text_to_rtf(
         if num_match:
             num_tok, clause_text = num_match.group(1), num_match.group(2)
             body_parts.append(
-                f"\\pard\\tx400\\li400\\fi-240\\ri120\\sb0\\sa110\\sl284\\slmult1"
-                f"\\f0\\b\\fs22\\cf1 {_escape_rtf(num_tok)}\\tab\\b0\\cf0 "
+                f"\\pard\\tx340\\li340\\fi-240\\ri80\\sb0\\sa65\\sl256\\slmult1"
+                f"\\f0\\b\\fs21\\cf1 {_escape_rtf(num_tok)}\\tab\\b0\\cf0 "
                 f"{_escape_rtf(clause_text)}\\par"
             )
+            is_first_prose = False
             continue
 
         # All-caps warranty disclaimer -> vertical orange left accent line (no enclosing box)
@@ -1039,33 +1041,35 @@ def _license_text_to_rtf(
             sum(1 for c in alpha_chars if c.isupper()) / len(alpha_chars) > 0.85
         )
         if is_all_caps:
-            body_parts.append("\\pard\\sb0\\sa60\\fs10\\par")
             body_parts.append(
                 f"\\trowd{row_no_borders}\\trftsWidth2\\trwWidth5000"
-                "\\trpaddl160\\trpaddfl3\\trpaddr120\\trpaddfr3"
-                "\\trpaddt80\\trpaddft3\\trpaddb80\\trpaddfb3"
-                f"{left_orange_only}\\clftsWidth2\\clwWidth5000\\cellx8600\n"
-                "\\pard\\intbl\\ql\\sb0\\sa0\\sl264\\slmult1"
+                "\\trpaddl130\\trpaddfl3\\trpaddr80\\trpaddfr3"
+                "\\trpaddt50\\trpaddft3\\trpaddb50\\trpaddfb3"
+                f"{left_orange_only}\\clftsWidth2\\clwWidth5000\\cellx8400\n"
+                "\\pard\\intbl\\ql\\sb0\\sa0\\sl232\\slmult1"
                 "\\f0\\b\\fs18\\cf1 WARRANTY DISCLAIMER"
-                f"\\line\\f0\\b0\\fs19\\cf2 {_escape_rtf(reflowed)}\\cell\n"
+                f"\\line\\f0\\b0\\fs18\\cf2 {_escape_rtf(reflowed)}\\cell\n"
                 "\\row"
             )
+            is_first_prose = False
             continue
 
         # Standard prose paragraph
+        sb_twips = 80 if is_first_prose else 0
         body_parts.append(
-            f"\\pard\\tx560\\li120\\ri120\\sb0\\sa130\\sl284\\slmult1"
-            f"\\f0\\b0\\fs22\\cf0 {_escape_rtf(reflowed)}\\par"
+            f"\\pard\\tx560\\li80\\ri80\\sb{sb_twips}\\sa65\\sl256\\slmult1"
+            f"\\f0\\b0\\fs21\\cf0 {_escape_rtf(reflowed)}\\par"
         )
+        is_first_prose = False
 
     # 4. Subtle branded footer with top divider and PyPOLAR links (no enclosing box)
-    body_parts.append("\\pard\\sb0\\sa100\\fs10\\par")
+    body_parts.append("\\pard\\sb0\\sa0\\fs6\\par")
     body_parts.append(
         f"\\trowd{row_no_borders}\\trftsWidth2\\trwWidth5000"
-        "\\trpaddl80\\trpaddfl3\\trpaddr80\\trpaddfr3"
-        "\\trpaddt100\\trpaddft3\\trpaddb20\\trpaddfb3"
-        f"{top_rule_only}\\clftsWidth2\\clwWidth5000\\cellx8600\n"
-        "\\pard\\intbl\\ql\\sb0\\sa0\\sl252\\slmult1"
+        "\\trpaddl60\\trpaddfl3\\trpaddr60\\trpaddfr3"
+        "\\trpaddt60\\trpaddft3\\trpaddb15\\trpaddfb3"
+        f"{top_rule_only}\\clftsWidth2\\clwWidth5000\\cellx8400\n"
+        "\\pard\\intbl\\ql\\sb0\\sa0\\sl232\\slmult1"
         "\\f0\\b0\\fs18\\cf2 Institut Fresnel & Institut de Math\\u233?matiques de Marseille (CNRS)"
         "\\line\\f0\\b\\fs18\\cf1 fresnel.fr/polarimetry"
         "\\b0\\cf2    \\u183?   "
@@ -1077,7 +1081,7 @@ def _license_text_to_rtf(
         "{\\rtf1\\ansi\\ansicpg1252\\cocoartf2761\n"
         "{\\fonttbl{\\f0\\fswiss\\fcharset0 Helvetica Neue;}}\n"
         "{\\colortbl;\\red255\\green127\\blue79;\\red138\\green146\\blue160;\\red92\\green100\\blue114;}\n"
-        "\\vieww9600\\viewh8400\\viewkind0\n"
+        "\\vieww9000\\viewh6400\\viewkind0\n"
         + "\n".join(body_parts)
         + "\n}"
     )

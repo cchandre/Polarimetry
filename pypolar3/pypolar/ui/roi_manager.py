@@ -45,6 +45,7 @@ class ROIManager(QDialog):
     """Tabular ROI inspector supporting inline editing, bulk toggles, save/load, and delete."""
 
     rois_changed = Signal()
+    rois_loaded = Signal(object)
 
     FIELD_KEYS: Tuple[str, ...] = ("indx", "ILow", "label 1", "label 2", "label 3")
     HEADERS: Tuple[str, ...] = (
@@ -569,4 +570,5 @@ class ROIManager(QDialog):
         self._rois.clear()
         self._rois.extend(loaded)
         self.set_rois(self._rois)
+        self.rois_loaded.emit(Path(selected))
         self.rois_changed.emit()

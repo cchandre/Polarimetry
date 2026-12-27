@@ -266,6 +266,7 @@ class TestTheme(unittest.TestCase):
             win.show()
             app.processEvents()
             self.assertFalse(win.sidebar.isHidden())
+            self.assertEqual(win.sidebar.width(), 212)
             self.assertTrue(win.mini_sidebar.isHidden())
             self.assertTrue(win.sidebar_toggle_btn.sidebar_open)
             self.assertIn("Hide left panel", win.sidebar_toggle_btn.toolTip())
@@ -341,6 +342,7 @@ class TestTheme(unittest.TestCase):
             win.sidebar_toggle_btn.click()
             app.processEvents()
             self.assertFalse(win.sidebar.isHidden())
+            self.assertEqual(win.sidebar.width(), 212)
             self.assertTrue(win.mini_sidebar.isHidden())
             self.assertTrue(win.sidebar_toggle_btn.sidebar_open)
             self.assertTrue(win._act_toggle_sidebar.isChecked())
@@ -405,6 +407,10 @@ class TestTheme(unittest.TestCase):
             self.assertEqual(win.width(), win.minimumWidth())
             self.assertEqual(win.height(), win.minimumHeight())
             self.assertGreater(win._sidebar_scroll.verticalScrollBar().maximum(), 0)
+            self.assertLess(
+                win._brand_title_label.geometry().right(),
+                win._version_badge_label.geometry().left(),
+            )
             self.assertGreaterEqual(
                 win._sidebar_roi_mgr_btn.y()
                 - (win._sidebar_roi_split.y() + win._sidebar_roi_split.height()),
@@ -705,40 +711,41 @@ class TestTheme(unittest.TestCase):
                 self.assertLessEqual(roi_lbl.xyann[1], 3.5)  # close without touching
                 self.assertEqual(roi_lbl.get_va(), "bottom")
 
-            # Focused spinner & entry box QSS uses unified input background and surrounds only the entry box in orange
+            # Focused spinner & entry box QSS uses unified input background and outlines ONLY the text box
+            # (up/down arrow boxes never get orange borders)
             qss_dark = build_stylesheet(theme_mode="dark")
             qss_light = build_stylesheet(theme_mode="light")
             for qss_mode, pal in ((qss_dark, get_palette("dark")), (qss_light, get_palette("light"))):
-                self.assertIn("QSpinBox::down-button:focus", qss_mode)
-                self.assertIn("QSpinBox::up-button:focus", qss_mode)
-                self.assertIn("QSpinBox::down-button:disabled:focus", qss_mode)
-                self.assertIn("QSpinBox::up-button:disabled:focus", qss_mode)
-                self.assertIn("QSpinBox::down-button:off:focus", qss_mode)
-                self.assertIn("QSpinBox::up-button:off:focus", qss_mode)
                 self.assertIn("QSpinBox QLineEdit, QDoubleSpinBox QLineEdit", qss_mode)
+                self.assertIn("QSpinBox QLineEdit:focus, QDoubleSpinBox QLineEdit:focus", qss_mode)
+                self.assertIn(f"border: 1px solid {pal.orange[0]};", qss_mode)
                 self.assertIn("QComboBox QLineEdit", qss_mode)
                 self.assertIn(f"background-color: {pal.bg_input};", qss_mode)
-                self.assertIn(f"border-right-color: {pal.orange[0]};", qss_mode)
-                self.assertIn(f"border-left-color: {pal.orange[0]};", qss_mode)
+                self.assertNotIn("QSpinBox::down-button:focus", qss_mode)
+                self.assertNotIn("QSpinBox::up-button:focus", qss_mode)
                 self.assertNotIn("QSpinBox:focus::down-button", qss_mode)
                 self.assertNotIn("QSpinBox:focus::up-button", qss_mode)
+            self.assertTrue(win.stick_x_spin.lineEdit().hasFrame())
+            self.assertTrue(win.bin_w_spin.lineEdit().hasFrame())
+            self.assertFalse(win.pixel_size_spin.lineEdit().hasFrame())
 
-            # Switching to Light mode with light background flips ROIs to black
+            # Light mode uses a darkened light canvas background and keeps ROIs in white
             win.set_theme_mode("light")
-            self.assertEqual(to_hex(win.thrsh_axis.patches[-1].get_edgecolor()), "#000000")
-            self.assertEqual(to_hex(win.thrsh_axis.texts[-1].get_color()), "#000000")
+            self.assertEqual(to_hex(win.thrsh_axis.patches[-1].get_edgecolor()), "#ffffff")
+            self.assertEqual(to_hex(win.thrsh_axis.texts[-1].get_color()), "#ffffff")
+            self.assertEqual(to_hex(win.thrsh_fig.get_facecolor()), LIGHT_PALETTE.plot_bg.lower())
+            self.assertNotEqual(LIGHT_PALETTE.plot_bg.lower(), LIGHT_PALETTE.bg_window.lower())
 
-            # Enabling black background in Light mode switches ROIs back to white
+            # Enabling/disabling black background in Light mode keeps ROIs in white
             win.no_background_button.click()
             self.assertTrue(win.no_background_button.isChecked())
             self.assertEqual(to_hex(win.thrsh_axis.patches[-1].get_edgecolor()), "#ffffff")
             self.assertEqual(to_hex(win.thrsh_axis.texts[-1].get_color()), "#ffffff")
 
-            # Returning to light background in Light mode restores black ROIs
             win.no_background_button.click()
             self.assertFalse(win.no_background_button.isChecked())
-            self.assertEqual(to_hex(win.thrsh_axis.patches[-1].get_edgecolor()), "#000000")
-            self.assertEqual(to_hex(win.thrsh_axis.texts[-1].get_color()), "#000000")
+            self.assertEqual(to_hex(win.thrsh_axis.patches[-1].get_edgecolor()), "#ffffff")
+            self.assertEqual(to_hex(win.thrsh_axis.texts[-1].get_color()), "#ffffff")
 
             # Synchronized rotation of Intensity & Thresholding/Mask when Figure angle changes
             asym_stack = Stack(Path("/tmp/rot_sync_test.tif"))
@@ -938,7 +945,32 @@ class TestTheme(unittest.TestCase):
                     win.handle_dropped_paths([roi_file])
                     self.assertEqual(win.ilow_input.text(), "0")
                     self.assertEqual(win.ilow_slider.value(), 0)
+                    self.assertEqual(win.option_combo.currentText(), "ROI")
                     self.assertEqual(win.tabs.currentIndex(), 1)
+                    self.assertEqual(len(win.datastack.rois), 2)
+
+                    # Dropping a mask erases ROIs, sets Analysis Mode to Mask, and resets Ilow to 0
+                    win.ilow_slider.setValue(400)
+                    win.ilow_input.setText("120")
+                    win.handle_dropped_paths([mask_png])
+                    self.assertEqual(win.ilow_input.text(), "0")
+                    self.assertEqual(win.ilow_slider.value(), 0)
+                    self.assertEqual(win.option_combo.currentText(), "Mask")
+                    self.assertEqual(win.datastack.rois, [])
+
+                    # Selecting Thresholding removes mask and ROIs and resets Ilow to 0
+                    win.datastack.rois = list(rois_sample)
+                    win.ilow_slider.setValue(500)
+                    win.ilow_input.setText("150")
+                    win.option_combo.setCurrentText("Thresholding")
+                    win._on_option_activated(win.option_combo.currentIndex())
+                    self.assertEqual(win.option_combo.currentText(), "Thresholding")
+                    self.assertIsNone(win.maskfile)
+                    self.assertIsNone(win.roifile)
+                    self.assertEqual(win.datastack.rois, [])
+                    self.assertTrue(np.all(win._seg_mask == 1))
+                    self.assertEqual(win.ilow_input.text(), "0")
+                    self.assertEqual(win.ilow_slider.value(), 0)
                 from pypolar.ui.dialogs import CropManagerDialog
 
                 crop_dlg = CropManagerDialog(win)
@@ -957,6 +989,7 @@ class TestTheme(unittest.TestCase):
                     # Crop Manager uses 1-based minimums, compact 4-digit spinners, and tight xlim/ylim spacing
                     for sb in crop_dlg.spinboxes:
                         self.assertEqual(sb.minimum(), 1)
+                        self.assertTrue(sb.lineEdit().hasFrame())
                         self.assertLessEqual(sb.width(), 124)
                         self.assertGreaterEqual(sb.lineEdit().width(), 44)
                     self.assertEqual(crop_dlg.current_limits(), (1, 16, 1, 16))
@@ -1206,6 +1239,95 @@ class TestTheme(unittest.TestCase):
             self.assertEqual(int_bar_h, thr_bar_h)
             self.assertEqual(int_canvas_sz, thr_canvas_sz)
 
+            # Thresholding/Mask bottom bar hides its horizontal scrollbar when narrowed,
+            # while still supporting horizontal mouse wheel & drag scrolling
+            prev_win_sz = win.size()
+            try:
+                win.resize(540, 460)
+                win.tabs.setCurrentIndex(1)
+                app.processEvents()
+                thr_strip = win._thrsh_bar_strip
+                thr_hbar = thr_strip.horizontalScrollBar()
+                self.assertEqual(
+                    thr_strip.horizontalScrollBarPolicy(),
+                    Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
+                )
+                self.assertFalse(thr_hbar.isVisible())
+                self.assertGreater(thr_hbar.maximum(), 0)
+                thr_hbar.setValue(0)
+                from PySide6.QtCore import QPoint as _QPoint, QPointF as _QPF
+                from PySide6.QtGui import QMouseEvent as _QME, QWheelEvent as _QWE
+
+                # Horizontal wheel over viewport scrolls right
+                w_ev_h = _QWE(
+                    _QPF(20.0, 12.0),
+                    _QPF(20.0, 12.0),
+                    _QPoint(0, 0),
+                    _QPoint(-120, 0),
+                    Qt.MouseButton.NoButton,
+                    Qt.KeyboardModifier.NoModifier,
+                    Qt.ScrollPhase.NoScrollPhase,
+                    False,
+                )
+                QApplication.sendEvent(thr_strip.viewport(), w_ev_h)
+                after_h = thr_hbar.value()
+                self.assertGreater(after_h, 0)
+
+                # Vertical wheel also scrolls horizontally when strip overflows
+                w_ev_v = _QWE(
+                    _QPF(20.0, 12.0),
+                    _QPF(20.0, 12.0),
+                    _QPoint(0, 0),
+                    _QPoint(0, -120),
+                    Qt.MouseButton.NoButton,
+                    Qt.KeyboardModifier.NoModifier,
+                    Qt.ScrollPhase.NoScrollPhase,
+                    False,
+                )
+                QApplication.sendEvent(thr_strip, w_ev_v)
+                self.assertGreater(thr_hbar.value(), after_h)
+
+                # Dragging horizontally on the viewport also scrolls
+                thr_hbar.setValue(0)
+                QApplication.sendEvent(
+                    thr_strip.viewport(),
+                    _QME(
+                        QEvent.Type.MouseButtonPress,
+                        _QPF(80.0, 12.0),
+                        _QPF(80.0, 12.0),
+                        Qt.MouseButton.LeftButton,
+                        Qt.MouseButton.LeftButton,
+                        Qt.KeyboardModifier.NoModifier,
+                    ),
+                )
+                QApplication.sendEvent(
+                    thr_strip.viewport(),
+                    _QME(
+                        QEvent.Type.MouseMove,
+                        _QPF(30.0, 12.0),
+                        _QPF(30.0, 12.0),
+                        Qt.MouseButton.NoButton,
+                        Qt.MouseButton.LeftButton,
+                        Qt.KeyboardModifier.NoModifier,
+                    ),
+                )
+                QApplication.sendEvent(
+                    thr_strip.viewport(),
+                    _QME(
+                        QEvent.Type.MouseButtonRelease,
+                        _QPF(30.0, 12.0),
+                        _QPF(30.0, 12.0),
+                        Qt.MouseButton.LeftButton,
+                        Qt.MouseButton.NoButton,
+                        Qt.KeyboardModifier.NoModifier,
+                    ),
+                )
+                self.assertGreaterEqual(thr_hbar.value(), 40)
+                self.assertFalse(thr_hbar.isVisible())
+            finally:
+                win.resize(prev_win_sz)
+                app.processEvents()
+
             # Angle tool, contrast, Ilow, Merge Data, Dark, Rotation, Subtraction & Edge Detection tooltips
             self.assertIn(
                 "counter-clockwise from the horizontal axis",
@@ -1226,6 +1348,16 @@ class TestTheme(unittest.TestCase):
             self.assertNotIn("sampled", win.noise_factor_spin.toolTip().lower())
             win._insert_edge_detection_tab()
             try:
+                self.assertIn('QTabBar[accent="blue"]::tab:selected', build_stylesheet("Nunito", "dark"))
+                self.assertIn('QTabBar[accent="blue"]::tab:selected', build_stylesheet("Nunito", "light"))
+                edge_idx = win.tabs.indexOf(win._edge_tab_widget)
+                self.assertGreaterEqual(edge_idx, 0)
+                win.tabs.setCurrentIndex(edge_idx)
+                app.processEvents()
+                self.assertEqual(win.tabs.tabBar().property("accent"), "blue")
+                win.tabs.setCurrentIndex(0)
+                app.processEvents()
+                self.assertEqual(win.tabs.tabBar().property("accent"), "orange")
                 self.assertIn("below this value are not edges", win.canny_low_spin.toolTip())
                 self.assertIn("larger than this value are sure to be edges", win.canny_high_spin.toolTip())
                 self.assertEqual(win.canny_len_spin.toolTip(), "Minimum length for a contour")

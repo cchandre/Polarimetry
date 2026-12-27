@@ -79,7 +79,7 @@ LIGHT_PALETTE = ThemePalette(
     danger_text="#C0463B",
     spin_btn_hover="#DCE3EE",
     table_row_hover="#EEF3FA",
-    plot_bg="#F3F5F8",
+    plot_bg="#C6D0DC",
 )
 
 VALID_THEME_MODES: Tuple[str, ...] = ("dark", "light")
@@ -388,17 +388,17 @@ QFrame#Sidebar QLabel {{
     background: transparent;
 }}
 QLabel#BrandTitle {{
-    font-size: 20px;
+    font-size: 17px;
     font-weight: 700;
     color: {p.orange[0]};
-    letter-spacing: 0.5px;
+    letter-spacing: 0.2px;
 }}
 QLabel#VersionBadge {{
     background-color: {p.bg_card};
     color: {p.orange[0]};
     border: 1px solid {p.border_color};
     border-radius: 9px;
-    padding: 1px 8px;
+    padding: 1px 5px;
     font-size: 11px;
     font-weight: 700;
 }}
@@ -530,6 +530,11 @@ QTabBar::tab:selected {{
     border-bottom: 3px solid {p.orange[0]};
     background-color: {p.bg_window};
 }}
+QTabBar[accent="blue"]::tab:selected {{
+    color: {p.blue[0]};
+    border-bottom: 3px solid {p.blue[0]};
+    background-color: {p.bg_window};
+}}
 
 /* Buttons (fixed vertical height — never stretch when window is resized) */
 QPushButton {{
@@ -575,7 +580,7 @@ QPushButton[variant="primary"] {{
     background-color: {p.green[0]};
     color: #FFFFFF;
     border: none;
-    padding: 5px 16px;
+    padding: 5px 12px;
     min-height: 22px;
     max-height: 22px;
     font-size: 14px;
@@ -592,7 +597,7 @@ QPushButton[variant="primary-danger"] {{
     background-color: {p.red[0]};
     color: #FFFFFF;
     border: none;
-    padding: 5px 16px;
+    padding: 5px 12px;
     min-height: 22px;
     max-height: 22px;
     font-size: 14px;
@@ -887,10 +892,7 @@ QLineEdit:focus, QComboBox:focus {{
     border-color: {p.orange[0]};
 }}
 QSpinBox:focus, QDoubleSpinBox:focus {{
-    border-top-color: {p.orange[0]};
-    border-bottom-color: {p.orange[0]};
-    border-left-color: {p.border_color};
-    border-right-color: {p.border_color};
+    border-color: {p.border_color};
 }}
 QSpinBox[nobuttons="true"]:focus, QDoubleSpinBox[nobuttons="true"]:focus {{
     border-color: {p.orange[0]};
@@ -901,24 +903,35 @@ QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabl
     border-color: {p.border_color};
 }}
 QSpinBox, QDoubleSpinBox {{
-    min-height: 32px;
+    min-height: 30px;
+    max-height: 30px;
     max-width: 160px;
-    padding: 0px 6px;
+    padding: 0px;
     qproperty-alignment: AlignCenter;
 }}
 QSpinBox QLineEdit, QDoubleSpinBox QLineEdit {{
     background-color: {p.bg_input};
     color: {p.text_primary};
-    border: none;
+    border: 1px solid transparent;
     border-radius: 0px;
     padding: 0px 2px;
     min-height: 0px;
     selection-background-color: {p.orange[0]};
     selection-color: {p.text_on_accent};
 }}
+QSpinBox QLineEdit:focus, QDoubleSpinBox QLineEdit:focus {{
+    border: 1px solid {p.orange[0]};
+}}
+QSpinBox[nobuttons="true"] QLineEdit,
+QDoubleSpinBox[nobuttons="true"] QLineEdit,
+QSpinBox[nobuttons="true"] QLineEdit:focus,
+QDoubleSpinBox[nobuttons="true"] QLineEdit:focus {{
+    border: none;
+}}
 QSpinBox QLineEdit:disabled, QDoubleSpinBox QLineEdit:disabled {{
     background-color: {p.bg_window};
     color: {p.text_disabled};
+    border: 1px solid transparent;
 }}
 QComboBox QLineEdit {{
     background-color: {p.bg_input};
@@ -934,19 +947,19 @@ QComboBox QLineEdit:disabled {{
     background-color: {p.bg_window};
     color: {p.text_disabled};
 }}
-QSpinBox QLineEdit:focus, QDoubleSpinBox QLineEdit:focus, QComboBox QLineEdit:focus {{
+QComboBox QLineEdit:focus {{
     border: none;
 }}
 QSpinBox[compact="true"], QDoubleSpinBox[compact="true"] {{
-    min-width: 110px;
-    max-width: 118px;
-    padding: 0px 2px;
+    min-width: 114px;
+    max-width: 122px;
+    padding: 0px;
 }}
 QSpinBox::down-button, QDoubleSpinBox::down-button {{
     subcontrol-origin: border;
     subcontrol-position: left center;
-    width: 32px;
-    height: 32px;
+    width: 30px;
+    height: 30px;
     background-color: {p.bg_hover};
     border: 1px solid {p.border_color};
     border-top-left-radius: 6px;
@@ -955,38 +968,22 @@ QSpinBox::down-button, QDoubleSpinBox::down-button {{
 QSpinBox::up-button, QDoubleSpinBox::up-button {{
     subcontrol-origin: border;
     subcontrol-position: right center;
-    width: 32px;
-    height: 32px;
+    width: 30px;
+    height: 30px;
     background-color: {p.bg_hover};
     border: 1px solid {p.border_color};
     border-top-right-radius: 6px;
     border-bottom-right-radius: 6px;
 }}
-QSpinBox::down-button:focus, QDoubleSpinBox::down-button:focus {{
-    border-top-color: {p.border_color};
-    border-bottom-color: {p.border_color};
-    border-left-color: {p.border_color};
-    border-right-color: {p.orange[0]};
-}}
-QSpinBox::up-button:focus, QDoubleSpinBox::up-button:focus {{
-    border-top-color: {p.border_color};
-    border-bottom-color: {p.border_color};
-    border-right-color: {p.border_color};
-    border-left-color: {p.orange[0]};
-}}
 QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover,
-QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
-QSpinBox::down-button:focus:hover, QDoubleSpinBox::down-button:focus:hover,
-QSpinBox::up-button:focus:hover, QDoubleSpinBox::up-button:focus:hover {{
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover {{
     background-color: {p.spin_btn_hover};
-    border-color: {p.orange[0]};
+    border-color: {p.border_color};
 }}
 QSpinBox::down-button:pressed, QDoubleSpinBox::down-button:pressed,
-QSpinBox::up-button:pressed, QDoubleSpinBox::up-button:pressed,
-QSpinBox::down-button:focus:pressed, QDoubleSpinBox::down-button:focus:pressed,
-QSpinBox::up-button:focus:pressed, QDoubleSpinBox::up-button:focus:pressed {{
-    background-color: {p.orange[0]};
-    border-color: {p.orange[0]};
+QSpinBox::up-button:pressed, QDoubleSpinBox::up-button:pressed {{
+    background-color: {p.spin_btn_hover};
+    border-color: {p.border_color};
 }}
 QSpinBox::down-button:disabled, QDoubleSpinBox::down-button:disabled,
 QSpinBox::up-button:disabled, QDoubleSpinBox::up-button:disabled,
@@ -999,26 +996,6 @@ QSpinBox::up-button:off:hover, QDoubleSpinBox::up-button:off:hover {{
     background-color: {p.bg_card};
     border-color: {p.border_color};
 }}
-QSpinBox::down-button:disabled:focus, QDoubleSpinBox::down-button:disabled:focus,
-QSpinBox::down-button:disabled:focus:hover, QDoubleSpinBox::down-button:disabled:focus:hover,
-QSpinBox::down-button:off:focus, QDoubleSpinBox::down-button:off:focus,
-QSpinBox::down-button:off:focus:hover, QDoubleSpinBox::down-button:off:focus:hover {{
-    background-color: {p.bg_card};
-    border-top-color: {p.border_color};
-    border-bottom-color: {p.border_color};
-    border-left-color: {p.border_color};
-    border-right-color: {p.orange[0]};
-}}
-QSpinBox::up-button:disabled:focus, QDoubleSpinBox::up-button:disabled:focus,
-QSpinBox::up-button:disabled:focus:hover, QDoubleSpinBox::up-button:disabled:focus:hover,
-QSpinBox::up-button:off:focus, QDoubleSpinBox::up-button:off:focus,
-QSpinBox::up-button:off:focus:hover, QDoubleSpinBox::up-button:off:focus:hover {{
-    background-color: {p.bg_card};
-    border-top-color: {p.border_color};
-    border-bottom-color: {p.border_color};
-    border-right-color: {p.border_color};
-    border-left-color: {p.orange[0]};
-}}
 QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
     image: url("{icon_spin_up}");
     width: 14px;
@@ -1029,17 +1006,13 @@ QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
     width: 14px;
     height: 14px;
 }}
-QSpinBox::up-arrow:hover, QDoubleSpinBox::up-arrow:hover {{
+QSpinBox::up-arrow:hover, QDoubleSpinBox::up-arrow:hover,
+QSpinBox::up-arrow:pressed, QDoubleSpinBox::up-arrow:pressed {{
     image: url("{icon_spin_up_hover}");
 }}
-QSpinBox::down-arrow:hover, QDoubleSpinBox::down-arrow:hover {{
-    image: url("{icon_spin_down_hover}");
-}}
-QSpinBox::up-arrow:pressed, QDoubleSpinBox::up-arrow:pressed {{
-    image: url("{icon_spin_up_pressed}");
-}}
+QSpinBox::down-arrow:hover, QDoubleSpinBox::down-arrow:hover,
 QSpinBox::down-arrow:pressed, QDoubleSpinBox::down-arrow:pressed {{
-    image: url("{icon_spin_down_pressed}");
+    image: url("{icon_spin_down_hover}");
 }}
 QSpinBox::up-arrow:disabled, QDoubleSpinBox::up-arrow:disabled,
 QSpinBox::up-arrow:off, QDoubleSpinBox::up-arrow:off {{
@@ -1056,73 +1029,11 @@ QScrollArea#EdgeDetectionTab QLabel {{
 }}
 QScrollArea#EdgeDetectionTab QSpinBox:focus,
 QScrollArea#EdgeDetectionTab QDoubleSpinBox:focus {{
-    border-top-color: {p.blue[0]};
-    border-bottom-color: {p.blue[0]};
-    border-left-color: {p.border_color};
-    border-right-color: {p.border_color};
+    border-color: {p.border_color};
 }}
-QScrollArea#EdgeDetectionTab QSpinBox::down-button:focus,
-QScrollArea#EdgeDetectionTab QDoubleSpinBox::down-button:focus {{
-    border-top-color: {p.border_color};
-    border-bottom-color: {p.border_color};
-    border-left-color: {p.border_color};
-    border-right-color: {p.blue[0]};
-}}
-QScrollArea#EdgeDetectionTab QSpinBox::up-button:focus,
-QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-button:focus {{
-    border-top-color: {p.border_color};
-    border-bottom-color: {p.border_color};
-    border-right-color: {p.border_color};
-    border-left-color: {p.blue[0]};
-}}
-QScrollArea#EdgeDetectionTab QSpinBox::down-button:hover,
-QScrollArea#EdgeDetectionTab QDoubleSpinBox::down-button:hover,
-QScrollArea#EdgeDetectionTab QSpinBox::up-button:hover,
-QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-button:hover,
-QScrollArea#EdgeDetectionTab QSpinBox::down-button:focus:hover,
-QScrollArea#EdgeDetectionTab QDoubleSpinBox::down-button:focus:hover,
-QScrollArea#EdgeDetectionTab QSpinBox::up-button:focus:hover,
-QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-button:focus:hover {{
-    border-color: {p.blue[0]};
-}}
-QScrollArea#EdgeDetectionTab QSpinBox::down-button:pressed,
-QScrollArea#EdgeDetectionTab QDoubleSpinBox::down-button:pressed,
-QScrollArea#EdgeDetectionTab QSpinBox::up-button:pressed,
-QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-button:pressed,
-QScrollArea#EdgeDetectionTab QSpinBox::down-button:focus:pressed,
-QScrollArea#EdgeDetectionTab QDoubleSpinBox::down-button:focus:pressed,
-QScrollArea#EdgeDetectionTab QSpinBox::up-button:focus:pressed,
-QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-button:focus:pressed {{
-    background-color: {p.blue[0]};
-    border-color: {p.blue[0]};
-}}
-QScrollArea#EdgeDetectionTab QSpinBox::down-button:disabled:focus,
-QScrollArea#EdgeDetectionTab QDoubleSpinBox::down-button:disabled:focus,
-QScrollArea#EdgeDetectionTab QSpinBox::down-button:disabled:focus:hover,
-QScrollArea#EdgeDetectionTab QDoubleSpinBox::down-button:disabled:focus:hover,
-QScrollArea#EdgeDetectionTab QSpinBox::down-button:off:focus,
-QScrollArea#EdgeDetectionTab QDoubleSpinBox::down-button:off:focus,
-QScrollArea#EdgeDetectionTab QSpinBox::down-button:off:focus:hover,
-QScrollArea#EdgeDetectionTab QDoubleSpinBox::down-button:off:focus:hover {{
-    background-color: {p.bg_card};
-    border-top-color: {p.border_color};
-    border-bottom-color: {p.border_color};
-    border-left-color: {p.border_color};
-    border-right-color: {p.blue[0]};
-}}
-QScrollArea#EdgeDetectionTab QSpinBox::up-button:disabled:focus,
-QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-button:disabled:focus,
-QScrollArea#EdgeDetectionTab QSpinBox::up-button:disabled:focus:hover,
-QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-button:disabled:focus:hover,
-QScrollArea#EdgeDetectionTab QSpinBox::up-button:off:focus,
-QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-button:off:focus,
-QScrollArea#EdgeDetectionTab QSpinBox::up-button:off:focus:hover,
-QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-button:off:focus:hover {{
-    background-color: {p.bg_card};
-    border-top-color: {p.border_color};
-    border-bottom-color: {p.border_color};
-    border-right-color: {p.border_color};
-    border-left-color: {p.blue[0]};
+QScrollArea#EdgeDetectionTab QSpinBox QLineEdit:focus,
+QScrollArea#EdgeDetectionTab QDoubleSpinBox QLineEdit:focus {{
+    border: 1px solid {p.blue[0]};
 }}
 QScrollArea#EdgeDetectionTab QSpinBox::up-arrow,
 QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-arrow {{
@@ -1133,20 +1044,16 @@ QScrollArea#EdgeDetectionTab QDoubleSpinBox::down-arrow {{
     image: url("{icon_spin_down_blue}");
 }}
 QScrollArea#EdgeDetectionTab QSpinBox::up-arrow:hover,
-QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-arrow:hover {{
+QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-arrow:hover,
+QScrollArea#EdgeDetectionTab QSpinBox::up-arrow:pressed,
+QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-arrow:pressed {{
     image: url("{icon_spin_up_blue_hover}");
 }}
 QScrollArea#EdgeDetectionTab QSpinBox::down-arrow:hover,
-QScrollArea#EdgeDetectionTab QDoubleSpinBox::down-arrow:hover {{
-    image: url("{icon_spin_down_blue_hover}");
-}}
-QScrollArea#EdgeDetectionTab QSpinBox::up-arrow:pressed,
-QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-arrow:pressed {{
-    image: url("{icon_spin_up_white}");
-}}
+QScrollArea#EdgeDetectionTab QDoubleSpinBox::down-arrow:hover,
 QScrollArea#EdgeDetectionTab QSpinBox::down-arrow:pressed,
 QScrollArea#EdgeDetectionTab QDoubleSpinBox::down-arrow:pressed {{
-    image: url("{icon_spin_down_white}");
+    image: url("{icon_spin_down_blue_hover}");
 }}
 QScrollArea#EdgeDetectionTab QSpinBox::up-arrow:disabled,
 QScrollArea#EdgeDetectionTab QDoubleSpinBox::up-arrow:disabled,
@@ -1481,6 +1388,54 @@ def _build_pypolar_style() -> Any:
     return style
 
 
+def _ensure_spinbox_lineedit_frame(widget: Any) -> None:
+    """Enable the frame on a spinbox's internal ``QLineEdit`` so QSS borders paint around only the text box."""
+    from PySide6.QtWidgets import QAbstractSpinBox
+
+    if not isinstance(widget, QAbstractSpinBox):
+        return
+    le = widget.lineEdit()
+    if le is None:
+        return
+    is_nobuttons = (
+        widget.buttonSymbols() == QAbstractSpinBox.ButtonSymbols.NoButtons
+        or bool(widget.property("nobuttons"))
+    )
+    desired = not is_nobuttons
+    if le.hasFrame() != desired:
+        le.setFrame(desired)
+
+
+def _install_spinbox_frame_filter(app: Any) -> None:
+    """Ensure every ``QSpinBox`` / ``QDoubleSpinBox`` in ``app`` paints its focus outline on its entry box only."""
+    from PySide6.QtCore import QEvent, QObject
+    from PySide6.QtWidgets import QAbstractSpinBox
+
+    if hasattr(app, "allWidgets"):
+        for widget in app.allWidgets():
+            if isinstance(widget, QAbstractSpinBox):
+                _ensure_spinbox_lineedit_frame(widget)
+
+    if getattr(app, "_pypolar_spinbox_frame_filter", None) is not None:
+        return
+
+    class _SpinBoxFrameFilter(QObject):
+        def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+            et = event.type()
+            if et in (
+                QEvent.Type.Polish,
+                QEvent.Type.Show,
+                QEvent.Type.FocusIn,
+                QEvent.Type.DynamicPropertyChange,
+            ) and isinstance(obj, QAbstractSpinBox):
+                _ensure_spinbox_lineedit_frame(obj)
+            return False
+
+    flt = _SpinBoxFrameFilter(app)
+    app.installEventFilter(flt)
+    app._pypolar_spinbox_frame_filter = flt
+
+
 def apply_theme(
     app: Any,
     font_family: str = DEFAULT_FONTNAME,
@@ -1522,3 +1477,4 @@ def apply_theme(
     app.setPalette(palette)
     app.setFont(QFont(font_family, DEFAULT_FONTSIZE))
     app.setStyleSheet(build_stylesheet(font_family, theme_mode=mode))
+    _install_spinbox_frame_filter(app)

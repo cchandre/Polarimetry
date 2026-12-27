@@ -28,6 +28,11 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 PKG_DIR = ROOT_DIR / "pypolar"
 OUTPUT_PDF = PKG_DIR / "PyPOLAR_documentation.pdf"
 
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from pypolar.config import __version__, __version_date__
+
 
 def _png_data_uri(raw_png: bytes) -> str:
     return "data:image/png;base64," + base64.b64encode(raw_png).decode("ascii")
@@ -209,7 +214,7 @@ def _build_html() -> str:
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>PyPOLAR v3.0.0 Documentation</title>
+<title>PyPOLAR v{__version__} Documentation</title>
 <style>
   @page {{
     size: A4;
@@ -385,12 +390,12 @@ def _build_html() -> str:
 <div class="hero">
   <div>
     <div class="badges">
-      <span class="badge"><span class="k">version</span><span class="v-green">3.0.0</span></span>
+      <span class="badge"><span class="k">version</span><span class="v-green">{__version__}</span></span>
       <span class="badge"><span class="k">platform</span><span class="v-orange">macOS | Windows | Linux</span></span>
       <span class="badge"><span class="k">PyPI</span><span class="v-blue">Polarimetry</span></span>
       <span class="badge"><span class="k">license</span><span class="v-gray">BSD-2-Clause</span></span>
     </div>
-    <div class="version-line">Version 3.0.0 (December 26, 2026)</div>
+    <div class="version-line">Version {__version__} ({__version_date__})</div>
     <h1>PyPOLAR Documentation</h1>
     <p>PyPOLAR is a Python-based desktop and command-line application designed to analyze polarization-resolved microscopy data, enabling the measurement of molecular orientation and order in biological samples.</p>
   </div>
@@ -400,9 +405,9 @@ def _build_html() -> str:
 <h2>Getting Started</h2>
 <p><strong>Desktop Installers (no Python required):</strong> Download the standalone installer for your OS from the <a href="https://github.com/cchandre/Polarimetry/releases">Latest Release</a>:</p>
 <ul>
-  <li><strong>macOS:</strong> <code>PyPOLAR-3.0.0-macOS.dmg</code> (drag-to-Applications installer with custom PyPOLAR disk icon and <code>.pyroi</code> / <code>.pyreg</code> / <code>.pyfig</code> document icons)</li>
-  <li><strong>Windows:</strong> <code>PyPOLAR-3.0.0-Windows-Setup.exe</code> (native setup with file icon associations) or portable <code>PyPOLAR-3.0.0-Windows.zip</code></li>
-  <li><strong>Linux:</strong> <code>PyPOLAR-3.0.0-x86_64.AppImage</code> (universal single-file app) or <code>pypolar_3.0.0_amd64.deb</code> (Debian/Ubuntu/Mint installer)</li>
+  <li><strong>macOS:</strong> <code>PyPOLAR-{__version__}-macOS-Silicon.dmg</code> (Apple Silicon) or <code>PyPOLAR-{__version__}-macOS-Intel.dmg</code> (Intel) — accept the BSD 2-Clause License to mount <code>PyPOLAR_installer</code>, drag <code>PyPOLAR.app</code> onto <strong>Applications</strong>, and eject (includes custom <code>.pyroi</code> / <code>.pyreg</code> / <code>.pyfig</code> document icons)</li>
+  <li><strong>Windows:</strong> <code>PyPOLAR-{__version__}-Windows-Setup.exe</code> (native setup with license acceptance and file icon associations) or portable <code>PyPOLAR-{__version__}-Windows.zip</code></li>
+  <li><strong>Linux:</strong> <code>PyPOLAR-{__version__}-Linux-x86_64.AppImage</code> (universal single-file app) or <code>PyPOLAR-{__version__}-Linux-amd64.deb</code> (Debian/Ubuntu/Mint installer)</li>
 </ul>
 <p><strong>Via PyPI:</strong> Install on any OS (Windows, macOS, Linux) with <code>pip install Polarimetry</code>. See <a href="#pypi">Install and Run PyPOLAR with PyPI</a> for details.</p>
 
@@ -418,13 +423,13 @@ def _build_html() -> str:
 <p>PyPOLAR is based on a code originally developed by <strong>Sophie Brasselet</strong> (Institut Fresnel, CNRS).</p>
 
 <div class="callout">
-  <strong>Highlights in Version 3.0.0:</strong>
+  <strong>Highlights in Version {__version__}:</strong>
   <ul style="margin-bottom: 2px;">
-    <li><strong>Modern PySide6 (Qt 6) UI (Dark &amp; Light Themes):</strong> Complete refactor from CustomTkinter/tksheet to PySide6 + Matplotlib QtAgg with one-click Dark/Light theme switching (<code>Ctrl+Shift+T</code>), drag-and-drop loading, persistent <code>QSettings</code> preferences, <strong>File → Open Recent</strong>, <strong>Check for Updates</strong>, and crisp HiDPI icons.</li>
-    <li><strong>Collapsible Histogram &amp; Instant Auto-Thresholding:</strong> Expandable intensity histogram drawer above <code>ILow</code> with instant <code>Otsu</code>, <code>Triangle</code>, <code>Li</code>, and percentile (<code>P75</code>–<code>P95</code>) thresholding applied directly on selection.</li>
-    <li><strong>ImageJ-Style ROIs, Hover Handles &amp; Undo/Redo:</strong> Polygon/Freeform, Rectangle, and Ellipse ROIs via the <strong>Add ROI | ⚙</strong> split button; hover handles for move, rotate, resize, and vertex editing; multi-step <strong>Undo / Redo ROI</strong> (<code>Ctrl+Z</code> / <code>Ctrl+Shift+Z</code>); ImageJ <strong>ROI Options</strong> &amp; <strong>Selection</strong> menu; and ImageJ <code>.zip</code> / <code>.roi</code> export.</li>
+    <li><strong>Modern PySide6 (Qt 6) UI (Dark &amp; Light Themes):</strong> Complete refactor from CustomTkinter/tksheet to PySide6 + Matplotlib QtAgg matching your desktop theme on startup (toggle anytime via <code>Ctrl+Shift+T</code>), opening at 2/3 screen height (freely resizable with scrollbars), with a collapsible left sidebar (<code>Ctrl+B</code>), click-to-jump sliders, drag-and-drop loading (TIFFs, folders, <code>.pyfig</code>, ROIs, <code>.png</code> masks, <code>.pyreg</code>, <code>.json</code>), <strong>File → Open Recent</strong>, <strong>Check for Updates</strong>, and one-click desktop mail <strong>Report Bug</strong>.</li>
+    <li><strong>Streamlined Thresholding, Mask &amp; Synchronized Rotation:</strong> Interactive <code>Ilow</code> and <code>Transparency</code> controls with automatic <code>Ilow = 0</code> reset and Analysis Mode switching when loading or dropping ROIs/masks, synchronized figure rotation across <strong>Intensity</strong> and <strong>Thresholding / Mask</strong>, white ROI outlines, and a blue-accented <strong>Edge Detection</strong> tab.</li>
+    <li><strong>ImageJ-Style ROIs, Hover Handles &amp; Undo/Redo:</strong> Polygon/Freeform, Rectangle, and Ellipse ROIs via the <strong>Add ROI | ⚙</strong> split button (with scroll-wheel or <code>[</code>/<code>]</code>/<code>Q</code>/<code>E</code> rotation while drawing); hover handles for move, rotate, resize, and vertex editing; multi-step <strong>Undo / Redo ROI</strong> (<code>Ctrl+Z</code> / <code>Ctrl+Shift+Z</code>); ImageJ <strong>ROI Options</strong> &amp; <strong>Selection</strong> menu; and ImageJ <code>.zip</code> / <code>.roi</code> export.</li>
     <li><strong>Upgraded 4POLAR Registration &amp; Calibration Matrix Editor:</strong> Case-insensitive <code>whitelight</code> matching, unified interactive <strong>Registration Quality</strong> window with synchronized 2×2 zoom/pan, two-stage <strong>Pearson &amp; Manders optimization</strong>, and an interactive <strong>4POLAR Calibration Matrix</strong> editor with live condition number κ(K) and K<sup>+</sup> pseudo-inverse inspection.</li>
-    <li><strong>Results Highlighting, Docked Figures, Colorbar Generator &amp; Headless CLI:</strong> Optional <strong>Results</strong> table (click any ROI row to highlight it on both canvases) and docked <strong>Figures</strong> tab with linked zoom/pan, built-in <strong>Colorbar Generator</strong> with live preview, <code>.json</code> analysis parameters, and Qt-free CLI batch mode.</li>
+    <li><strong>Results Highlighting, Docked Figures, Colorbar Generator &amp; Headless CLI:</strong> Optional <strong>Results</strong> table (click any ROI row to highlight it on both canvases), docked <strong>Figures</strong> tab with drag-to-reorder cards, <strong>Undock / Redock</strong>, and synchronized zoom/pan, built-in <strong>Colorbar Generator</strong> with live preview and physical bounds, <code>.json</code> analysis parameters, and Qt-free CLI batch mode with <code>auto:*</code> thresholding.</li>
   </ul>
 </div>
 
@@ -466,7 +471,7 @@ def _build_html() -> str:
   <li><a href="#tab-intensity">Tab: Intensity</a></li>
   <li><a href="#tab-thresholding">Tab: Thresholding / Mask</a></li>
   <li><a href="#tab-results">Tab: Results (Summary Statistics)</a></li>
-  <li><a href="#tab-figures">Tab: Figures &amp; Linked Zoom / Pan</a></li>
+  <li><a href="#tab-figures">Tab: Figures &amp; Synchronized Zoom / Pan</a></li>
   <li><a href="#tab-options">Tab: Options</a></li>
   <li><a href="#tab-advanced">Tab: Advanced</a></li>
   <li><a href="#toolbar">Navigation Toolbar</a></li>
@@ -488,32 +493,33 @@ def _build_html() -> str:
 
 <a id="left-panel"></a>
 <h2>1. Left Panel, Menu Bar &amp; Shortcuts</h2>
-<p>The persistent left sidebar organizes the core analysis workflow: select a polarimetry method, load data, pick an analysis mode, manage ROIs, and click <strong>Run Analysis</strong>.</p>
+<p>The collapsible left sidebar (toggle between full and compact icon mode via <code>Ctrl+B</code> or the edge toggle wedge) organizes the core analysis workflow: select a polarimetry method, load data, pick an analysis mode, manage ROIs, and click <strong>Run Analysis</strong>. PyPOLAR opens at 2/3 of screen height and can be resized freely (scrollbars appear automatically when compact).</p>
 
 <h3>Select a Polarimetry Method</h3>
 <p>Choose from <code>1PF</code>, <code>CARS</code>, <code>SRS</code>, <code>SHG</code>, <code>2PF</code>, <code>4POLAR 2D</code>, or <code>4POLAR 3D</code> (see <a href="#methods">Polarimetry Methods</a>). Selecting <code>4POLAR 2D</code> or <code>4POLAR 3D</code> launches the 4POLAR <a href="#registration">Image Registration</a> prompt.</p>
 
 <h3>Open Data &amp; Drag-and-Drop</h3>
+<p>Use the <strong>Open Data</strong> menu in the left sidebar, the <strong>File</strong> menu, or drag and drop onto the workspace:</p>
 <ul>
-  <li><strong>Open file</strong> (<code>Ctrl+O</code>): select a single <code>.tif</code> or <code>.tiff</code> polarimetry stack.</li>
-  <li><strong>Open folder</strong> (<code>Ctrl+Shift+O</code>): select a folder of <code>.tif</code>/<code>.tiff</code> stacks for batch analysis.</li>
-  <li><strong>Open figure:</strong> open a saved <code>.pyfig</code> pickled PyPOLAR figure.</li>
-  <li><strong>Open Recent</strong> (<code>File → Open Recent</code>): quickly reopen recently used files, folders, or <code>.pyfig</code> files. Window geometry, last directory, method, pixel size, and export preferences persist across sessions via <code>QSettings</code>.</li>
-  <li><strong>Drag and Drop:</strong> drag a TIFF stack, multiple TIFF files, a folder, or a <code>.pyfig</code> file directly onto the main window.</li>
+  <li><strong>Open File...</strong> (<code>Ctrl+O</code>): select a single <code>.tif</code> or <code>.tiff</code> polarimetry stack.</li>
+  <li><strong>Open Folder...</strong> (<code>Ctrl+Shift+O</code>): select a folder of <code>.tif</code>/<code>.tiff</code> stacks for batch analysis.</li>
+  <li><strong>Open Figure...:</strong> open a saved <code>.pyfig</code> pickled PyPOLAR figure.</li>
+  <li><strong>Open Recent</strong> (<code>File → Open Recent</code>): quickly reopen recently used files, folders, or <code>.pyfig</code> files. Window position, last directory, and recent paths persist via <code>QSettings</code>, while each session starts with default analysis/export parameters and matches your desktop theme (use <strong>Save Parameters</strong> / <strong>Load Parameters</strong> for custom presets).</li>
+  <li><strong>Drag and Drop:</strong> drag a TIFF stack, multiple TIFF files, a folder, a <code>.pyfig</code> figure, <code>.pyroi</code>/<code>.roi</code>/<code>.zip</code> ROIs, a <code>.png</code> binary mask (validated against the loaded stack dimensions), a <code>.pyreg</code> file, or a <code>.json</code> parameters file directly onto the main window.</li>
 </ul>
 
 <h3>Select the Analysis Mode</h3>
 <ul>
-  <li><strong>Thresholding:</strong> Define intensity threshold levels (<code>ILow</code>, manually or via Auto-thresholding) and optional ROIs inside PyPOLAR.</li>
-  <li><strong>Mask:</strong> Apply external binary segmentation masks (<code>.png</code> files in a selected folder whose filenames match each stack stem identically).</li>
-  <li><strong>ROI:</strong> Apply external ROI files (<code>.pyroi</code>, ImageJ <code>.roi</code>, or ImageJ <code>.zip</code> files in a selected folder whose filenames match each stack stem identically).</li>
+  <li><strong>Thresholding:</strong> Clears any active mask and ROIs and resets <code>Ilow</code> to <code>0</code>. Define intensity threshold levels (<code>Ilow</code>) and optional ROIs inside PyPOLAR.</li>
+  <li><strong>Mask:</strong> Load external <code>.png</code> binary segmentation masks (clears existing ROIs, resets <code>Ilow</code> to <code>0</code>, and switches to <strong>Mask</strong> mode). Matching stack filenames are required for <strong>batch</strong> analysis with multiple masks, but not for single-stack analysis or a single mask file.</li>
+  <li><strong>ROI:</strong> Load external ROI files (<code>.pyroi</code>, ImageJ <code>.roi</code>, or <code>.zip</code>; clears any active mask, resets <code>Ilow</code> to <code>0</code>, and switches to <strong>ROI</strong> mode). Matching stack filenames are required for <strong>batch</strong> analysis with multiple ROI files, but not for single-stack analysis or a single ROI file.</li>
 </ul>
 
 <h3>Regions of Interest, Figures &amp; Actions</h3>
 <ul>
   <li><strong>Add ROI | ⚙ / ROI Manager:</strong> Draw new ROIs, click the attached <strong>⚙</strong> button for ROI shape and ImageJ-style geometric transforms, or open the ROI Manager table (<code>Ctrl+M</code>).</li>
   <li><strong>Crop Manager:</strong> Open directly from the <strong>Figures</strong> section of the left sidebar (or <strong>Tools → Crop Manager</strong>).</li>
-  <li><strong>Run Analysis</strong> (<code>Ctrl+R</code>): Runs analysis on a <strong>background thread</strong> with a live progress bar and a <strong>Cancel</strong> button in the status bar so large folder batches never freeze the interface. Stacks are analyzed in 8- or 16-bit precision (32-bit images are converted to 16-bit).</li>
+  <li><strong>Run Analysis</strong> (<code>Ctrl+R</code>): Runs analysis on a <strong>background thread</strong> with a live progress bar; while running, the button switches to a square stop icon (<strong>Cancel Analysis</strong>). Stacks are analyzed in 8- or 16-bit precision (32-bit images are converted to 16-bit).</li>
   <li><strong>Close Figures</strong> (<code>Ctrl+Shift+W</code>): Closes all floating output figures and clears the <strong>Figures</strong> tab.</li>
 </ul>
 
@@ -521,13 +527,14 @@ def _build_html() -> str:
   <tr><th>Shortcut</th><th>Action</th></tr>
   <tr><td><code>Ctrl+O</code> / <code>Ctrl+Shift+O</code></td><td>Open TIFF file / Open folder (on macOS, <code>Ctrl</code> = <code>Cmd</code>)</td></tr>
   <tr><td><code>Ctrl+R</code> / <code>Ctrl+M</code></td><td>Run Analysis / Open ROI Manager</td></tr>
-  <tr><td><code>Ctrl+I</code></td><td>Toggle Live Fit Inspector (hover modulation curve)</td></tr>
+  <tr><td><code>Ctrl+I</code></td><td>Toggle Live Fit Inspector (<code>1PF</code>)</td></tr>
   <tr><td><code>Ctrl+Z</code> / <code>Ctrl+Shift+Z</code></td><td>Undo / Redo ROI modification</td></tr>
+  <tr><td><code>Ctrl+B</code></td><td>Show / Hide Left Panel (compact icon mode)</td></tr>
   <tr><td><code>Ctrl+Shift+T</code></td><td>Toggle Dark / Light theme</td></tr>
   <tr><td><code>Ctrl+Shift+W</code> / <code>Ctrl+Q</code></td><td>Close All Figures / Quit PyPOLAR</td></tr>
   <tr><td><code>←</code> / <code>→</code></td><td>Step backward / forward through stack polarization slices</td></tr>
   <tr><td><code>Backspace</code> / <code>Delete</code></td><td>Undo last polygon vertex while drawing an ROI</td></tr>
-  <tr><td><code>[</code> / <code>]</code> or <code>Q</code> / <code>E</code></td><td>Rotate rectangle or ellipse by ±5° while drawing (<code>Shift</code> for ±1°)</td></tr>
+  <tr><td><code>Scroll wheel</code>, <code>[</code>/<code>]</code>, or <code>Q</code>/<code>E</code></td><td>Rotate rectangle or ellipse while drawing (<code>Shift</code> for ±1°)</td></tr>
   <tr><td><code>Esc</code></td><td>Cancel active ROI drawing, drag, or angle measurement</td></tr>
 </table>
 
@@ -535,44 +542,44 @@ def _build_html() -> str:
 <h2>2. Intensity Tab</h2>
 <p>Displays the dark-subtracted total intensity image (sum over all polarization angles when the <strong>Stack Slice</strong> slider is at <code>T</code>) or individual slice <code>n</code>. Axis limits are automatically clamped to the exact image dimensions.</p>
 <ul>
-  <li><strong>Stack Slice Navigation:</strong> Drag the bottom-right slider or press <code>←</code> / <code>→</code> to inspect individual slices.</li>
-  <li><strong>Contrast Slider:</strong> Adjusts display contrast on the right rail (also applied to output Intensity figures without changing numerical results).</li>
-  <li><strong>Angle &amp; Distance Tool:</strong> Click the angle/ruler button on the right rail to draw a segment and read its counter-clockwise angle (°) and length (in pixels, or in µm when pixel size is entered in <code>px (nm)</code> below). Press <code>Esc</code> or click again to exit.</li>
-  <li><strong>Direct ROI Editing:</strong> Hover over any ROI to move, rotate, resize, or adjust polygon vertices directly on the Intensity image.</li>
+  <li><strong>Stack Slice Navigation:</strong> Click anywhere on the slider to jump directly, drag, or press <code>←</code> / <code>→</code> to inspect individual slices.</li>
+  <li><strong>Contrast Slider:</strong> Adjusts display contrast on the right rail (click anywhere on the track to jump). The chosen contrast is used for the Intensity images in output figures without changing numerical results.</li>
+  <li><strong>Angle &amp; Distance Tool:</strong> Click the angle/ruler button on the right rail to draw a segment and read its counter-clockwise angle from the horizontal axis (°) and length (in pixels, or in µm when pixel size is entered in <code>px (nm)</code> below). Press <code>Esc</code> or click again to exit.</li>
+  <li><strong>Direct ROI Editing &amp; Synchronized Rotation:</strong> Hover over any ROI to move, rotate, resize, or adjust polygon vertices directly on the Intensity image. Changing <strong>Figure (°)</strong> in <strong>Advanced → Rotation &amp; Reference Angle</strong> rotates both <strong>Intensity</strong> and <strong>Thresholding / Mask</strong> synchronously.</li>
 </ul>
 
 <a id="tab-thresholding"></a>
 <h2>3. Thresholding / Mask Tab</h2>
-<p>Displays the dark-subtracted total intensity image filtered by <code>ILow</code>, with interactive thresholding and mask tools.</p>
+<p>Displays the dark-subtracted total intensity image filtered by <code>Ilow</code> (at the exact same canvas height as the <strong>Intensity</strong> tab), with interactive thresholding and mask tools.</p>
 
-<h3>Intensity Control (<code>ILow</code>) &amp; Auto-Thresholding <span class="pill-new">NEW in v3.0</span></h3>
+<h3>Intensity Control (<code>Ilow</code>) &amp; Transparency</h3>
 <ul>
-  <li><strong>Collapsible Intensity Histogram:</strong> Click the triangle above the <code>ILow</code>–Transparency bar to expand or collapse the live intensity histogram drawer (collapsed by default) with its vertical cutoff indicator and retained-pixel percentage.</li>
-  <li><strong>Instant Auto-Thresholding:</strong> Select <code>Otsu</code>, <code>Triangle</code>, <code>Li</code>, <code>P75</code>, <code>P85</code>, <code>P90</code>, or <code>P95</code> (default: <code>None</code>) to compute and apply <code>ILow</code> immediately.</li>
-  <li><strong>Manual Control:</strong> Adjust <code>ILow</code> via the slider or numeric input box; the value used is recorded in the Results table and Excel workbook.</li>
+  <li><strong>Manual Control:</strong> Click anywhere along the <code>Ilow</code> slider to jump directly, drag it, or enter a value in the numeric input box and press <code>Enter</code>. The value used is recorded in the Results table and Excel workbook. <em>(Automatic methods <code>auto:otsu</code>, <code>auto:triangle</code>, <code>auto:li</code>, and <code>auto:p75</code>–<code>auto:p95</code> are available in <a href="#cli">Headless CLI Batch Mode</a>.)</em></li>
+  <li><strong>Transparency:</strong> Adjust the visibility of below-threshold background pixels (<code>0%</code>–<code>100%</code>) via the bottom-right slider. Visualization only—does not affect analysis.</li>
 </ul>
 
 <h3>Visualization &amp; Tools (Right Rail)</h3>
 <ul>
-  <li><strong>Contrast &amp; Transparency:</strong> Adjust display contrast (right rail) and below-threshold Transparency (bottom bar). Visualization only—does not affect analysis.</li>
-  <li><strong>Colormap &amp; Background Mode:</strong> Toggle colormap between <code>hot</code> and <code>gray</code>, and switch between dark and light backgrounds.</li>
-  <li><strong>Export Mask:</strong> Save a binary <code>.png</code> mask from ROIs, intensity threshold, or both. Exported files append <code>_roi</code> (or <code>_roi#</code> with per-ROI export) and/or <code>_intensity</code>; remove these suffixes to reuse the mask as an external mask.</li>
-  <li><strong>Edge Detection:</strong> Toggles the <strong>Edge Detection</strong> tab (button remains blue while active).</li>
+  <li><strong>Contrast:</strong> Adjust display contrast on the right rail (click icon to toggle <code>0.5</code> / <code>1.0</code>). Does not affect analysis.</li>
+  <li><strong>Colormap &amp; Background Mode:</strong> Toggle colormap between <code>hot</code> and <code>gray</code>, and toggle a dark/black canvas background for contrast. ROIs are drawn with crisp white outlines (and a slightly darkened light-mode canvas background for visibility).</li>
+  <li><strong>Export Mask:</strong> Save a binary <code>.png</code> mask from ROIs, intensity threshold, or both (respects <strong>Per ROI</strong>). Exported files append <code>_roi</code> (or <code>_roi#</code>) and/or <code>_intensity</code>; for <strong>batch</strong> analysis with multiple masks, rename exported masks to match each stack stem identically (not required for single-stack analysis or a single mask file).</li>
+  <li><strong>Edge Detection:</strong> Toggles the <strong>Edge Detection</strong> tab (both the rail button and the selected tab title/underline highlight in blue while active).</li>
 </ul>
 
 <a id="tab-results"></a>
 <h2>4. Results Tab (Summary Statistics) <span class="pill-new">NEW in v3.0</span></h2>
-<p>Enable <strong>Dock results in Results tab</strong> in <strong>Options → Export</strong> to display per-stack and per-ROI summary statistics directly inside PyPOLAR after each analysis—including file name, ROI index, labels, pixel count, <code>ILow</code>, <code>MeanRho</code>, <code>StdRho</code>, <code>MeanPsi</code>, <code>StdPsi</code>, <code>S2</code>, <code>S4</code>, <code>SSHG</code>, and <code>MeanEta</code> (according to the active method).</p>
+<p>Enable <strong>Dock results in Results tab</strong> in <strong>Options → Export</strong> to display per-stack and per-ROI summary statistics directly inside PyPOLAR after each analysis—including file name, ROI index, labels, pixel count, <code>Ilow</code>, <code>MeanRho</code>, <code>StdRho</code>, <code>MeanPsi</code>, <code>StdPsi</code>, <code>S2</code>, <code>S4</code>, <code>SSHG</code>, and <code>MeanEta</code> (according to the active method).</p>
 <ul>
   <li><strong>Click-to-Highlight ROI:</strong> Clicking any ROI row in the table highlights the corresponding ROI outline in orange on both the <strong>Intensity</strong> and <strong>Thresholding / Mask</strong> canvases.</li>
   <li><strong>Copy Table / Copy Selected / Export CSV / Clear:</strong> Copy full or selected rows as TSV to clipboard, export to <code>.csv</code>, or clear accumulated rows.</li>
 </ul>
 
 <a id="tab-figures"></a>
-<h2>5. Figures Tab &amp; Linked Zoom / Pan <span class="pill-new">NEW in v3.0</span></h2>
+<h2>5. Figures Tab &amp; Synchronized Zoom / Pan <span class="pill-new">NEW in v3.0</span></h2>
 <ul>
-  <li><strong>Docked Figures View:</strong> Enable <strong>Dock output figures in Figures tab</strong> in <strong>Options → Export</strong> to view generated Intensity, Composite, Sticks, and Histogram plots inside one organized multi-column tab instead of multiple floating windows.</li>
-  <li><strong>Linked Zoom / Pan:</strong> Enable <strong>Link zoom / pan across figures</strong> in <strong>Options → Preferences for Figures</strong> so zooming or panning any Intensity, Composite, or Sticks view automatically synchronizes <code>xlim</code> / <code>ylim</code> across all linked views for that stack.</li>
+  <li><strong>Docked Figures View:</strong> Enable <strong>Dock figures in Figures tab</strong> in <strong>Options → Export</strong> to view generated Intensity, Composite, Sticks, and Histogram plots inside one organized multi-column scrollable tab instead of multiple floating windows. Scroll smoothly up and down even when hovering over a figure.</li>
+  <li><strong>Drag-to-Reorder &amp; Undock / Redock:</strong> Drag any figure card's title bar (<code>⋮⋮</code>) to rearrange figures inside the tab. Click <strong>Undock</strong> to pop a figure into a standalone window, and click <strong>Redock</strong> on its toolbar to return it to the <strong>Figures</strong> tab.</li>
+  <li><strong>Synchronized Zoom / Pan:</strong> Enable <strong>Synchronize zoom / pan across figures</strong> in <strong>Options → Preferences for Figures</strong> so zooming or panning any Intensity, Composite, or Sticks view automatically synchronizes <code>xlim</code> / <code>ylim</code> across all synchronized views for that stack.</li>
 </ul>
 
 <a id="tab-options"></a>
@@ -580,29 +587,29 @@ def _build_html() -> str:
 <h3>Figures &amp; Variables</h3>
 <ul>
   <li><strong>Figures (Show / Save):</strong> Independently toggle display and saving for <strong>Composite</strong> (color-coded pixel map), <strong>Sticks</strong> (orientation sticks colored by variable <em>C</em>), <strong>Histogram</strong> (polar histograms for ρ and η), and <strong>Intensity</strong> (with numbered ROIs).</li>
-  <li><strong>Variables:</strong> Choose which variables to plot/save. Activate the top-right toggle to edit colorbar <strong>Min</strong> and <strong>Max</strong> bounds (except ρ, fixed to [0°, 180°)).</li>
+  <li><strong>Variables:</strong> Choose which variables to plot/save. Activate the top-right toggle to edit colorbar <strong>Min</strong> and <strong>Max</strong> bounds (except ρ, fixed to [0°, 180°)). Physical bounds are enforced: ψ ∈ [0, 180], S<sub>2</sub> ∈ [0, 1], and S<sub>4</sub>, S<sub>SHG</sub> ∈ [−1, 1].</li>
 </ul>
 <h3>Preferences for Figures</h3>
 <ul>
-  <li><strong>Axes on figures / Colorbar on figures / Scale bar on figures / Colorblind-friendly palettes:</strong> Update displayed and saved figures interactively. When <strong>Scale bar on figures</strong> is enabled (with <code>px (nm) &gt; 0</code> on the <strong>Intensity</strong> tab), a calibrated scale bar (Auto ~20% width or custom length in µm, configurable corner and color) is rendered on Intensity, Composite, and Sticks figures.</li>
-  <li><strong>Link zoom / pan across figures</strong> (Intensity and Thresholding / Mask canvases are always coupled).</li>
-  <li><strong>Pixels per stick (horizontal / vertical)</strong> and <strong>Histogram bins</strong> (default <code>60</code>, step <code>5</code>).</li>
+  <li><strong>Axes on figures / Colorbar on figures / Colorblind-friendly palettes / Synchronize zoom / pan across figures:</strong> Update displayed and saved figures interactively (Intensity and Thresholding / Mask canvases are always coupled).</li>
+  <li><strong>Stick spacing X / Stick spacing Y</strong> and <strong>Histogram bins</strong> (default <code>60</code>, step <code>5</code>).</li>
+  <li><strong>Scale bar on figures:</strong> When enabled (with <code>px (nm) &gt; 0</code> on the <strong>Intensity</strong> tab), renders a calibrated scale bar (<strong>Length (µm)</strong> set to <code>Auto</code> ~20% width or custom, <strong>Corner</strong>, and <strong>Color</strong>) on the Intensity tab and Intensity, Composite, and Sticks figures.</li>
 </ul>
 <h3>Export &amp; Tools</h3>
 <ul>
-  <li><strong>Export Card:</strong> Choose <strong>Figure format</strong> (<code>.pdf</code> default, <code>.png</code>, <code>.jpeg</code>, <code>.tif</code>, <code>.tif(ImageJ)</code>, or <code>.pyfig</code>), data exports (<code>Data (.csv)</code>, <code>Data (.mat)</code>, <code>Mean values (.xlsx)</code>, <code>Movie (.gif)</code>), the <strong>Per ROI</strong> toggle in the card header, and—below the divider—<strong>Dock results in Results tab</strong> and <strong>Dock output figures in Figures tab</strong>.</li>
-  <li><strong>Tools Card:</strong> <strong>Individual Fit</strong>, <strong>Live Inspector</strong> (<code>Ctrl+I</code>, floating window updating I(α) vs. fit, residuals, χ², and R² live as the cursor moves over any Composite figure, with click-to-lock), <strong>Merge Data</strong>, <strong>Colorbars...</strong> (built-in PyPOLAR Colorbar Generator with live preview), and—below the divider—<strong>Save Parameters... / Load Parameters...</strong> <span class="pill-new">NEW</span> for shareable <code>.json</code> configurations. Use the reset icon on the <strong>Figures</strong> header to clear all table selections.</li>
+  <li><strong>Export Card:</strong> Choose <strong>Figure format</strong> (<code>.pdf</code> default, <code>.png</code>, <code>.jpeg</code>, <code>.tif</code>, <code>.tif (ImageJ)</code>, or <code>.pyfig</code>), data exports (<code>Data (.csv)</code>, <code>Data (.mat)</code>, <code>Mean values (.xlsx)</code>, <code>Movie (.gif)</code>), the <strong>Per ROI</strong> toggle in the card header, and—below the divider—<strong>Dock results in Results tab</strong> and <strong>Dock figures in Figures tab</strong>.</li>
+  <li><strong>Tools Card:</strong> <strong>Live Fit Inspector</strong> (<code>Ctrl+I</code>, for <code>1PF</code>—floating window updating I(α) vs. fit, residuals, χ², and R² live as the cursor moves over any Composite figure, with click-to-lock and <strong>Open Full Fit</strong>), <strong>Merge Data</strong> (select <code>.csv</code> or <code>.mat</code> in Export to concatenate files in a folder; also check Show/Save Histogram and variables to concatenate histograms), <strong>Colorbars</strong> (built-in PyPOLAR Colorbar Generator with live preview), and—below the divider—<strong>Save Parameters / Load Parameters</strong> <span class="pill-new">NEW</span> for shareable <code>.json</code> configurations. Use the reset icon on the <strong>Figures</strong> header to clear all table selections.</li>
 </ul>
 
 <a id="tab-advanced"></a>
 <h2>7. Advanced Tab</h2>
 <ul>
-  <li><strong>Dark Background:</strong> Shows automatic <strong>Calculated dark value</strong>; enable the toggle to enter a manual <strong>Used dark value</strong> (minimum <code>480</code> for <code>1PF</code>).</li>
-  <li><strong>Spatial Binning:</strong> Convolves the stack with a uniform <code>Bin width × Bin height</code> kernel to improve SNR on weak signals.</li>
+  <li><strong>Dark Signal:</strong> Shows automatic <strong>Calculated dark value</strong>; enable the toggle to enter a manual <strong>Used dark value</strong> (for <code>1PF</code>, use a dark value greater than <code>480</code>).</li>
+  <li><strong>Spatial Binning:</strong> Convolves the stack with a uniform <code>Bin width (px) × Bin height (px)</code> kernel to improve SNR on weak signals.</li>
   <li><strong>Polarization:</strong> Displays the <strong>Offset angle (°)</strong> (enable toggle to edit) and switches polarization direction (<strong>Clockwise / Counter-CW</strong>).</li>
-  <li><strong>Rotation &amp; Reference:</strong> Set <strong>Stick (°)</strong>, <strong>Figure (°)</strong> (positive = counter-clockwise), and <strong>Reference (°)</strong> for normalizing ρ.</li>
+  <li><strong>Rotation &amp; Reference Angle:</strong> Set <strong>Stick (°)</strong>, <strong>Figure (°)</strong> (positive = counter-clockwise, negative = clockwise; rotates both <strong>Intensity</strong> and <strong>Thresholding / Mask</strong> tabs synchronously), and <strong>Reference angle (°)</strong> for normalizing ρ (defined in the rotated figure when combined with Figure rotation).</li>
   <li><strong>Disk Cone / Calibration Data (shown for 1PF &amp; 4POLAR):</strong> For <code>1PF</code>, select a bundled or custom <code>.mat</code> disk cone, visualize it, or launch <a href="#calibration">Disk Cone Calibration</a>. For <code>4POLAR</code>, open the interactive <strong>4POLAR Calibration Matrix</strong> editor (read-only <strong>Editable</strong> switch off by default, live condition number κ(K), read-only <strong>K<sup>+</sup></strong> pseudo-inverse toggle, Load, and Export as <code>Calib_YYMMDD_nD.txt</code>) and choose the quadrant polarization mapping (<strong>4POLAR order</strong>).</li>
-  <li><strong>Background Intensity Removal:</strong> Set sample bin size, click <strong>Pick Center on Intensity Image</strong>, and adjust <strong>Subtraction factor</strong> (<code>0–1</code>) to subtract a weighted local background across the stack.</li>
+  <li><strong>Background Intensity Removal:</strong> Set <code>Bin width (px)</code> and <code>Bin height (px)</code>, click <strong>Pick Center on Intensity Image</strong>, and adjust <strong>Subtraction factor</strong> (<code>0–1</code>) to subtract a weighted local background across the stack.</li>
 </ul>
 
 <a id="toolbar"></a>
@@ -610,10 +617,10 @@ def _build_html() -> str:
 <p>Available on the <strong>Intensity</strong> tab, <strong>Thresholding / Mask</strong> tab, <strong>Registration Quality</strong> dialog, and all output figures:</p>
 <ul>
   <li><strong>Home / Back / Forward:</strong> Reset to image bounds or navigate view history.</li>
-  <li><strong>Pan / Zoom:</strong> Left-drag pans; right-drag zooms (hold <code>x</code>, <code>y</code>, or <code>Ctrl</code> to constrain axis or aspect ratio).</li>
-  <li><strong>Zoom-to-Rectangle:</strong> Drag a box to zoom into a region.</li>
-  <li><strong>Save:</strong> Export canvas directly (<code>.png</code>, <code>.pdf</code>, <code>.svg</code>, <code>.tif</code>, <code>.jpg</code>, <code>.eps</code>, <code>.webp</code>).</li>
-  <li><strong>Live Readout:</strong> Displays cursor <code>(x, y)</code>, intensity, and parameter value / histogram bin count.</li>
+  <li><strong>Pan / Zoom:</strong> Left-drag pans; right-drag zooms (hold <code>x</code> or <code>y</code> to lock to one axis, or <code>Ctrl</code> for aspect ratio; omitted on Histogram figures).</li>
+  <li><strong>Zoom-to-Rectangle:</strong> Drag a box to zoom into a region (hold <code>x</code> or <code>y</code> to constrain one axis; omitted on Histogram figures).</li>
+  <li><strong>Save &amp; Redock:</strong> Export canvas directly (<code>.png</code>, <code>.pdf</code>, <code>.svg</code>, <code>.tif</code>, <code>.jpg</code>, <code>.eps</code>, <code>.webp</code>); floating undocked figures also show a <strong>Redock</strong> button to return to the <strong>Figures</strong> tab.</li>
+  <li><strong>Live Readout:</strong> Displays cursor <code>(x, y)</code>, intensity, and parameter value / histogram bin count (right side of workspace toolbars; bottom-right on output figures).</li>
 </ul>
 
 <a id="roi"></a>
@@ -622,14 +629,14 @@ def _build_html() -> str:
 
 <h3>Drawing ROIs</h3>
 <ol>
-  <li>Set <code>ILow</code> on <strong>Thresholding / Mask</strong> first (stored with the new ROI; editable later in ROI Manager).</li>
-  <li>Select the shape under <strong>ROI Options → ROI Shape</strong> (or <strong>Selection → ROI Shape</strong>):
+  <li><strong>If thresholding, always threshold before adding an ROI:</strong> set <code>Ilow</code> on <strong>Thresholding / Mask</strong> first (stored with the new ROI; editable later in ROI Manager).</li>
+  <li>Select the shape under <strong>ROI Options (⚙) → ROI Shape</strong> (or <strong>Selection → ROI Shape</strong>):
     <ul>
       <li><strong>Polygon / Freeform</strong> <em>(default)</em>: left-click to place vertices, or hold right-click for freeform drawing; double-click to close. Press <code>Backspace</code> to undo the last vertex.</li>
-      <li><strong>Rectangle</strong> or <strong>Ellipse:</strong> click and drag; press <code>[</code>/<code>]</code> or <code>Q</code>/<code>E</code> while drawing to tilt by ±5° (<code>Shift</code> for ±1°).</li>
+      <li><strong>Rectangle</strong> or <strong>Ellipse:</strong> click and drag; use the <strong>scroll wheel</strong> or press <code>[</code>/<code>]</code> or <code>Q</code>/<code>E</code> to rotate while drawing (<code>Shift</code> for ±1°).</li>
     </ul>
   </li>
-  <li>Click <strong>Add ROI</strong> to draw; click again or press <code>Esc</code> to exit drawing mode before using Pan/Zoom.</li>
+  <li>Click <strong>Add ROI</strong> to draw; click again or press <code>Esc</code> to exit drawing mode before using Pan/Zoom. ROIs display with crisp white outlines and compact labels.</li>
 </ol>
 
 <h3>Always-On Hover Handles (Move, Rotate, Resize, Vertex Edit)</h3>
@@ -645,23 +652,23 @@ def _build_html() -> str:
 
 <a id="roi-manager"></a>
 <h2>10. ROI Manager</h2>
-<p>Open from the left sidebar or press <code>Ctrl+M</code>. Columns display <strong>ROI</strong> (index), <strong>ILow</strong> (editable per-ROI threshold; defaults to <code>0</code> on ImageJ import), <strong>Label 1–3</strong> (exported to Results and Excel), <strong>Select</strong>, and <strong>Delete</strong> (use <strong>Toggle Select All</strong> and <strong>Toggle Delete All</strong> above the table to bulk-toggle columns).</p>
+<p>Open from the left sidebar or press <code>Ctrl+M</code>. All table cells are centered (clicking outside an active cell finishes editing immediately). Columns display <strong>ROI</strong> (index), <strong>Ilow</strong> (editable per-ROI threshold; defaults to <code>0</code> on ImageJ import), <strong>Label 1–3</strong> (exported to Results and Excel), and centered <strong>Select</strong> / <strong>Delete</strong> checkboxes (use <strong>Toggle Select All</strong> and <strong>Toggle Delete All</strong> above the table to bulk-toggle columns).</p>
 <table>
   <tr><th>Button</th><th>Description</th></tr>
-  <tr><td><strong>Save</strong></td><td>Export ROIs and their <code>ILow</code> thresholds to a PyPOLAR <code>.pyroi</code> file.</td></tr>
+  <tr><td><strong>Save</strong></td><td>Export ROIs and their <code>Ilow</code> thresholds to a PyPOLAR <code>.pyroi</code> file.</td></tr>
   <tr><td><strong>Export ImageJ</strong></td><td>Export ROIs to ImageJ/Fiji <code>.zip</code> or <code>.roi</code> format for full round-tripping.</td></tr>
-  <tr><td><strong>Load</strong></td><td>Import ROIs from <code>.pyroi</code> or ImageJ/Fiji <code>.zip</code> / <code>.roi</code> (populates <code>Label 1</code> with ImageJ ROI names).</td></tr>
-  <tr><td><strong>More »</strong></td><td>Apply ImageJ-style transforms (<code>Specify...</code>, <code>Rotate...</code>, <code>Translate...</code>, <code>Scale...</code>, <code>Enlarge / Shrink...</code>, <code>Fit Rectangle</code>, <code>Fit Ellipse</code>, <code>Convex Hull</code>, <code>Duplicate</code>).</td></tr>
+  <tr><td><strong>Load</strong></td><td>Import ROIs from <code>.pyroi</code> or ImageJ/Fiji <code>.zip</code> / <code>.roi</code> (populates <code>Label 1</code> with ImageJ ROI names, resets <code>Ilow</code> to <code>0</code>, and switches <strong>Analysis Mode</strong> to <strong>ROI</strong>).</td></tr>
   <tr><td><strong>Delete</strong></td><td>Remove checked ROIs and automatically renumber remaining ROIs.</td></tr>
 </table>
+<p style="font-size: 9.2pt; color: #4C566A;"><em>Note:</em> ImageJ-style transforms (<code>Specify...</code>, <code>Rotate...</code>, <code>Translate...</code>, <code>Scale...</code>, <code>Enlarge / Shrink...</code>, <code>Fit Rectangle</code>, <code>Fit Ellipse</code>, <code>Convex Hull</code>, <code>Duplicate</code>) are accessible from <strong>ROI Options (⚙)</strong>, the <strong>Selection</strong> menu, or right-clicking an ROI on the canvas.</p>
 
 <a id="crop-manager"></a>
 <h2>11. Crop Manager</h2>
 <p>Open from the left sidebar (<strong>Figures → Crop Manager</strong>) or <strong>Tools → Crop Manager</strong>:</p>
 <ul>
-  <li>Enter <code>xlim</code> and <code>ylim</code> (automatically clamped to image bounds) and press Enter to synchronize all open figures.</li>
-  <li><strong>Get / Crop / Resize:</strong> Read active limits, apply active crop across all figures, or match figure window sizes.</li>
-  <li><strong>Create ROI / Reset:</strong> Create a rectangular ROI from current crop limits (also used for <code>.gif</code> exports) or reset to full image bounds.</li>
+  <li>Enter 1-based pixel coordinates for <code>xlim</code> (<code>[1, width]</code>) and <code>ylim</code> (<code>[1, height]</code>) and press <code>Enter</code> to synchronize all open figures.</li>
+  <li><strong>Get / Crop / Resize:</strong> Read active limits, apply active crop across all figures, or match window dimensions to the active figure (<em>double-click a figure to define it as the active one</em>).</li>
+  <li><strong>Create ROI / Reset:</strong> Create a rectangular ROI from current crop limits (also used for <code>.gif</code> exports) or reset to full image bounds (<code>[1, width]</code> and <code>[1, height]</code>).</li>
 </ul>
 
 <a id="methods"></a>
@@ -762,12 +769,13 @@ def _build_html() -> str:
 
 <a id="edge-detection"></a>
 <h2>15. Edge Detection</h2>
-<p>Click the <strong>Edge Detection</strong> icon on the <strong>Thresholding / Mask</strong> right rail to open the <strong>Edge Detection</strong> tab (click the icon again or the close <code>×</code> button in the <strong>Analysis Layer</strong> header to deactivate). PyPOLAR applies Gaussian blur + Canny edge detection, filters contours by minimum length, smooths them with a Savitzky-Golay filter (<code>scipy.signal.savgol_filter</code>), and measures ρ relative to local boundary normals.</p>
+<p>Click the <strong>Edge Detection</strong> icon on the <strong>Thresholding / Mask</strong> right rail to open the <strong>Edge Detection</strong> tab (highlighted in blue when selected; click the icon again or the close <code>×</code> button in the <strong>Analysis Layer</strong> header to deactivate). PyPOLAR applies Gaussian blur + Canny edge detection, filters contours by minimum length, smooths them with a Savitzky-Golay filter (<code>scipy.signal.savgol_filter</code>), and measures ρ relative to local boundary normals.</p>
 <table>
   <tr><th>Parameter</th><th>Stage</th><th>Description</th></tr>
-  <tr><td><strong>Low / High threshold</strong></td><td>Detection</td><td>Canny hysteresis lower and upper bounds (0–255).</td></tr>
-  <tr><td><strong>Length</strong></td><td>Filter</td><td>Minimum pixel length for valid contours.</td></tr>
-  <tr><td><strong>Smoothing window</strong></td><td>Smoothing</td><td>Window size for the Savitzky-Golay filter (increase if edges look jagged).</td></tr>
+  <tr><td><strong>Low threshold</strong></td><td>Detection</td><td>Hysteresis thresholding lower bound (0–255): edges with intensity gradients below this value are discarded.</td></tr>
+  <tr><td><strong>High threshold</strong></td><td>Detection</td><td>Hysteresis thresholding upper bound (0–255): edges with intensity gradients larger than this value are sure to be edges.</td></tr>
+  <tr><td><strong>Length</strong></td><td>Filter</td><td>Minimum length (in pixels) for a contour.</td></tr>
+  <tr><td><strong>Smoothing window</strong></td><td>Smoothing</td><td>Number of pixels in the Savitzky-Golay window used for smoothing contours (increase if edges look jagged).</td></tr>
   <tr><td><strong>Distance from contour</strong></td><td>Layer</td><td>Offset from the detected boundary (in pixels).</td></tr>
   <tr><td><strong>Layer width</strong></td><td>Layer</td><td>Thickness of the analyzed region (in pixels).</td></tr>
 </table>
@@ -776,7 +784,7 @@ def _build_html() -> str:
 <h2>16. Dark Signal Subtraction</h2>
 <ul>
   <li><strong>Automatic Calculation (default):</strong> Tiles the first stack frame into <code>20 × 20 px</code> cells, finds the cell with lowest mean intensity, and averages it across all polarization angles to produce <strong>Calculated dark value</strong>.</li>
-  <li><strong>Manual Override:</strong> In <strong>Advanced → Dark Background</strong>, activate the toggle and enter your measured camera dark level (e.g., <code>480</code> for the Institut Fresnel spinning-disk setup).</li>
+  <li><strong>Manual Override:</strong> In <strong>Advanced → Dark Signal</strong>, activate the toggle and enter your measured camera dark level (for <code>1PF</code>, use a dark value greater than <code>480</code> on the Institut Fresnel spinning-disk setup).</li>
 </ul>
 <div class="callout callout-warn">
   <strong>Caution:</strong> If your sample fills the entire field of view (e.g., tissue slices or dense monolayers), do <strong>not</strong> use automatic calculation—enter a manual dark value to avoid over-subtracting signal.
@@ -816,15 +824,15 @@ def _build_html() -> str:
     <td><code>plasma</code><img class="cbar-img" src="{cmaps['plasma']}" /></td>
   </tr>
 </table>
-<p><strong>In-App Colorbar Generator:</strong> Open <strong>Options → Tools → Colorbars...</strong> (or <strong>Tools → Colorbars...</strong>) to configure variable, layout (<code>vertical</code>, <code>horizontal</code>, <code>polar90</code>, <code>polar180</code>), bounds, ticks, typography, and DPI with an embedded <strong>Live Preview</strong>, display the result in a new figure window, or save directly with a transparent background (<code>.tif</code>, <code>.png</code>, <code>.pdf</code>, <code>.svg</code>). To apply PyPOLAR LUTs in ImageJ/Fiji, copy the LUT files to <code>Fiji.app/luts/</code> and select <code>Image → Lookup Tables</code> on exported <code>*_ImageJ.tif</code> files.</p>
+<p><strong>In-App Colorbar Generator:</strong> Open <strong>Options → Tools → Colorbars</strong> (or <strong>Tools → Colorbars</strong>) to configure variable, layout (<code>vertical</code>, <code>horizontal</code>, <code>polar90</code>, <code>polar180</code>), physical bounds (ψ ∈ [0, 180], S<sub>2</sub> ∈ [0, 1], S<sub>4</sub>, S<sub>SHG</sub> ∈ [−1, 1]), ticks, interactive font size, and DPI with a compact embedded <strong>Live Preview</strong> (vertical bars display horizontally with horizontal labels to fit comfortably on small screens). Display the result in a new figure window or save directly with a transparent background (<code>.tif</code>, <code>.png</code>, <code>.pdf</code>, <code>.svg</code>). To apply PyPOLAR LUTs in ImageJ/Fiji, copy the LUT files to <code>Fiji.app/luts/</code> and select <code>Image → Lookup Tables</code> on exported <code>*_ImageJ.tif</code> files.</p>
 
 <a id="cli"></a>
 <h2>19. Analysis Parameters &amp; Headless CLI Batch Mode <span class="pill-new">NEW in v3.0</span></h2>
 <h3>Analysis Parameters (<code>.json</code>)</h3>
-<p>Save a complete experimental configuration (method, dark, binning, calibration, registration path, <code>ILow</code> or auto-threshold method, edge detection, and export options) via <strong>File → Save Analysis Parameters (.json)...</strong> or <strong>Options → Tools → Save Parameters...</strong>, and share or reload it for reproducible lab protocols.</p>
+<p>Save a complete experimental configuration (method, dark, binning, calibration, registration path, <code>Ilow</code>, edge detection, and export options) via <strong>File → Save Analysis Parameters (.json)...</strong> or <strong>Options → Tools → Save Parameters</strong>, and reload it anytime via <strong>Load Parameters</strong> (or drag and drop the <code>.json</code> file onto the window) for reproducible lab protocols.</p>
 
 <h3>Headless Command-Line Batch Processing</h3>
-<p>PyPOLAR's batch processing core is completely Qt-free, enabling scripted or server-side execution without opening a desktop window:</p>
+<p>PyPOLAR's batch processing core is completely Qt-free, enabling scripted or server-side execution without opening a desktop window (including automatic thresholding via <code>--ilow auto:otsu</code>, <code>auto:triangle</code>, <code>auto:li</code>, or <code>auto:p75</code>–<code>auto:p95</code>):</p>
 <pre><code># Batch-analyze a folder using saved parameters and Otsu auto-thresholding
 pypolar --batch path/to/stacks/ --parameters 1pf_parameters.json \\
         --ilow auto:otsu --summary-csv summary.csv
@@ -842,13 +850,13 @@ pypolar --batch stack1.tif stack2.tif --method 1PF --bin 2 2 --ilow auto:p90 \\
 
 <h3>Desktop Installers (No Python Required)</h3>
 <ul>
-  <li><strong>macOS:</strong> Double-click <code>PyPOLAR-3.0.0-macOS.dmg</code>, drag <code>PyPOLAR.app</code> onto <strong>Applications</strong>, and eject <code>PyPOLAR_installer</code>. Document icons for <code>.pyroi</code>, <code>.pyreg</code>, and <code>.pyfig</code> are registered automatically via LaunchServices (<code>pyroi.icns</code>, <code>pyreg.icns</code>, <code>pyfig.icns</code>).</li>
-  <li><strong>Windows:</strong> Run <code>PyPOLAR-3.0.0-Windows-Setup.exe</code> (installs shortcuts and associates <code>.pyroi</code>, <code>.pyreg</code>, and <code>.pyfig</code> with <code>pyroi.ico</code>, <code>pyreg.ico</code>, and <code>pyfig.ico</code>), or extract <code>PyPOLAR-3.0.0-Windows.zip</code> and launch <code>PyPOLAR\\PyPOLAR.exe</code>.</li>
+  <li><strong>macOS:</strong> Double-click <code>PyPOLAR-{__version__}-macOS-Silicon.dmg</code> (Apple Silicon) or <code>PyPOLAR-{__version__}-macOS-Intel.dmg</code> (Intel), accept the BSD 2-Clause License, drag <code>PyPOLAR.app</code> onto <strong>Applications</strong>, and eject <code>PyPOLAR_installer</code>. Document icons for <code>.pyroi</code>, <code>.pyreg</code>, and <code>.pyfig</code> are registered automatically via LaunchServices (<code>pyroi.icns</code>, <code>pyreg.icns</code>, <code>pyfig.icns</code>).</li>
+  <li><strong>Windows:</strong> Run <code>PyPOLAR-{__version__}-Windows-Setup.exe</code> (accepts the license, installs shortcuts, and associates <code>.pyroi</code>, <code>.pyreg</code>, and <code>.pyfig</code> with <code>pyroi.ico</code>, <code>pyreg.ico</code>, and <code>pyfig.ico</code>), or extract <code>PyPOLAR-{__version__}-Windows.zip</code> and launch <code>PyPOLAR\\PyPOLAR.exe</code>.</li>
   <li><strong>Linux (AppImage — universal, no sudo):</strong>
-    <code>chmod +x PyPOLAR-3.0.0-x86_64.AppImage &amp;&amp; ./PyPOLAR-3.0.0-x86_64.AppImage</code>
+    <code>chmod +x PyPOLAR-{__version__}-Linux-x86_64.AppImage &amp;&amp; ./PyPOLAR-{__version__}-Linux-x86_64.AppImage</code>
   </li>
   <li><strong>Linux (<code>.deb</code> — Ubuntu / Debian / Mint):</strong>
-    <code>sudo apt install ./pypolar_3.0.0_amd64.deb &amp;&amp; pypolar</code>
+    <code>sudo apt install ./PyPOLAR-{__version__}-Linux-amd64.deb &amp;&amp; pypolar</code>
   </li>
 </ul>
 
@@ -881,7 +889,7 @@ pypolar</code></pre>
 source .venv/bin/activate
 pip install -e ".[build]"
 python installer/build_app.py --check
-python installer/build_app.py --dmg         # builds PyPOLAR.app + PyPOLAR-3.0.0-macOS.dmg
+python installer/build_app.py --dmg         # builds PyPOLAR.app + PyPOLAR-{__version__}-macOS-Silicon.dmg (or -Intel.dmg)
 # python installer/build_app.py --dmg-only  # repackage .dmg from existing dist/PyPOLAR.app</code></pre>
 
 <h3>Windows (<code>.exe</code>, <code>.zip</code>, &amp; <code>Setup.exe</code>)</h3>

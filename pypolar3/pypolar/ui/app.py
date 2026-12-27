@@ -18,7 +18,14 @@ from matplotlib.backend_bases import MouseEvent
 from matplotlib.figure import Figure
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from PySide6.QtCore import QEvent, QLocale, QObject, QPoint, QRect, QSize, Qt, QTimer
-from PySide6.QtGui import QActionGroup, QCursor, QDoubleValidator, QGuiApplication
+from PySide6.QtGui import (
+    QActionGroup,
+    QCursor,
+    QDoubleValidator,
+    QGuiApplication,
+    QMouseEvent,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -394,14 +401,23 @@ class _DropOverlay(QFrame):
 
 
 class _HScrollStrip(QScrollArea):
-    """Single-row horizontal scroll area that adds zero height unless narrowed."""
+    """Single-row horizontal scroll area with optional hidden scrollbar and mouse scrolling."""
 
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self, parent: Optional[QWidget] = None, *, show_scrollbar: bool = True
+    ) -> None:
         super().__init__(parent)
+        self._show_scrollbar = bool(show_scrollbar)
+        self._drag_origin_x: Optional[int] = None
+        self._drag_start_val: int = 0
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setWidgetResizable(True)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+            if self._show_scrollbar
+            else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         self.setMinimumWidth(0)
         self.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
@@ -411,6 +427,8 @@ class _HScrollStrip(QScrollArea):
         self.horizontalScrollBar().rangeChanged.connect(
             lambda _min, _max: self.updateGeometry()
         )
+        if parent is not None:
+            parent.installEventFilter(self)
 
     def _desired_height(self) -> int:
         inner = self.widget()
@@ -421,7 +439,7 @@ class _HScrollStrip(QScrollArea):
         else:
             h = 28
         hbar = self.horizontalScrollBar()
-        if hbar.maximum() > 0:
+        if self._show_scrollbar and hbar.maximum() > 0:
             h += max(10, hbar.sizeHint().height())
         return max(24, h)
 
@@ -432,6 +450,82 @@ class _HScrollStrip(QScrollArea):
 
     def minimumSizeHint(self) -> QSize:
         return QSize(0, self._desired_height())
+
+    def event(self, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Wheel:
+            self.wheelEvent(event)  # type: ignore[arg-type]
+            return event.isAccepted()
+        return super().event(event)
+
+    def viewportEvent(self, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Wheel:
+            self.wheelEvent(event)  # type: ignore[arg-type]
+            return event.isAccepted()
+        return super().viewportEvent(event)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched is self.parent() and event.type() == QEvent.Type.Wheel:
+            self.wheelEvent(event)  # type: ignore[arg-type]
+            return event.isAccepted()
+        return super().eventFilter(watched, event)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        hbar = self.horizontalScrollBar()
+        if hbar.maximum() <= 0:
+            event.ignore()
+            return
+        px = event.pixelDelta()
+        ang = event.angleDelta()
+        if px.x() != 0:
+            delta = px.x()
+        elif ang.x() != 0:
+            step = max(36, hbar.singleStep() * 2)
+            delta = int(round((ang.x() / 120.0) * step))
+        elif px.y() != 0:
+            delta = px.y()
+        elif ang.y() != 0:
+            step = max(36, hbar.singleStep() * 2)
+            delta = int(round((ang.y() / 120.0) * step))
+        else:
+            event.ignore()
+            return
+        if delta == 0:
+            total = px.x() + ang.x() + px.y() + ang.y()
+            delta = 1 if total > 0 else -1
+        hbar.setValue(max(hbar.minimum(), min(hbar.maximum(), hbar.value() - delta)))
+        event.accept()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        hbar = self.horizontalScrollBar()
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and hbar.maximum() > 0
+        ):
+            self._drag_origin_x = int(event.position().x())
+            self._drag_start_val = hbar.value()
+            self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._drag_origin_x is not None:
+            hbar = self.horizontalScrollBar()
+            dx = int(event.position().x()) - self._drag_origin_x
+            hbar.setValue(
+                max(hbar.minimum(), min(hbar.maximum(), self._drag_start_val - dx))
+            )
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._drag_origin_x is not None:
+            self._drag_origin_x = None
+            self.viewport().unsetCursor()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 def _wrap_vertical_scroll(
@@ -631,6 +725,7 @@ class Polarimetry(QMainWindow):
         self.tabs.addTab(self._build_advanced_tab(), "Advanced")
         self.tabs.addTab(self._build_about_tab(), "About")
         self.tabs.currentChanged.connect(self._on_tab_changed)
+        self.tabs.currentChanged.connect(self._update_tab_bar_accent)
 
         # Compact one-click Dark / Light theme toggle in the top-right corner of the tab bar
         corner = QWidget(self.tabs)
@@ -781,7 +876,7 @@ class Polarimetry(QMainWindow):
         self._sidebar_scroll, self._sidebar_content, layout = _wrap_vertical_scroll(
             sidebar,
             "SidebarScrollContent",
-            margins=(16, 14, 16, 14),
+            margins=(12, 14, 12, 14),
             spacing=9,
         )
         content = self._sidebar_content
@@ -802,17 +897,26 @@ class Polarimetry(QMainWindow):
         brand_btn.clicked.connect(self.toggle_about_tab)
 
         brand_row = QHBoxLayout(brand_btn)
-        brand_row.setContentsMargins(4, 4, 4, 4)
-        brand_row.setSpacing(8)
+        brand_row.setContentsMargins(2, 4, 2, 4)
+        brand_row.setSpacing(4)
         logo_lbl = QLabel(brand_btn)
-        logo_lbl.setPixmap(self.icons.pixmap("blur_circular", color=ORANGE[0], size=28))
+        logo_lbl.setFixedSize(24, 24)
+        logo_lbl.setPixmap(self.icons.pixmap("blur_circular", color=ORANGE[0], size=24))
         brand_row.addWidget(logo_lbl)
         title_lbl = QLabel("PyPOLAR", brand_btn)
         title_lbl.setObjectName("BrandTitle")
+        title_lbl.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred
+        )
+        self._brand_title_label = title_lbl
         brand_row.addWidget(title_lbl)
         brand_row.addStretch(1)
         ver_badge = QLabel(f"v{self.__version__}", brand_btn)
         ver_badge.setObjectName("VersionBadge")
+        ver_badge.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred
+        )
+        self._version_badge_label = ver_badge
         brand_row.addWidget(ver_badge)
         brand_btn.setFixedHeight(44)
         layout.addWidget(brand_btn)
@@ -924,7 +1028,7 @@ class Polarimetry(QMainWindow):
         self.roi_options_button = QPushButton(roi_split)
         self.roi_options_button.setIcon(self.icons.get("gear", size=18))
         self.roi_options_button.setIconSize(QSize(18, 18))
-        self.roi_options_button.setFixedWidth(38)
+        self.roi_options_button.setFixedWidth(36)
         self.roi_options_button.setSizePolicy(
             QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding
         )
@@ -1410,6 +1514,7 @@ class Polarimetry(QMainWindow):
         bar_outer.setSpacing(0)
 
         bar_strip = _HScrollStrip(bar)
+        self._intensity_bar_strip = bar_strip
         bar_row_widget = QWidget(bar_strip)
         bar_row_widget.setObjectName("ControlBarScrollContent")
         bar_row_widget.setFixedHeight(32)
@@ -1577,7 +1682,8 @@ class Polarimetry(QMainWindow):
         bar_outer.setContentsMargins(16, 10, 16, 10)
         bar_outer.setSpacing(0)
 
-        bar_strip = _HScrollStrip(bar)
+        bar_strip = _HScrollStrip(bar, show_scrollbar=False)
+        self._thrsh_bar_strip = bar_strip
         bar_row_widget = QWidget(bar_strip)
         bar_row_widget.setObjectName("ControlBarScrollContent")
         bar_row_widget.setFixedHeight(32)
@@ -3499,9 +3605,6 @@ class Polarimetry(QMainWindow):
             self.ilow_slider.blockSignals(True)
             self.ilow_slider.setValue(int(round(ratio * 1000)))
             self.ilow_slider.blockSignals(False)
-            self.auto_thrsh_combo.blockSignals(True)
-            self.auto_thrsh_combo.setCurrentText("None")
-            self.auto_thrsh_combo.blockSignals(False)
             self.contrast_intensity_slider.setValue(100)
             self.contrast_thrsh_slider.setValue(100)
             self.stack_slider.setValue(0)
@@ -3779,6 +3882,24 @@ class Polarimetry(QMainWindow):
         else:
             self.edge_button.setChecked(False)
 
+    def _update_tab_bar_accent(self, index: Optional[int] = None) -> None:
+        """Render the Edge Detection tab in blue when selected and other tabs in orange."""
+        if not hasattr(self, "tabs"):
+            return
+        idx = self.tabs.currentIndex() if index is None else index
+        is_edge = (
+            self._edge_tab_widget is not None
+            and 0 <= idx < self.tabs.count()
+            and self.tabs.widget(idx) is self._edge_tab_widget
+        )
+        tab_bar = self.tabs.tabBar()
+        target = "blue" if is_edge else "orange"
+        if tab_bar.property("accent") != target:
+            tab_bar.setProperty("accent", target)
+            tab_bar.style().unpolish(tab_bar)
+            tab_bar.style().polish(tab_bar)
+            tab_bar.update()
+
     def _remove_edge_detection(self) -> None:
         for attr in (
             "edge_contours",
@@ -3801,6 +3922,7 @@ class Polarimetry(QMainWindow):
             self._edge_tab_widget = None
         self._edge_close_btn = None
         self.edge_button.setChecked(False)
+        self._update_tab_bar_accent()
         self.ontab_thrsh()
 
     def _insert_edge_detection_tab(self) -> None:
@@ -3912,6 +4034,7 @@ class Polarimetry(QMainWindow):
         self._edge_tab_widget = scroll
         insert_pos = max(0, self.tabs.count() - 1)
         self.tabs.insertTab(insert_pos, scroll, "Edge Detection")
+        self._update_tab_bar_accent()
 
     def compute_edges(self) -> None:
         if (
@@ -3973,6 +4096,7 @@ class Polarimetry(QMainWindow):
                 push_undo=self.push_roi_undo_state,
                 parent=self,
             )
+            self.roi_manager.rois_loaded.connect(self._on_rois_loaded_from_manager)
             self.roi_manager.rois_changed.connect(self._on_rois_changed)
             self.roi_manager.finished.connect(self._on_roi_manager_closed)
             self.roi_manager.show()
@@ -3995,6 +4119,24 @@ class Polarimetry(QMainWindow):
             initial_dir=self.datastack.folder,
             image_size=(self.datastack.width, self.datastack.height),
         )
+
+    def _set_analysis_option(self, option: str) -> None:
+        self.option_combo.blockSignals(True)
+        self.option_combo.setCurrentText(option)
+        self.option_combo.blockSignals(False)
+        self._last_analysis_option = option
+
+    def _on_rois_loaded_from_manager(self, roi_path: Path) -> None:
+        self.roifile = Path(roi_path)
+        self.roifolder = self.roifile.parent
+        self.maskfile = None
+        self.maskfolder = None
+        self._highlighted_roi_indx = None
+        if hasattr(self, "datastack"):
+            self._seg_mask = np.ones((self.datastack.height, self.datastack.width))
+        self._set_analysis_option("ROI")
+        self._reset_ilow_to_zero()
+        self.tabs.setCurrentIndex(1)
 
     def _on_rois_changed(self) -> None:
         self.ontab_intensity()
@@ -4575,12 +4717,18 @@ class Polarimetry(QMainWindow):
                 return
             loaded = load_rois_from_file(payload.source)
             self.push_roi_undo_state()
+            self.roifile = payload.source
+            self.roifolder = payload.source.parent
+            self.maskfile = None
+            self.maskfolder = None
+            self._seg_mask = np.ones((self.datastack.height, self.datastack.width))
+            self._highlighted_roi_indx = None
             self.datastack.rois = loaded
-            if self.roi_manager is not None:
-                self.roi_manager.set_rois(self.datastack.rois)
+            self._set_analysis_option("ROI")
+            self._sync_roi_manager_context()
             self._reset_ilow_to_zero()
-            self.ontab_intensity()
-            self.ontab_thrsh()
+            self.ontab_intensity(update=False)
+            self.ontab_thrsh(update=False)
             self.tabs.setCurrentIndex(1)
             self._update_status_bar(
                 f"Loaded {len(loaded)} ROI(s) from {payload.source.name}"
@@ -4611,12 +4759,12 @@ class Polarimetry(QMainWindow):
                 return
             self.maskfile = payload.source
             self.maskfolder = payload.source.parent
+            self.roifile = None
+            self.roifolder = None
+            self._highlighted_roi_indx = None
             self._seg_mask = validated_mask
             self.datastack.rois = []
-            self.option_combo.blockSignals(True)
-            self.option_combo.setCurrentText("Mask")
-            self.option_combo.blockSignals(False)
-            self._last_analysis_option = "Mask"
+            self._set_analysis_option("Mask")
             self._sync_roi_manager_context()
             self._reset_ilow_to_zero()
             self.ontab_intensity(update=False)
@@ -4721,6 +4869,9 @@ class Polarimetry(QMainWindow):
                     return
                 self.maskfile = Path(selected)
                 self.maskfolder = self.maskfile.parent
+            self.roifile = None
+            self.roifolder = None
+            self._highlighted_roi_indx = None
             if hasattr(self, "datastack"):
                 self.datastack.rois = []
                 self._seg_mask = self.get_mask(self.datastack)
@@ -4782,31 +4933,27 @@ class Polarimetry(QMainWindow):
                     return
                 self.roifile = Path(selected)
                 self.roifolder = self.roifile.parent
+            self.maskfile = None
+            self.maskfolder = None
+            self._highlighted_roi_indx = None
             if hasattr(self, "datastack"):
                 self._seg_mask = np.ones((self.datastack.height, self.datastack.width))
         elif option.startswith("Thresholding"):
             self.maskfile = None
+            self.maskfolder = None
             self.roifile = None
+            self.roifolder = None
+            self._highlighted_roi_indx = None
             if hasattr(self, "datastack"):
                 self.datastack.rois = []
                 self._seg_mask = np.ones((self.datastack.height, self.datastack.width))
 
         self._last_analysis_option = option
+        self._reset_ilow_to_zero()
+        if hasattr(self, "datastack"):
+            self.update_file_data()
         if option.startswith("Mask") or option.startswith("ROI"):
-            self._reset_ilow_to_zero()
-            if hasattr(self, "datastack"):
-                self.update_file_data()
             self.tabs.setCurrentIndex(1)
-        else:
-            if hasattr(self, "stack"):
-                self.ilow_input.setText(
-                    self.stack.display.format(np.amin(self.stack.intensity))
-                )
-                self.ilow_slider.blockSignals(True)
-                self.ilow_slider.setValue(0)
-                self.ilow_slider.blockSignals(False)
-            if hasattr(self, "datastack"):
-                self.update_file_data()
 
     # ------------------------------------------------------------------
     # 4POLAR Registration
@@ -5269,13 +5416,8 @@ class Polarimetry(QMainWindow):
         self.ontab_thrsh()
 
     def _thrsh_roi_color(self) -> str:
-        """Return ROI color on Thresholding/Mask (black on light background in light mode)."""
-        is_light_bg = (
-            self.theme_mode == "light"
-            and hasattr(self, "no_background_button")
-            and not self.no_background_button.isChecked()
-        )
-        return "black" if is_light_bg else "white"
+        """Return ROI color on Thresholding/Mask (always white)."""
+        return "white"
 
     def no_background(self, checked: bool) -> None:
         if not hasattr(self, "stack"):
