@@ -1115,6 +1115,88 @@ def _resolve_icon_registry(parent: Optional[QWidget] = None) -> IconRegistry:
     return _SHARED_ICON_REGISTRY
 
 
+class _HoverIconFilter(QObject):
+    """Swap a button's icon between normal and hovered states (e.g. red -> white on hover)."""
+
+    def __init__(
+        self, btn: QPushButton, normal_icon: QIcon, hover_icon: QIcon
+    ) -> None:
+        super().__init__(btn)
+        self._btn = btn
+        self.normal_icon = normal_icon
+        self.hover_icon = hover_icon
+        self._hovered = False
+
+    def set_icons(self, normal_icon: QIcon, hover_icon: QIcon) -> None:
+        self.normal_icon = normal_icon
+        self.hover_icon = hover_icon
+        self._btn.setIcon(
+            self.hover_icon
+            if (self._hovered and self._btn.isEnabled())
+            else self.normal_icon
+        )
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if obj is self._btn:
+            et = event.type()
+            if et in (QEvent.Type.Enter, QEvent.Type.HoverEnter):
+                self._hovered = True
+                if self._btn.isEnabled():
+                    self._btn.setIcon(self.hover_icon)
+            elif et in (
+                QEvent.Type.Leave,
+                QEvent.Type.HoverLeave,
+                QEvent.Type.Hide,
+            ):
+                self._hovered = False
+                self._btn.setIcon(self.normal_icon)
+            elif et == QEvent.Type.EnabledChange:
+                self._btn.setIcon(
+                    self.hover_icon
+                    if (self._hovered and self._btn.isEnabled())
+                    else self.normal_icon
+                )
+        return False
+
+
+def install_hover_icon(
+    btn: QPushButton,
+    normal_icon: QIcon,
+    hover_icon: QIcon,
+    *,
+    icon_size: int = BUTTON_ICON_SIZE_PX,
+    target_gap: int = ICON_TEXT_GAP_PX,
+) -> _HoverIconFilter:
+    """Configure ``btn`` to display ``normal_icon`` at rest and ``hover_icon`` when hovered."""
+    if btn.text().strip():
+        variant = btn.property("variant")
+        native_gap = (
+            4 if variant in ("sidebar", "card-action", "split-left") else 2
+        )
+        pad = max(0, target_gap - native_gap)
+        if pad > 0:
+            normal_icon = pad_icon_right(normal_icon, QSize(icon_size, icon_size), pad)
+            hover_icon = pad_icon_right(hover_icon, QSize(icon_size, icon_size), pad)
+            btn.setIconSize(QSize(icon_size + pad, icon_size))
+        else:
+            btn.setIconSize(QSize(icon_size, icon_size))
+        btn.setProperty("_icon_spaced", True)
+    else:
+        btn.setIconSize(QSize(icon_size, icon_size))
+
+    existing = getattr(btn, "_pypolar_hover_icon_filter", None)
+    if isinstance(existing, _HoverIconFilter):
+        existing.set_icons(normal_icon, hover_icon)
+        return existing
+
+    btn.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+    flt = _HoverIconFilter(btn, normal_icon, hover_icon)
+    btn.installEventFilter(flt)
+    btn.setIcon(normal_icon)
+    btn._pypolar_hover_icon_filter = flt  # type: ignore[attr-defined]
+    return flt
+
+
 class _CloseWindowKeyFilter(QObject):
     """Close ``window`` on ``Cmd+W`` (macOS) / ``Ctrl+W`` (Windows & Linux) key presses."""
 

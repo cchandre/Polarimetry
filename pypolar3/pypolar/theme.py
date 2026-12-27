@@ -643,6 +643,10 @@ QPushButton[variant="danger"]:hover {{
     background-color: {p.red[0]};
     color: #FFFFFF;
 }}
+QPushButton[variant="danger"]:pressed {{
+    background-color: {p.red[1]};
+    color: #FFFFFF;
+}}
 QPushButton[variant="danger"]:disabled {{
     background-color: transparent;
     color: {p.text_disabled};
@@ -825,6 +829,9 @@ QPushButton[variant="tool-danger"] {{
 }}
 QPushButton[variant="tool-danger"]:hover {{
     background-color: {p.red[0]};
+}}
+QPushButton[variant="tool-danger"]:pressed {{
+    background-color: {p.red[1]};
 }}
 QPushButton[variant="tool-danger"]:disabled {{
     background-color: transparent;

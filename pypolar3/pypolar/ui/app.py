@@ -245,6 +245,7 @@ from pypolar.ui.widgets import (
     SidebarToggleWedge,
     ToggleSwitch,
     apply_uniform_icon_spacing,
+    install_hover_icon,
     prompt_action,
 )
 from pypolar.ui.workers import (
@@ -1166,9 +1167,13 @@ class Polarimetry(QMainWindow):
 
         close_figs_btn = QPushButton("Close Figures", content)
         self._sidebar_close_figs_btn = close_figs_btn
-        close_figs_btn.setIcon(self.icons.get("close", color="#E3786C", size=18))
-        close_figs_btn.setIconSize(QSize(18, 18))
         close_figs_btn.setProperty("variant", "danger")
+        p_init = get_palette(self.theme_mode)
+        install_hover_icon(
+            close_figs_btn,
+            self.icons.get("close", color=p_init.danger_text, size=18),
+            self.icons.get("close", color="#FFFFFF", size=18),
+        )
         close_figs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         close_figs_btn.setToolTip(
             f"Close all open Matplotlib figures ({format_shortcut('Ctrl+Shift+W')})"
@@ -1318,15 +1323,20 @@ class Polarimetry(QMainWindow):
         layout.addWidget(self._mini_gap_between_actions)
 
         # 6. Close Figures (same size as other compact sidebar buttons, aligned at bottom)
+        p_mini = get_palette(self.theme_mode)
         self.mini_close_figs_btn = IconToolButton(
-            self.icons.get("close", color="#E3786C", size=18),
+            self.icons.get("close", color=p_mini.danger_text, size=18),
             tooltip=f"Close Figures ({format_shortcut('Ctrl+Shift+W')})",
             parent=content,
             variant="tool-danger",
             size=32,
         )
         self.mini_close_figs_btn.setFixedSize(42, 32)
-        self.mini_close_figs_btn.setIconSize(QSize(18, 18))
+        install_hover_icon(
+            self.mini_close_figs_btn,
+            self.icons.get("close", color=p_mini.danger_text, size=18),
+            self.icons.get("close", color="#FFFFFF", size=18),
+        )
         self.mini_close_figs_btn.clicked.connect(self.close_all_figures)
         layout.addWidget(
             self.mini_close_figs_btn, alignment=Qt.AlignmentFlag.AlignHCenter
@@ -2932,6 +2942,7 @@ class Polarimetry(QMainWindow):
         if hasattr(self, "_light_theme_action"):
             self._light_theme_action.setChecked(normalized == "light")
         self._update_theme_toggle_button()
+        self._refresh_close_figures_icons()
 
         if hasattr(self, "intensity_fig") and hasattr(self, "thrsh_fig"):
             if not hasattr(self, "stack"):
@@ -3019,6 +3030,16 @@ class Polarimetry(QMainWindow):
         line.setFrameShape(QFrame.Shape.HLine)
         line.setFixedSize(32, 1)
         return line
+
+    def _refresh_close_figures_icons(self) -> None:
+        """Keep Close Figures cross icon red at rest (matching text) and white on hover."""
+        p = get_palette(self.theme_mode)
+        normal_ic = self.icons.get("close", color=p.danger_text, size=18)
+        hover_ic = self.icons.get("close", color="#FFFFFF", size=18)
+        if hasattr(self, "_sidebar_close_figs_btn"):
+            install_hover_icon(self._sidebar_close_figs_btn, normal_ic, hover_ic)
+        if hasattr(self, "mini_close_figs_btn"):
+            install_hover_icon(self.mini_close_figs_btn, normal_ic, hover_ic)
 
     def _update_theme_toggle_button(self) -> None:
         if not hasattr(self, "theme_toggle_btn"):

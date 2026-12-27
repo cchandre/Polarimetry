@@ -386,6 +386,65 @@ class TestTheme(unittest.TestCase):
             self.assertEqual(win.analysis_button.width(), idle_w)
             self.assertEqual(win.analysis_button.height(), idle_h)
 
+            # Close Figures cross icon and text are red at rest and white on hover (full & compact, dark & light)
+            from PySide6.QtCore import QEvent as _QEvent, QSize as _QSize
+            from PySide6.QtGui import QColor as _QColor
+
+            def _opaque_icon_rgbs(btn: object) -> list:
+                sz = btn.iconSize()  # type: ignore[attr-defined]
+                if not sz.isValid() or sz.isEmpty():
+                    sz = _QSize(18, 18)
+                img = btn.icon().pixmap(sz).toImage()  # type: ignore[attr-defined]
+                return [
+                    (c.red(), c.green(), c.blue())
+                    for y in range(img.height())
+                    for x in range(img.width())
+                    for c in (img.pixelColor(x, y),)
+                    if c.alpha() > 200
+                ]
+
+            orig_mode = win.theme_mode
+            for mode in ("dark", "light"):
+                win.set_theme_mode(mode)
+                app.processEvents()
+                p_cur = get_palette(mode)
+                qss_cur = build_stylesheet(theme_mode=mode)
+                self.assertIn(f"color: {p_cur.danger_text};", qss_cur)
+                self.assertIn(
+                    f'QPushButton[variant="danger"]:hover {{\n    background-color: {p_cur.red[0]};\n    color: #FFFFFF;\n}}',
+                    qss_cur,
+                )
+                exp_red = _QColor(p_cur.danger_text)
+                for cf_btn in (win._sidebar_close_figs_btn, win.mini_close_figs_btn):
+                    rest_rgbs = _opaque_icon_rgbs(cf_btn)
+                    self.assertTrue(rest_rgbs)
+                    self.assertTrue(
+                        all(
+                            abs(r - exp_red.red()) <= 3
+                            and abs(g - exp_red.green()) <= 3
+                            and abs(b - exp_red.blue()) <= 3
+                            for r, g, b in rest_rgbs
+                        )
+                    )
+                    QApplication.sendEvent(cf_btn, _QEvent(_QEvent.Type.Enter))
+                    hover_rgbs = _opaque_icon_rgbs(cf_btn)
+                    self.assertTrue(hover_rgbs)
+                    self.assertTrue(
+                        all(r >= 250 and g >= 250 and b >= 250 for r, g, b in hover_rgbs)
+                    )
+                    QApplication.sendEvent(cf_btn, _QEvent(_QEvent.Type.Leave))
+                    after_rgbs = _opaque_icon_rgbs(cf_btn)
+                    self.assertTrue(
+                        all(
+                            abs(r - exp_red.red()) <= 3
+                            and abs(g - exp_red.green()) <= 3
+                            and abs(b - exp_red.blue()) <= 3
+                            for r, g, b in after_rgbs
+                        )
+                    )
+            win.set_theme_mode(orig_mode)
+            app.processEvents()
+
             # Card buttons have bounded maximum widths and fixed heights invariant to window resize
             from PySide6.QtWidgets import QPushButton, QSizePolicy
 
