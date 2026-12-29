@@ -1235,10 +1235,19 @@ def attach_macos_dmg_license(
 
         (xml_offset,) = struct.unpack_from(">Q", trailer, _UDIF_XML_OFFSET_POS)
         (xml_length,) = struct.unpack_from(">Q", trailer, _UDIF_XML_LENGTH_POS)
-        if xml_length == 0 or xml_offset + xml_length != file_size - _UDIF_KOLY_SIZE:
+        trailer_offset = file_size - _UDIF_KOLY_SIZE
+        if xml_length == 0 or xml_offset + xml_length > trailer_offset:
             raise ValueError(
                 f"Invalid UDIF XML plist bounds ({xml_offset}, {xml_length}, size={file_size}) in {dmg_path}"
             )
+        gap_len = trailer_offset - (xml_offset + xml_length)
+        if gap_len > 0:
+            fh.seek(xml_offset + xml_length)
+            gap_bytes = fh.read(gap_len)
+            if any(gap_bytes):
+                raise ValueError(
+                    f"Unexpected non-zero data ({gap_len} bytes) between UDIF XML plist and 'koly' trailer in {dmg_path}"
+                )
 
         fh.seek(xml_offset)
         plist_obj = plistlib.loads(fh.read(xml_length))
@@ -1254,8 +1263,17 @@ def attach_macos_dmg_license(
         new_trailer = bytearray(trailer)
         struct.pack_into(">Q", new_trailer, _UDIF_XML_LENGTH_POS, len(new_xml))
 
+        # Preserve 512-byte sector alignment before the koly trailer when the input DMG was aligned
+        pad_len = 0
+        if gap_len > 0 and trailer_offset % _UDIF_KOLY_SIZE == 0:
+            rem = (xml_offset + len(new_xml)) % _UDIF_KOLY_SIZE
+            if rem:
+                pad_len = _UDIF_KOLY_SIZE - rem
+
         fh.seek(xml_offset)
         fh.write(new_xml)
+        if pad_len:
+            fh.write(b"\x00" * pad_len)
         fh.write(new_trailer)
         fh.truncate()
 

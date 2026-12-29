@@ -727,8 +727,10 @@ class TestPackaging(unittest.TestCase):
             prompt_calls.append(kwargs.get("title"))
             return "Send Email"
 
+        from PySide6.QtWidgets import QApplication
         from pypolar.ui import widgets as ui_widgets
 
+        QApplication.instance() or QApplication([])
         with (
             mock.patch.object(ui_widgets, "prompt_action", side_effect=_fake_prompt),
             mock.patch.object(
@@ -758,18 +760,25 @@ class TestPackaging(unittest.TestCase):
         self.assertEqual(dev, "/dev/disk7s1")
         self.assertEqual(mnt, Path("/Volumes/PyPOLAR_installer"))
 
-        # 2. attach_macos_dmg_license rejects non-trailing XML plist layout
+        # 2. attach_macos_dmg_license rejects non-zero data between XML plist and koly trailer,
+        #    while allowing zero-padding (512-byte sector alignment produced by `diskutil image`)
         with tempfile.TemporaryDirectory() as tmp:
             bad_dmg = Path(tmp) / "bad.dmg"
             xml_bytes = b'<?xml version="1.0"?><plist version="1.0"><dict/></plist>'
-            extra_gap = b"\x00" * 64
+            extra_data = b"SIGNATURE_DATA" + b"\x00" * 50
             trailer = bytearray(_UDIF_KOLY_SIZE)
             trailer[:4] = b"koly"
             struct.pack_into(">Q", trailer, _UDIF_XML_OFFSET_POS, 0)
             struct.pack_into(">Q", trailer, _UDIF_XML_LENGTH_POS, len(xml_bytes))
-            bad_dmg.write_bytes(xml_bytes + extra_gap + bytes(trailer))
-            with self.assertRaisesRegex(ValueError, "Invalid UDIF XML plist bounds"):
+            bad_dmg.write_bytes(xml_bytes + extra_data + bytes(trailer))
+            with self.assertRaisesRegex(ValueError, "Unexpected non-zero data"):
                 attach_macos_dmg_license(bad_dmg)
+
+            padded_dmg = Path(tmp) / "padded.dmg"
+            pad_len = (_UDIF_KOLY_SIZE - (len(xml_bytes) % _UDIF_KOLY_SIZE)) % _UDIF_KOLY_SIZE
+            padded_dmg.write_bytes(xml_bytes + (b"\x00" * pad_len) + bytes(trailer))
+            attach_macos_dmg_license(padded_dmg)
+            self.assertEqual(padded_dmg.stat().st_size % _UDIF_KOLY_SIZE, 0)
 
         # 3. validate_assets(all_platforms=True) checks both macOS and Windows icons
         self.assertEqual(validate_assets(all_platforms=True), [])
