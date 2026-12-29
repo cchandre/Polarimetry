@@ -2079,22 +2079,32 @@ class TestTheme(unittest.TestCase):
         from pypolar.ui.colorbar_dialog import _contrasting_preview_bg
 
         # 1. CLI validation rejects non-finite ilow, mutually exclusive roi/mask folders, and missing dirs
-        self.assertEqual(
-            pypolar_cli.run_cli(["--batch", "/tmp/missing.tif", "--ilow", "nan"]), 2
-        )
-        self.assertEqual(
-            pypolar_cli.run_cli(
-                [
-                    "--batch",
-                    "/tmp/missing.tif",
-                    "--roi-folder",
-                    "/tmp",
-                    "--mask-folder",
-                    "/tmp",
-                ]
-            ),
-            2,
-        )
+        import contextlib
+        import io
+
+        err_ilow = io.StringIO()
+        with contextlib.redirect_stderr(err_ilow):
+            self.assertEqual(
+                pypolar_cli.run_cli(["--batch", "/tmp/missing.tif", "--ilow", "nan"]), 2
+            )
+        self.assertIn("Invalid --ilow value", err_ilow.getvalue())
+
+        err_conflict = io.StringIO()
+        with contextlib.redirect_stderr(err_conflict):
+            self.assertEqual(
+                pypolar_cli.run_cli(
+                    [
+                        "--batch",
+                        "/tmp/missing.tif",
+                        "--roi-folder",
+                        "/tmp",
+                        "--mask-folder",
+                        "/tmp",
+                    ]
+                ),
+                2,
+            )
+        self.assertIn("Cannot specify both --roi-folder and --mask-folder", err_conflict.getvalue())
 
         app = QApplication.instance() or QApplication([])
         win = Polarimetry()
