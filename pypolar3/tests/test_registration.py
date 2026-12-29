@@ -371,6 +371,99 @@ class TestRegistrationOptimization(unittest.TestCase):
         finally:
             dlg.close()
 
+    def test_4polar_registration_button_guard_and_batch_prompt_wording(self) -> None:
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        from pypolar.ui.app import Polarimetry
+
+        app = QApplication.instance() or QApplication([])
+        win = Polarimetry()
+        try:
+            win.show()
+            app.processEvents()
+
+            # Registration button hidden for non-4POLAR methods
+            for m in ("1PF", "CARS", "SRS", "SHG", "2PF"):
+                win._update_calibration_card(m)
+                self.assertTrue(win.registration_btn.isHidden())
+                self.assertFalse(win.registration_btn.isEnabled())
+
+            # Visible & enabled for 4POLAR 2D and 4POLAR 3D
+            calls: list = []
+
+            def _fake_prompt(_parent, message="", button_labels=(), **kwargs):
+                calls.append((kwargs.get("title"), message, tuple(button_labels)))
+                return "Cancel"
+
+            with patch("pypolar.ui.app.prompt_action", side_effect=_fake_prompt):
+                for m in ("4POLAR 2D", "4POLAR 3D"):
+                    win.method_combo.setCurrentText(m)
+                    app.processEvents()
+                    self.assertFalse(win.registration_btn.isHidden())
+                    self.assertTrue(win.registration_btn.isEnabled())
+                    self.assertEqual(calls[-1][0], "4POLAR Registration")
+                    self.assertEqual(calls[-1][2], ("Perform", "Load", "Cancel"))
+                    method_prompt = calls[-1]
+
+                    # Clicking the card's Perform Registration button opens the exact same window
+                    win.registration_btn.click()
+                    app.processEvents()
+                    self.assertEqual(calls[-1], method_prompt)
+
+                # Pressing Run Analysis in 4POLAR mode without registration requests registration first
+                win.registration = {}
+                prev_len = len(calls)
+                win.analysis_callback()
+                self.assertEqual(len(calls), prev_len + 1)
+                self.assertEqual(calls[-1][0], "4POLAR Registration")
+                self.assertEqual(calls[-1][2], ("Perform", "Load", "Cancel"))
+                self.assertIn("requires a registration", calls[-1][1])
+                self.assertIsNone(win._analysis_worker)
+
+                # Dragging & dropping a TIFF file or folder in 4POLAR mode without registration
+                # requests registration, keeps 4POLAR selected (does NOT revert to 1PF), and aborts drop
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_dir = Path(tmp)
+                    tif_a = tmp_dir / "sample_a.tif"
+                    tif_b = tmp_dir / "sample_b.tif"
+                    tif_a.write_bytes(b"")
+                    tif_b.write_bytes(b"")
+                    for drop_paths in ([tif_a], [tmp_dir], [tif_a, tif_b]):
+                        win.method_combo.blockSignals(True)
+                        win.method_combo.setCurrentText("4POLAR 2D")
+                        win.method_combo.blockSignals(False)
+                        win.registration = {}
+                        before = len(calls)
+                        win.handle_dropped_paths(drop_paths)
+                        self.assertEqual(len(calls), before + 1)
+                        self.assertEqual(calls[-1][0], "4POLAR Registration")
+                        self.assertEqual(calls[-1][2], ("Perform", "Load", "Cancel"))
+                        self.assertEqual(win.method_combo.currentText(), "4POLAR 2D")
+                        self.assertFalse(hasattr(win, "stack"))
+                        self.assertEqual(win.filelist, [])
+
+                # Batch Mask & Batch ROI prompts omit '(or apply a single ...)'
+                win.open_mode = "Open folder"
+                win.filelist = [Path("a.tif"), Path("b.tif")]
+                win.option_combo.setEnabled(True)
+                for mode_name, expected_title in (
+                    ("Mask", "Batch Mask Selection"),
+                    ("ROI", "Batch ROI Selection"),
+                ):
+                    idx = win.option_combo.findText(mode_name)
+                    win.option_combo.setCurrentIndex(idx)
+                    win._on_option_activated(idx)
+                    self.assertEqual(calls[-1][0], expected_title)
+                    self.assertNotIn("or apply a single", calls[-1][1].lower())
+        finally:
+            win.close()
+
 
 if __name__ == "__main__":
     unittest.main()

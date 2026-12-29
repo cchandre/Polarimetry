@@ -246,6 +246,7 @@ from pypolar.ui.widgets import (
     SidebarToggleWedge,
     ToggleSwitch,
     apply_uniform_icon_spacing,
+    install_close_shortcut,
     install_hover_icon,
     prompt_action,
 )
@@ -628,6 +629,8 @@ class Polarimetry(QMainWindow):
         self._last_analysis_option: str = "Thresholding"
         self._last_calib_label: str = ""
         self._edge_tab_widget: Optional[QWidget] = None
+        self._edge_undocked_window: Optional[QMainWindow] = None
+        self._edge_dock_btn: Optional[IconToolButton] = None
         self._edge_close_btn: Optional[IconToolButton] = None
         self._analysis_worker: Optional[BatchAnalysisWorker] = None
         self._reg_worker: Optional[RegistrationOptimizeWorker] = None
@@ -1041,7 +1044,7 @@ class Polarimetry(QMainWindow):
             "\u2022 Specify, Rotate, Translate, Scale, Enlarge / Shrink\n"
             "\u2022 Fit Rectangle, Fit Ellipse, Convex Hull, Duplicate\n"
             "\u2022 Hover an ROI center to move it, or its top-right corner to rotate it\n"
-            "\u2022 Right-click any ROI on Thresholding / Mask for quick options"
+            "\u2022 Right-click any ROI on Intensity or Thresholding / Mask tab for quick options"
         )
 
         roi_opt_menu = QMenu(self.roi_options_button)
@@ -1684,8 +1687,11 @@ class Polarimetry(QMainWindow):
         bar_layout.setSpacing(14)
 
         self.filename_label = QLabel("No file loaded", bar_row_widget)
+        self.filename_label.setObjectName("FilenameLabel")
         self.filename_label.setToolTip("Name of the stack currently loaded")
-        self.filename_label.setStyleSheet("font-weight: 700; background: transparent;")
+        self.filename_label.setStyleSheet(
+            "QLabel#FilenameLabel { font-weight: 700; background: transparent; }"
+        )
         bar_layout.addWidget(self.filename_label, stretch=1)
 
         stack_lbl = QLabel("Stack Slice:", bar_row_widget)
@@ -2017,7 +2023,7 @@ class Polarimetry(QMainWindow):
         self.colorbar_checkbox.toggled.connect(self.colorbar_on_all_figures)
         pref_card.body_layout.addWidget(self.colorbar_checkbox)
 
-        self.colorblind_checkbox = QCheckBox("Colorblind-friendly palettes")
+        self.colorblind_checkbox = QCheckBox("Colorblind-friendly colormaps")
         self.colorblind_checkbox.toggled.connect(self.colorblind_on_all_figures)
         pref_card.body_layout.addWidget(self.colorblind_checkbox)
 
@@ -2377,7 +2383,7 @@ class Polarimetry(QMainWindow):
         self.stick_rotation_spin.setToolTip(
             "Positive value for counter-clockwise rotation, negative value for clockwise rotation"
         )
-        self.stick_rotation_spin.editingFinished.connect(self.rotation_callback)
+        self.stick_rotation_spin.valueChanged.connect(self.rotation_callback)
 
         self.figure_rotation_spin = QDoubleSpinBox()
         self.figure_rotation_spin.setRange(-360.0, 360.0)
@@ -2394,7 +2400,7 @@ class Polarimetry(QMainWindow):
             "Normalize \u03C1 with respect to this angle. "
             "If combined with figure rotation, reference angle is defined in the rotated figure"
         )
-        self.reference_angle_spin.editingFinished.connect(self.rotation_callback)
+        self.reference_angle_spin.valueChanged.connect(self.rotation_callback)
 
         rot_form.addRow("Stick (\u00B0):", self.stick_rotation_spin)
         rot_form.addRow("Figure (\u00B0):", self.figure_rotation_spin)
@@ -2454,6 +2460,25 @@ class Polarimetry(QMainWindow):
         self.polar_combo.currentTextChanged.connect(self.polar_dropdown_callback)
         self.polar4_form.addRow(self.polar4_label, self.polar_combo)
         self.calib_card.body_layout.addLayout(self.polar4_form)
+
+        self.registration_btn = QPushButton("Perform Registration")
+        self.registration_btn.setIcon(self.icons.get("build", size=18))
+        self.registration_btn.setMaximumWidth(220)
+        self.registration_btn.setSizePolicy(
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
+        )
+        self.registration_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.registration_btn.setToolTip(
+            "Perform beads registration or load an existing 4POLAR registration file (.pyreg)"
+        )
+        self.registration_btn.clicked.connect(
+            lambda _checked=False: self.open_4polar_registration_prompt()
+        )
+        self.registration_btn.setVisible(False)
+        self.calib_card.body_layout.addWidget(
+            self.registration_btn, alignment=Qt.AlignmentFlag.AlignHCenter
+        )
+
         self.calib_card.body_layout.addStretch(1)
         grid.addWidget(self.calib_card, 2, 0)
 
@@ -3139,6 +3164,7 @@ class Polarimetry(QMainWindow):
             self._edge_close_btn.setIcon(
                 self.icons.get("close", color=p.blue[0], size=16)
             )
+        self._update_edge_dock_button()
         for sw in self.findChildren(ToggleSwitch):
             sw.update()
         if hasattr(self, "sidebar_toggle_btn"):
@@ -3753,8 +3779,8 @@ class Polarimetry(QMainWindow):
         if preset.edge_detection and hasattr(self, "stack"):
             self.edge_method = "compute"
             self._insert_edge_detection_tab()
-            self.canny_low_spin.setValue(int(round(preset.canny_low)))
             self.canny_high_spin.setValue(int(round(preset.canny_high)))
+            self.canny_low_spin.setValue(int(round(preset.canny_low)))
             self.canny_len_spin.setValue(int(preset.canny_min_length))
             self.canny_smooth_spin.setValue(int(preset.canny_window))
             self.layer_dist_spin.setValue(int(preset.layer_distance))
@@ -3877,7 +3903,7 @@ class Polarimetry(QMainWindow):
 
         self.variable_bounds_switch.setChecked(False)
 
-        lbl_pal = QLabel("Palette")
+        lbl_pal = QLabel("Colormap")
         lbl_pal.setObjectName("MutedLabel")
         lbl_min = QLabel("Min")
         lbl_min.setObjectName("MutedLabel")
@@ -4132,19 +4158,118 @@ class Polarimetry(QMainWindow):
         ):
             if hasattr(self, attr):
                 delattr(self, attr)
+        if self._edge_undocked_window is not None:
+            win = self._edge_undocked_window
+            self._edge_undocked_window = None
+            win._redocking = True  # type: ignore[attr-defined]
+            win.takeCentralWidget()
+            win.close()
+            win.deleteLater()
         if self._edge_tab_widget is not None:
             idx = self.tabs.indexOf(self._edge_tab_widget)
             if idx >= 0:
                 self.tabs.removeTab(idx)
+            self._edge_tab_widget.setParent(None)
             self._edge_tab_widget.deleteLater()
             self._edge_tab_widget = None
+        self._edge_dock_btn = None
         self._edge_close_btn = None
         self.edge_button.setChecked(False)
         self._update_tab_bar_accent()
         self.ontab_thrsh()
 
+    def _update_edge_dock_button(self) -> None:
+        """Refresh the Edge Detection undock/redock icon and tooltip for current dock state & theme."""
+        if self._edge_dock_btn is None:
+            return
+        blue_accent = get_palette(self.theme_mode).blue[0]
+        if self._edge_undocked_window is not None:
+            self._edge_dock_btn.setIcon(
+                self.icons.get("dock_in", color=blue_accent, size=16)
+            )
+            self._edge_dock_btn.setToolTip("Redock Edge Detection into a tab")
+        else:
+            self._edge_dock_btn.setIcon(
+                self.icons.get("open_in_new", color=blue_accent, size=16)
+            )
+            self._edge_dock_btn.setToolTip(
+                "Undock Edge Detection into a separate window"
+            )
+
+    def toggle_edge_detection_dock(self) -> None:
+        """Undock Edge Detection into a window when docked, or redock it as a tab."""
+        if self._edge_undocked_window is not None:
+            self.redock_edge_detection()
+        else:
+            self.undock_edge_detection()
+
+    def undock_edge_detection(self) -> Optional[QMainWindow]:
+        """Detach the Edge Detection tab into a standalone floating window."""
+        if self._edge_tab_widget is None:
+            return None
+        if self._edge_undocked_window is not None:
+            self._edge_undocked_window.raise_()
+            self._edge_undocked_window.activateWindow()
+            return self._edge_undocked_window
+
+        was_current = self.tabs.currentWidget() is self._edge_tab_widget
+        idx = self.tabs.indexOf(self._edge_tab_widget)
+        if idx >= 0:
+            self.tabs.removeTab(idx)
+        if was_current and self.tabs.count() > 1:
+            self.tabs.setCurrentIndex(1)
+
+        owner = self
+
+        class _UndockedEdgeDetectionWindow(QMainWindow):
+            def __init__(self, widget: QWidget, parent: Optional[QWidget] = None) -> None:
+                super().__init__(parent)
+                self._redocking: bool = False
+                self.setWindowTitle("Edge Detection — PyPOLAR")
+                self.setMinimumSize(360, 240)
+                self.resize(660, 305)
+                self.setCentralWidget(widget)
+                widget.show()
+                install_close_shortcut(self)
+
+            def closeEvent(self, event: Any) -> None:
+                if not self._redocking and owner._edge_undocked_window is self:
+                    owner._remove_edge_detection()
+                super().closeEvent(event)
+
+        win = _UndockedEdgeDetectionWindow(self._edge_tab_widget, parent=self)
+        self._edge_undocked_window = win
+        self._update_edge_dock_button()
+        self._update_tab_bar_accent()
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        return win
+
+    def redock_edge_detection(self) -> bool:
+        """Return an undocked Edge Detection window back into the main tab bar."""
+        if self._edge_undocked_window is None or self._edge_tab_widget is None:
+            return False
+        win = self._edge_undocked_window
+        self._edge_undocked_window = None
+        win._redocking = True  # type: ignore[attr-defined]
+        widget = win.takeCentralWidget() or self._edge_tab_widget
+        win.close()
+        win.deleteLater()
+
+        insert_pos = max(0, self.tabs.count() - 1)
+        self.tabs.insertTab(insert_pos, widget, "Edge Detection")
+        self.tabs.setCurrentIndex(insert_pos)
+        widget.show()
+        self._update_edge_dock_button()
+        self._update_tab_bar_accent()
+        return True
+
     def _insert_edge_detection_tab(self) -> None:
         if self._edge_tab_widget is not None:
+            if self._edge_undocked_window is not None:
+                self._edge_undocked_window.raise_()
+                self._edge_undocked_window.activateWindow()
             return
         scroll, grid = self._build_scrollable_grid_tab()
         scroll.setObjectName("EdgeDetectionTab")
@@ -4160,55 +4285,102 @@ class Polarimetry(QMainWindow):
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         )
         edge_tooltips = (
-            "Hysteresis thresholding values: edges with intensity gradients below this value are not edges and are discarded",
-            "Hysteresis thresholding values: edges with intensity gradients larger than this value are sure to be edges",
+            "Set the high threshold first to establish your anchors: adjust it until the main structures you care about appear without background noise cluttering the image.",
+            "Set the low threshold second to close the gaps: lower it to reconnect broken segments of those existing contours, stopping just before edges start bleeding into nearby noise.",
             "Minimum length for a contour",
-            "Number of pixels in the window used for smoothing contours",
+            "Number of neighboring contour pixels used for local smoothing",
         )
-        self.canny_low_spin = QSpinBox(edge_card)
-        self.canny_low_spin.setRange(0, 1000)
-        self.canny_low_spin.setValue(60)
-        self.canny_low_spin.setToolTip(edge_tooltips[0])
-        self.canny_low_spin.editingFinished.connect(self.compute_edges)
-
         self.canny_high_spin = QSpinBox(edge_card)
-        self.canny_high_spin.setRange(0, 1000)
+        self.canny_high_spin.setRange(1, 255)
         self.canny_high_spin.setValue(100)
-        self.canny_high_spin.setToolTip(edge_tooltips[1])
-        self.canny_high_spin.editingFinished.connect(self.compute_edges)
+        self.canny_high_spin.setToolTip(edge_tooltips[0])
+
+        self.canny_low_spin = QSpinBox(edge_card)
+        self.canny_low_spin.setRange(0, 99)
+        self.canny_low_spin.setValue(60)
+        self.canny_low_spin.setToolTip(edge_tooltips[1])
+
+        def _on_canny_high_changed(hi_val: int) -> None:
+            hi_clamped = max(1, min(255, int(hi_val)))
+            if hi_clamped != hi_val:
+                self.canny_high_spin.blockSignals(True)
+                self.canny_high_spin.setValue(hi_clamped)
+                self.canny_high_spin.blockSignals(False)
+            max_low = hi_clamped - 1
+            self.canny_low_spin.blockSignals(True)
+            self.canny_low_spin.setMaximum(max_low)
+            if self.canny_low_spin.value() > max_low:
+                self.canny_low_spin.setValue(max_low)
+            self.canny_low_spin.blockSignals(False)
+            self.compute_edges()
+
+        def _on_canny_low_changed(lo_val: int) -> None:
+            max_low = max(0, self.canny_high_spin.value() - 1)
+            if lo_val > max_low:
+                self.canny_low_spin.blockSignals(True)
+                self.canny_low_spin.setValue(max_low)
+                self.canny_low_spin.blockSignals(False)
+            self.compute_edges()
+
+        self.canny_high_spin.valueChanged.connect(_on_canny_high_changed)
+        self.canny_low_spin.valueChanged.connect(_on_canny_low_changed)
 
         self.canny_len_spin = QSpinBox(edge_card)
         self.canny_len_spin.setRange(5, 10000)
         self.canny_len_spin.setValue(100)
         self.canny_len_spin.setToolTip(edge_tooltips[2])
-        self.canny_len_spin.editingFinished.connect(self.compute_edges)
+        self.canny_len_spin.valueChanged.connect(self.compute_edges)
 
         self.canny_smooth_spin = QSpinBox(edge_card)
         self.canny_smooth_spin.setRange(5, 500)
         self.canny_smooth_spin.setValue(20)
         self.canny_smooth_spin.setToolTip(edge_tooltips[3])
-        self.canny_smooth_spin.editingFinished.connect(self.compute_edges)
+        self.canny_smooth_spin.valueChanged.connect(self.compute_edges)
+
+        edge_top_bar = QWidget(container)
+        edge_top_bar.setObjectName("EdgeDetectionActionBar")
+        edge_top_bar.setStyleSheet(
+            "QWidget#EdgeDetectionActionBar { background: transparent; }"
+        )
+        edge_bar_layout = QHBoxLayout(edge_top_bar)
+        edge_bar_layout.setContentsMargins(0, 0, 0, 0)
+        edge_bar_layout.setSpacing(6)
+        edge_bar_layout.addStretch(1)
+
+        dock_edge_btn = IconToolButton(
+            self.icons.get("open_in_new", color=blue_accent, size=16),
+            tooltip="Undock Edge Detection into a separate window",
+            parent=edge_top_bar,
+            variant="ghost-icon",
+            size=26,
+        )
+        dock_edge_btn.setIconSize(QSize(14, 14))
+        dock_edge_btn.clicked.connect(self.toggle_edge_detection_dock)
+        self._edge_dock_btn = dock_edge_btn
+        edge_bar_layout.addWidget(dock_edge_btn)
 
         close_edge_btn = IconToolButton(
             self.icons.get("close", color=blue_accent, size=16),
-            tooltip="Deactivate edge detection and close this tab",
+            tooltip="Deactivate edge detection and close",
+            parent=edge_top_bar,
             variant="ghost-icon",
             size=26,
         )
         close_edge_btn.setIconSize(QSize(14, 14))
         close_edge_btn.clicked.connect(self._remove_edge_detection)
         self._edge_close_btn = close_edge_btn
+        edge_bar_layout.addWidget(close_edge_btn)
+        grid.addWidget(edge_top_bar, 0, 0, 1, 2)
 
         layer_card = CardFrame(
             "Analysis Layer",
             parent=container,
-            header_widget=close_edge_btn,
             accent_variant="blue",
         )
 
         edge_labels = (
-            QLabel("Low threshold:", edge_card),
             QLabel("High threshold:", edge_card),
+            QLabel("Low threshold:", edge_card),
             QLabel("Minimum length (px):", edge_card),
             QLabel("Smoothing window (px):", edge_card),
         )
@@ -4223,13 +4395,13 @@ class Polarimetry(QMainWindow):
         for lbl in all_labels:
             lbl.setMinimumWidth(shared_label_w)
 
-        edge_form.addRow(edge_labels[0], self.canny_low_spin)
-        edge_form.addRow(edge_labels[1], self.canny_high_spin)
+        edge_form.addRow(edge_labels[0], self.canny_high_spin)
+        edge_form.addRow(edge_labels[1], self.canny_low_spin)
         edge_form.addRow(edge_labels[2], self.canny_len_spin)
         edge_form.addRow(edge_labels[3], self.canny_smooth_spin)
         edge_card.body_layout.addLayout(edge_form)
         edge_card.body_layout.addStretch(1)
-        grid.addWidget(edge_card, 0, 0)
+        grid.addWidget(edge_card, 1, 0)
 
         layer_form = QFormLayout()
         layer_form.setSpacing(10)
@@ -4246,15 +4418,15 @@ class Polarimetry(QMainWindow):
         layer_form.addRow(layer_labels[1], self.layer_width_spin)
         layer_card.body_layout.addLayout(layer_form)
         layer_card.body_layout.addStretch(1)
-        grid.addWidget(layer_card, 0, 1)
-        grid.setRowStretch(1, 1)
+        grid.addWidget(layer_card, 1, 1)
+        grid.setRowStretch(2, 1)
 
         self._edge_tab_widget = scroll
         insert_pos = max(0, self.tabs.count() - 1)
         self.tabs.insertTab(insert_pos, scroll, "Edge Detection")
         self._update_tab_bar_accent()
 
-    def compute_edges(self) -> None:
+    def compute_edges(self, *_args: Any) -> None:
         if (
             not hasattr(self, "stack")
             or not hasattr(self, "edge_method")
@@ -4638,32 +4810,49 @@ class Polarimetry(QMainWindow):
         self._update_status_bar()
 
         if method.startswith("4POLAR"):
-            self.contrastThreshold = DEFAULT_SIFT_CONTRAST_THRESHOLD
-            self.sigma = DEFAULT_SIFT_SIGMA
-            choice = prompt_action(
-                self,
-                message=(
-                    "Perform: Select a beads file (*.tif)\n\n"
-                    "Load: Select a registration file (*.pyreg)\n\n"
-                    "Registration requires a TIFF file whose name includes "
-                    "'whitelight' (case-insensitive) in the same folder "
-                    "as the beads file."
-                ),
-                button_labels=("Perform", "Load", "Cancel"),
-                title="4POLAR Registration",
-                pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=36),
-                primary_label="",
-                button_icons={
-                    "Perform": self.icons.get("play", size=18),
-                    "Load": self.icons.get("download_file", size=18),
-                    "Cancel": self.icons.get("close", size=18),
-                },
-            )
-            if choice == "Perform":
-                self.perform_registration()
-            elif choice == "Load":
-                self.load_registration_dialog()
+            self.open_4polar_registration_prompt()
         self._update_status_bar()
+
+    def open_4polar_registration_prompt(
+        self, *, message_prefix: str = ""
+    ) -> Optional[str]:
+        """Open the 4POLAR Registration prompt (Perform beads registration or Load .pyreg)."""
+        self.contrastThreshold = DEFAULT_SIFT_CONTRAST_THRESHOLD
+        self.sigma = DEFAULT_SIFT_SIGMA
+        base_msg = (
+            "Perform: Select a beads file (*.tif)\n\n"
+            "Load: Select a registration file (*.pyreg)\n\n"
+            "Registration requires a TIFF file whose name includes "
+            "'whitelight' (case-insensitive) in the same folder "
+            "as the beads file."
+        )
+        msg = f"{message_prefix}\n\n{base_msg}" if message_prefix else base_msg
+        choice = prompt_action(
+            self,
+            message=msg,
+            button_labels=("Perform", "Load", "Cancel"),
+            title="4POLAR Registration",
+            pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=36),
+            primary_label="",
+            button_icons={
+                "Perform": self.icons.get("play", size=18),
+                "Load": self.icons.get("download_file", size=18),
+                "Cancel": self.icons.get("close", size=18),
+            },
+        )
+        if choice == "Perform":
+            self.perform_registration()
+        elif choice == "Load":
+            self.load_registration_dialog()
+        self._update_status_bar()
+        return choice
+
+    def _require_4polar_registration(self, reason: str) -> bool:
+        """If 4POLAR is active without a registration, request registration and return False."""
+        if self.method_combo.currentText().startswith("4POLAR") and not self.registration:
+            self.open_4polar_registration_prompt(message_prefix=reason)
+            return False
+        return True
 
     def _update_calibration_card(self, method: str) -> None:
         """Show the calibration card only for 1PF / 4POLAR and tailor its controls."""
@@ -4684,6 +4873,8 @@ class Polarimetry(QMainWindow):
         self.wizard_btn.setEnabled(is_1pf)
         self.edit_calib_matrix_btn.setVisible(is_4polar)
         self.edit_calib_matrix_btn.setEnabled(is_4polar)
+        self.registration_btn.setVisible(is_4polar)
+        self.registration_btn.setEnabled(is_4polar)
 
         self.polar_combo.setEnabled(is_4polar)
         if hasattr(self.polar4_form, "setRowVisible"):
@@ -4755,6 +4946,10 @@ class Polarimetry(QMainWindow):
             self.open_file_action(mode)
 
     def _open_single_tiff(self, file: Path) -> None:
+        if not self._require_4polar_registration(
+            "4POLAR requires a registration before opening files or folders."
+        ):
+            return
         self.open_mode = "Open file"
         self._reset_before_open()
         self.last_opened_dir = file.parent
@@ -4778,6 +4973,10 @@ class Polarimetry(QMainWindow):
         *,
         record_folder: bool = True,
     ) -> None:
+        if not self._require_4polar_registration(
+            "4POLAR requires a registration before opening files or folders."
+        ):
+            return
         self.open_mode = "Open folder"
         self._reset_before_open()
         self.last_opened_dir = folder
@@ -4905,16 +5104,24 @@ class Polarimetry(QMainWindow):
     def handle_dropped_paths(self, paths: List[Path]) -> None:
         """Open dropped TIFF file(s), folders, saved figures, ROI files, or registrations."""
         payload = classify_dropped_paths(paths)
-        if payload.kind == "tiff_file" and payload.source is not None:
-            self._open_single_tiff(payload.source)
-        elif payload.kind == "tiff_folder" and payload.source is not None:
-            self._open_tiff_batch(
-                payload.paths, f"Folder: {payload.source.name}", payload.source
-            )
-        elif payload.kind == "tiff_files" and payload.source is not None:
-            self._open_tiff_batch(
-                payload.paths, "Dropped selection", payload.source
-            )
+        if (
+            payload.kind in ("tiff_file", "tiff_folder", "tiff_files")
+            and payload.source is not None
+        ):
+            if not self._require_4polar_registration(
+                "4POLAR requires a registration before opening files or folders."
+            ):
+                return
+            if payload.kind == "tiff_file":
+                self._open_single_tiff(payload.source)
+            elif payload.kind == "tiff_folder":
+                self._open_tiff_batch(
+                    payload.paths, f"Folder: {payload.source.name}", payload.source
+                )
+            else:
+                self._open_tiff_batch(
+                    payload.paths, "Dropped selection", payload.source
+                )
         elif payload.kind == "empty_folder":
             prompt_action(
                 self,
@@ -4991,6 +5198,9 @@ class Polarimetry(QMainWindow):
             self._update_status_bar(f"Loaded mask from {payload.source.name}")
         elif payload.kind == "pyreg" and payload.source is not None:
             self.registration = load_registration(payload.source)
+            self.registration_path = str(payload.source)
+            if hasattr(self, "stack_unsliced") and self.registration:
+                self.polar_dropdown_callback(self.polar_combo.currentText())
             self._update_status_bar(
                 f"Loaded 4POLAR registration from {payload.source.name}"
             )
@@ -5036,8 +5246,7 @@ class Polarimetry(QMainWindow):
                     message=(
                         "Select mask source for batch analysis:\n\n"
                         "• Single Mask File: apply one .png mask to all stacks (any filename)\n"
-                        "• Folder of Masks: match each stack to <stack_name>.png "
-                        "(or apply a single .png in the folder to all stacks)"
+                        "• Folder of Masks: match each stack to <stack_name>.png"
                     ),
                     button_labels=("Folder of Masks", "Single Mask File", "Cancel"),
                     title="Batch Mask Selection",
@@ -5100,8 +5309,7 @@ class Polarimetry(QMainWindow):
                     message=(
                         "Select ROI source for batch analysis:\n\n"
                         "• Single ROI File: apply one .pyroi / .roi / .zip file to all stacks (any filename)\n"
-                        "• Folder of ROIs: match each stack to <stack_name>.pyroi / .roi / .zip "
-                        "(or apply a single ROI file in the folder to all stacks)"
+                        "• Folder of ROIs: match each stack to <stack_name>.pyroi / .roi / .zip"
                     ),
                     button_labels=("Folder of ROIs", "Single ROI File", "Cancel"),
                     title="Batch ROI Selection",
@@ -5334,10 +5542,13 @@ class Polarimetry(QMainWindow):
         choice = dlg.selected_label
         dlg.deleteLater()
         if choice == "Validate":
-            pass
+            if hasattr(self, "stack_unsliced") and self.registration:
+                self.polar_dropdown_callback(self.polar_combo.currentText())
         elif choice == "Save":
             save_registration(self.registration, beadstack.file)
             self.registration_path = str(beadstack.file.with_suffix(".pyreg"))
+            if hasattr(self, "stack_unsliced") and self.registration:
+                self.polar_dropdown_callback(self.polar_combo.currentText())
         elif choice == "Optimize":
             self._start_registration_optimization(ims, beadstack, prev_metrics)
         elif choice == "Change":
@@ -5453,6 +5664,8 @@ class Polarimetry(QMainWindow):
             try:
                 self.registration = load_registration(Path(selected))
                 self.registration_path = selected
+                if hasattr(self, "stack_unsliced") and self.registration:
+                    self.polar_dropdown_callback(self.polar_combo.currentText())
             except Exception as exc:
                 logger.warning("Failed to load registration %s: %s", selected, exc)
                 self._show_registration_failure_dialog(
@@ -5496,23 +5709,18 @@ class Polarimetry(QMainWindow):
         return ds
 
     def open_file(self, file: Path, update_ilow: bool = True) -> None:
+        if not self._require_4polar_registration(
+            "4POLAR requires a registration before opening files or folders."
+        ):
+            return
         self.stack = self.define_stack(file)
         if self.method_combo.currentText().startswith("4POLAR"):
-            if self.registration:
-                self.stack_unsliced = copy.deepcopy(self.stack)
-                self.stack = slice_4polar_stack(
-                    self.stack_unsliced,
-                    self.registration,
-                    self.dict_polar[self.polar_combo.currentText()],
-                )
-            else:
-                prompt_action(
-                    self,
-                    "No 4POLAR registration loaded. Reverting to 1PF.",
-                    ("OK",),
-                    pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=34),
-                )
-                self.method_combo.setCurrentText("1PF")
+            self.stack_unsliced = copy.deepcopy(self.stack)
+            self.stack = slice_4polar_stack(
+                self.stack_unsliced,
+                self.registration,
+                self.dict_polar[self.polar_combo.currentText()],
+            )
 
         if self.stack.nangle >= 2:
             self.stack_slider.setRange(0, self.stack.nangle)
@@ -5789,7 +5997,9 @@ class Polarimetry(QMainWindow):
     def rotation1_callback(self, *_args: Any) -> None:
         if self._adding_roi:
             self._cancel_roi_drawing()
+        self.reference_angle_spin.blockSignals(True)
         self.reference_angle_spin.setValue(0.0)
+        self.reference_angle_spin.blockSignals(False)
         self.ontab_intensity(update=False)
         self.ontab_thrsh(update=False)
 
@@ -8576,6 +8786,10 @@ class Polarimetry(QMainWindow):
             return
         if self._reg_worker is not None and self._reg_worker.isRunning():
             return
+        if not self._require_4polar_registration(
+            "4POLAR analysis requires a registration before running analysis."
+        ):
+            return
         if not hasattr(self, "stack"):
             return
 
@@ -9078,6 +9292,11 @@ class Polarimetry(QMainWindow):
             self._colorbar_dialog.close_colorbar_windows()
             self._colorbar_dialog.close()
             self._colorbar_dialog = None
+        if self._edge_undocked_window is not None:
+            edge_win = self._edge_undocked_window
+            self._edge_undocked_window = None
+            edge_win._redocking = True  # type: ignore[attr-defined]
+            edge_win.close()
         for win in list(self._undocked_figure_windows):
             try:
                 win.close()

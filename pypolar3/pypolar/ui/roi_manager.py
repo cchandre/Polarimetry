@@ -269,7 +269,8 @@ class ROIManager(QDialog):
     def _make_checkbox_cell(self, checked: bool, col: int) -> QWidget:
         """Build a centered, app-styled ``QCheckBox`` cell widget for Select / Delete columns."""
         container = QWidget(self.table)
-        container.setStyleSheet("background: transparent;")
+        container.setObjectName("ROISelectCell")
+        container.setStyleSheet("QWidget#ROISelectCell { background: transparent; }")
         box_layout = QHBoxLayout(container)
         box_layout.setContentsMargins(0, 0, 0, 0)
         box_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)

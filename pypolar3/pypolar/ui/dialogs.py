@@ -134,6 +134,7 @@ class CropManagerDialog(QDialog):
             sb.setProperty("compact", True)
             sb.setToolTip(tip)
             sb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            sb.valueChanged.connect(self._on_crop_spin_changed)
             sb.editingFinished.connect(self.apply_crop_limits)
             grid.addWidget(sb, row_i, col_i)
             self.spinboxes.append(sb)
@@ -299,13 +300,20 @@ class CropManagerDialog(QDialog):
             )
         plt.figure(initial_num)
 
-    def apply_crop_limits(self) -> None:
+    def _on_crop_spin_changed(self, *_args: Any) -> None:
+        """Apply crop limits live as spinners change when bounds form a valid non-empty range."""
+        x0, x1, y0, y1 = self.current_limits()
+        if x0 < x1 and y0 < y1:
+            self.apply_crop_limits(normalize_spinners=False)
+
+    def apply_crop_limits(self, *, normalize_spinners: bool = True) -> None:
         width, height = self._image_size()
         x0, x1, y0, y1 = self._display_to_zero_based_limits(
             *self.current_limits(), width, height
         )
-        disp_vals = self._zero_based_to_display_limits(x0, x1, y0, y1, width, height)
-        self._set_spinbox_bounds_and_values(width, height, disp_vals)
+        if normalize_spinners:
+            disp_vals = self._zero_based_to_display_limits(x0, x1, y0, y1, width, height)
+            self._set_spinbox_bounds_and_values(width, height, disp_vals)
         self.app.crop_limits = (x0, x1, y0, y1)
         figs = self.app._all_output_figures()
         if not figs:

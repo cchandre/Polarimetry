@@ -76,7 +76,12 @@ class TestTheme(unittest.TestCase):
         ):
             with Image.open(ICONS_DIR / fname) as im:
                 rgba = im.convert("RGBA")
-                opaque = [(r, g, b) for r, g, b, a in rgba.getdata() if a > 200]
+                pixels = (
+                    rgba.get_flattened_data()
+                    if hasattr(rgba, "get_flattened_data")
+                    else rgba.getdata()
+                )
+                opaque = [(r, g, b) for r, g, b, a in pixels if a > 200]
                 self.assertTrue(opaque, f"{fname} has no opaque pixels")
                 self.assertTrue(
                     all(rgb == expected_rgb for rgb in opaque),
@@ -1370,13 +1375,14 @@ class TestTheme(unittest.TestCase):
                 src_card = docked_panel._cards[2]
                 dst_card = docked_panel._cards[0]
                 dst_center = dst_card.geometry().center()
+                dst_center_f = _QPointF(float(dst_center.x()), float(dst_center.y()))
                 mime = QMimeData()
                 mime.setData(
                     _DOCKED_CARD_MIME,
                     QByteArray(str(id(src_card)).encode("ascii")),
                 )
                 enter_ev = QDragEnterEvent(
-                    dst_center,
+                    dst_center_f,
                     Qt.DropAction.MoveAction,
                     mime,
                     Qt.MouseButton.LeftButton,
@@ -1387,7 +1393,7 @@ class TestTheme(unittest.TestCase):
                 self.assertTrue(enter_ev.isAccepted())
 
                 move_ev = QDragMoveEvent(
-                    dst_center,
+                    dst_center_f,
                     Qt.DropAction.MoveAction,
                     mime,
                     Qt.MouseButton.LeftButton,
@@ -1399,7 +1405,7 @@ class TestTheme(unittest.TestCase):
                 self.assertIs(docked_panel._drop_target_card, dst_card)
 
                 drop_ev = QDropEvent(
-                    _QPointF(float(dst_center.x()), float(dst_center.y())),
+                    dst_center_f,
                     Qt.DropAction.MoveAction,
                     mime,
                     Qt.MouseButton.LeftButton,
@@ -1592,13 +1598,40 @@ class TestTheme(unittest.TestCase):
                 win.tabs.setCurrentIndex(edge_idx)
                 app.processEvents()
                 self.assertEqual(win.tabs.tabBar().property("accent"), "blue")
+                self.assertLess(win.canny_high_spin.y(), win.canny_low_spin.y())
                 win.tabs.setCurrentIndex(0)
                 app.processEvents()
                 self.assertEqual(win.tabs.tabBar().property("accent"), "orange")
-                self.assertIn("below this value are not edges", win.canny_low_spin.toolTip())
-                self.assertIn("larger than this value are sure to be edges", win.canny_high_spin.toolTip())
+                self.assertEqual(
+                    win.canny_high_spin.toolTip(),
+                    "Set the high threshold first to establish your anchors: adjust it until the main structures you care about appear without background noise cluttering the image.",
+                )
+                self.assertEqual(
+                    win.canny_low_spin.toolTip(),
+                    "Set the low threshold second to close the gaps: lower it to reconnect broken segments of those existing contours, stopping just before edges start bleeding into nearby noise.",
+                )
                 self.assertEqual(win.canny_len_spin.toolTip(), "Minimum length for a contour")
-                self.assertIn("smoothing contours", win.canny_smooth_spin.toolTip())
+                self.assertEqual(
+                    win.canny_smooth_spin.toolTip(),
+                    "Number of neighboring contour pixels used for local smoothing",
+                )
+                # Bounds [0, 255] and strict invariant low < high
+                self.assertEqual(win.canny_high_spin.maximum(), 255)
+                self.assertEqual(win.canny_low_spin.minimum(), 0)
+                win.canny_high_spin.setValue(100)
+                win.canny_low_spin.setValue(200)
+                self.assertEqual(win.canny_low_spin.value(), 99)
+                self.assertLess(win.canny_low_spin.value(), win.canny_high_spin.value())
+                win.canny_high_spin.setValue(40)
+                self.assertEqual(win.canny_low_spin.value(), 39)
+                self.assertLess(win.canny_low_spin.value(), win.canny_high_spin.value())
+                win.canny_high_spin.setValue(255)
+                self.assertEqual(win.canny_low_spin.maximum(), 254)
+                win.canny_high_spin.setValue(0)
+                self.assertEqual(win.canny_high_spin.value(), 1)
+                self.assertEqual(win.canny_low_spin.value(), 0)
+                win.canny_high_spin.setValue(100)
+                win.canny_low_spin.setValue(60)
             finally:
                 win._remove_edge_detection()
 
@@ -1826,6 +1859,187 @@ class TestTheme(unittest.TestCase):
         finally:
             scroll.close()
             standalone.close()
+
+    def test_edge_detection_tab_undock_and_redock(self) -> None:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QEvent, Qt
+        from PySide6.QtGui import QKeyEvent
+        from PySide6.QtWidgets import QApplication
+
+        from pypolar.ui.app import Polarimetry
+
+        app = QApplication.instance() or QApplication([])
+        win = Polarimetry()
+        try:
+            win.show()
+            app.processEvents()
+
+            win._insert_edge_detection_tab()
+            app.processEvents()
+            self.assertIsNotNone(win._edge_tab_widget)
+            self.assertIsNone(win._edge_undocked_window)
+            edge_idx = win.tabs.indexOf(win._edge_tab_widget)
+            self.assertGreaterEqual(edge_idx, 0)
+            self.assertEqual(win.tabs.tabText(edge_idx), "Edge Detection")
+            win.tabs.setCurrentIndex(edge_idx)
+            app.processEvents()
+            self.assertEqual(win.tabs.tabBar().property("accent"), "blue")
+            assert win._edge_dock_btn is not None
+            assert win._edge_close_btn is not None
+            self.assertIn("Undock", win._edge_dock_btn.toolTip())
+            # Dock/undock and close buttons sit outside CardFrames (tab/window-level bar)
+            from pypolar.ui.widgets import CardFrame
+
+            for btn in (win._edge_dock_btn, win._edge_close_btn):
+                anc = btn.parentWidget()
+                while anc is not None:
+                    self.assertNotIsInstance(anc, CardFrame)
+                    anc = anc.parentWidget()
+
+            # Tooltips on Edge Detection controls (including undock/close buttons) use bg_sidebar
+            from PySide6.QtCore import QPoint as _QPoint
+            from PySide6.QtGui import QColor as _QColor
+            from PySide6.QtWidgets import QToolTip
+
+            exp_bg = _QColor(get_palette(win.theme_mode).bg_sidebar)
+            for target_w in (
+                win.canny_low_spin,
+                win._edge_dock_btn,
+                win._edge_close_btn,
+            ):
+                QToolTip.showText(_QPoint(40, 40), "Edge tooltip check", target_w)
+                app.processEvents()
+                tip = next(
+                    (
+                        tw
+                        for tw in app.topLevelWidgets()
+                        if tw.objectName() == "qtooltip_label" and tw.isVisible()
+                    ),
+                    None,
+                )
+                self.assertIsNotNone(tip)
+                assert tip is not None
+                img = tip.grab().toImage()
+                px = img.pixelColor(img.width() // 2, img.height() - 3)
+                self.assertEqual(
+                    (px.red(), px.green(), px.blue()),
+                    (exp_bg.red(), exp_bg.green(), exp_bg.blue()),
+                )
+                QToolTip.hideText()
+
+            # Modify a parameter before undocking to verify live state persists
+            win.canny_low_spin.setValue(77)
+
+            # Undock Edge Detection tab into a standalone window
+            win._edge_dock_btn.click()
+            app.processEvents()
+            self.assertEqual(win.tabs.indexOf(win._edge_tab_widget), -1)
+            self.assertIsNotNone(win._edge_undocked_window)
+            assert win._edge_undocked_window is not None
+            self.assertTrue(win._edge_undocked_window.isVisible())
+            self.assertEqual(
+                win._edge_undocked_window.centralWidget(), win._edge_tab_widget
+            )
+            self.assertEqual(win.tabs.tabBar().property("accent"), "orange")
+            self.assertIn("Redock", win._edge_dock_btn.toolTip())
+            self.assertEqual(win.canny_low_spin.value(), 77)
+
+            # Redock back into a tab
+            win._edge_dock_btn.click()
+            app.processEvents()
+            self.assertIsNone(win._edge_undocked_window)
+            redocked_idx = win.tabs.indexOf(win._edge_tab_widget)
+            self.assertGreaterEqual(redocked_idx, 0)
+            self.assertEqual(win.tabs.currentIndex(), redocked_idx)
+            self.assertEqual(win.tabs.tabBar().property("accent"), "blue")
+            self.assertIn("Undock", win._edge_dock_btn.toolTip())
+            self.assertEqual(win.canny_low_spin.value(), 77)
+
+            # Undock again and close via Cmd+W / Ctrl+W -> deactivates edge detection cleanly
+            win.undock_edge_detection()
+            app.processEvents()
+            ewin = win._edge_undocked_window
+            assert ewin is not None
+            QApplication.sendEvent(
+                ewin,
+                QKeyEvent(
+                    QEvent.Type.KeyPress,
+                    Qt.Key.Key_W,
+                    Qt.KeyboardModifier.ControlModifier,
+                    "w",
+                ),
+            )
+            app.processEvents()
+            self.assertIsNone(win._edge_undocked_window)
+            self.assertIsNone(win._edge_tab_widget)
+            self.assertFalse(win.edge_button.isChecked())
+        finally:
+            win.close()
+
+    def test_spinners_auto_update_figures_on_value_changed(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import matplotlib.pyplot as plt
+        import numpy as np
+        from PySide6.QtWidgets import QApplication
+
+        from pypolar.ui.app import Polarimetry
+        from pypolar.ui.dialogs import CropManagerDialog
+
+        app = QApplication.instance() or QApplication([])
+        win = Polarimetry()
+        try:
+            # 1. Rotation spinners update automatically on valueChanged (without Enter)
+            with (
+                patch.object(win, "ontab_intensity") as mock_int,
+                patch.object(win, "ontab_thrsh") as mock_thr,
+            ):
+                win.stick_rotation_spin.setValue(15.0)
+                win.reference_angle_spin.setValue(30.0)
+                self.assertEqual(mock_int.call_count, 2)
+                self.assertEqual(mock_thr.call_count, 2)
+
+            # 2. Edge Detection spinners recompute edges automatically on valueChanged
+            win._insert_edge_detection_tab()
+            win.edge_method = "compute"
+            with patch.object(win, "ontab_thrsh") as mock_thr_edge:
+                class _DummyStack:
+                    intensity = np.zeros((32, 32), dtype=float)
+                    folder = "."
+
+                win.stack = _DummyStack()  # type: ignore[assignment]
+                win.canny_low_spin.setValue(50)
+                win.canny_high_spin.setValue(120)
+                win.canny_len_spin.setValue(20)
+                win.canny_smooth_spin.setValue(10)
+                self.assertEqual(mock_thr_edge.call_count, 4)
+
+            # 3. Crop Manager spinners update open figure limits live on valueChanged
+            fig, ax = plt.subplots()
+            ax.imshow(np.zeros((100, 100), dtype=float))
+            fig.type = "Intensity"  # type: ignore[attr-defined]
+            fig.width = 100  # type: ignore[attr-defined]
+            fig.height = 100  # type: ignore[attr-defined]
+            win.open_mode = "Open figure"
+            dlg = CropManagerDialog(win)
+            try:
+                dlg._set_spinbox_bounds_and_values(100, 100, (1, 100, 1, 100))
+                with patch.object(win, "_all_output_figures", return_value=[fig]):
+                    dlg.spinboxes[0].setValue(11)  # x min -> 10 (0-based)
+                    dlg.spinboxes[1].setValue(60)  # x max -> 60
+                    self.assertEqual(win.crop_limits, (10, 60, 0, 100))
+                    xlim = ax.get_xlim()
+                    self.assertAlmostEqual(xlim[0], 9.5, places=2)
+                    self.assertAlmostEqual(xlim[1], 59.5, places=2)
+            finally:
+                dlg.close()
+                plt.close(fig)
+        finally:
+            win.close()
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # PyPOLAR Documentation
 
-**Version 3.0.0 (December 27, 2026)**  
+**Version 3.0.0 (December 29, 2026)**  
 **Platform:** macOS | Windows | Linux · **License:** BSD-2-Clause · **PyPI:** `Polarimetry`
 
 PyPOLAR is a Python-based desktop and command-line application designed to analyze polarization-resolved microscopy data, enabling the measurement of molecular orientation and order in biological samples.
@@ -205,7 +205,7 @@ Select which variables $C$ to display and save. Toggle the switch at top-right t
 
 - **Axes on figures:** Display pixel coordinate axes on shown/saved figures.
 - **Colorbar on figures:** Display colorbars on Composite and Sticks figures.
-- **Colorblind-friendly palettes:** Use `colorwheel` (for $\rho$) and `viridis` (for $\psi, S_2, S_4, S_{\text{SHG}}$).
+- **Colorblind-friendly colormaps:** Use `colorwheel` (for $\rho$) and `viridis` (for $\psi, S_2, S_4, S_{\text{SHG}}$).
 - **Synchronize zoom / pan across figures:** Synchronize zoom/pan across views of the same stack (note: **Intensity** and **Thresholding / Mask** canvases are always coupled).
 - **Stick spacing X / Stick spacing Y:** Controls horizontal and vertical pixel spacing between sticks on stick maps (`1` = every pixel, `2` = every other pixel, etc.) and updates open stick maps live.
 - **Histogram bins:** Number of bins in histograms (default `60`, step `5`).
@@ -441,7 +441,7 @@ For `1PF`, click the wrench button in **Advanced → Disk Cone / Calibration Dat
 | $\psi$, $S_2$, $S_4$, $S_{\text{SHG}}$ | `jet` | `viridis` |
 | $\eta$ | `plasma` | `plasma` |
 
-- **In-App Colorbar Generator:** Open **Options → Tools → Colorbars** (or **Tools → Colorbars**) to configure variable, orientation (`vertical`, `horizontal`, `polar90`, `polar180`), physical value bounds ($\psi \in [0, 180]$, $S_2 \in [0, 1]$, $S_4, S_{\text{SHG}} \in [-1, 1]$), colorblind palette, ticks, interactive font size, and DPI with a compact embedded **Live Preview** (vertical bars display as a horizontal rotated preview with horizontal labels to fit comfortably on small screens). Render the colorbar in a new figure window (**Show Colorbar**) or export directly with a transparent background (`.tif`, `.png`, `.pdf`, `.svg`).
+- **In-App Colorbar Generator:** Open **Options → Tools → Colorbars** (or **Tools → Colorbars**) to configure variable, orientation (`vertical`, `horizontal`, `polar90`, `polar180`), physical value bounds ($\psi \in [0, 180]$, $S_2 \in [0, 1]$, $S_4, S_{\text{SHG}} \in [-1, 1]$), colorblind colormap, ticks, interactive font size, and DPI with a compact embedded **Live Preview** (vertical bars display as a horizontal rotated preview with horizontal labels to fit comfortably on small screens). Render the colorbar in a new figure window (**Show Colorbar**) or export directly with a transparent background (`.tif`, `.png`, `.pdf`, `.svg`).
 - To apply PyPOLAR LUTs in ImageJ/Fiji: place the LUT files into `Fiji.app/luts/` and select `Image → Lookup Tables` after opening an exported `*_ImageJ.tif` composite.
 
 ---

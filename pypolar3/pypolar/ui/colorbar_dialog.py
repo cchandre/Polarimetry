@@ -244,7 +244,7 @@ class ColorbarDialog(QDialog):
         cb_header_layout.addWidget(self.colorblind_switch)
 
         data_card = _compact_card(
-            CardFrame("Variable & Palette", content, header_widget=cb_header)
+            CardFrame("Variable & Colormap", content, header_widget=cb_header)
         )
         data_form = QFormLayout()
         data_form.setHorizontalSpacing(10)
@@ -276,7 +276,7 @@ class ColorbarDialog(QDialog):
         data_form.addRow("Maximum value:", self.vmax_spin)
 
         self.palette_preview = ColormapSwatch(width=150, height=13, parent=data_card)
-        data_form.addRow("Palette preview:", self.palette_preview)
+        data_form.addRow("Colormap preview:", self.palette_preview)
 
         data_card.body_layout.addLayout(data_form)
         data_card.body_layout.addStretch(1)
@@ -423,7 +423,7 @@ class ColorbarDialog(QDialog):
 
         btn_row.addStretch(1)
 
-        save_btn = QPushButton("Save Colorbar...", self)
+        save_btn = QPushButton("Save Colorbar", self)
         save_btn.setIcon(icons.get("save", size=18))
         save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         save_btn.setToolTip("Generate and save colorbar directly with transparent background")

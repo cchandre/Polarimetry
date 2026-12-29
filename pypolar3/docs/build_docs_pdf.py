@@ -592,7 +592,7 @@ def _build_html() -> str:
 </ul>
 <h3>Preferences for Figures</h3>
 <ul>
-  <li><strong>Axes on figures / Colorbar on figures / Colorblind-friendly palettes / Synchronize zoom / pan across figures:</strong> Update displayed and saved figures interactively (Intensity and Thresholding / Mask canvases are always coupled).</li>
+  <li><strong>Axes on figures / Colorbar on figures / Colorblind-friendly colormaps / Synchronize zoom / pan across figures:</strong> Update displayed and saved figures interactively (Intensity and Thresholding / Mask canvases are always coupled).</li>
   <li><strong>Stick spacing X / Stick spacing Y</strong> and <strong>Histogram bins</strong> (default <code>60</code>, step <code>5</code>).</li>
   <li><strong>Scale bar on figures:</strong> When enabled (with <code>px (nm) &gt; 0</code> on the <strong>Intensity</strong> tab), renders a calibrated scale bar (<strong>Length (µm)</strong> set to <code>Auto</code> ~20% width or custom, <strong>Corner</strong>, and <strong>Color</strong>) on the Intensity tab and Intensity, Composite, and Sticks figures.</li>
 </ul>
