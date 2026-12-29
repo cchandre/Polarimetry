@@ -45,7 +45,9 @@ DMG_INSTRUCTIONS: Tuple[str, str] = (
 )
 
 
-def validate_assets(pkg_dir: Path = PKG_DIR) -> List[str]:
+def validate_assets(
+    pkg_dir: Path = PKG_DIR, *, all_platforms: bool = False
+) -> List[str]:
     """Return a list of missing asset warnings/errors prior to PyInstaller bundling."""
     problems: List[str] = []
     for folder_name, pattern in REQUIRED_ASSET_DIRS:
@@ -55,14 +57,14 @@ def validate_assets(pkg_dir: Path = PKG_DIR) -> List[str]:
         elif not any(folder.glob(pattern)):
             problems.append(f"No '{pattern}' files found in {folder}")
 
-    if sys.platform == "darwin":
+    if all_platforms or sys.platform == "darwin":
         if not (pkg_dir / "main_icon.icns").exists():
             problems.append(f"Missing macOS icon: {pkg_dir / 'main_icon.icns'}")
         for stem in DOC_ICON_STEMS:
             doc_icns = pkg_dir / "icons" / f"{stem}.icns"
             if not doc_icns.exists():
                 problems.append(f"Missing macOS document icon: {doc_icns}")
-    if sys.platform.startswith("win"):
+    if all_platforms or sys.platform.startswith("win"):
         if not (pkg_dir / "main_icon.ico").exists():
             problems.append(f"Missing Windows icon: {pkg_dir / 'main_icon.ico'}")
         for stem in DOC_ICON_STEMS:
@@ -641,11 +643,12 @@ def _parse_attach_output(stdout: str) -> Tuple[str, Path]:
             dev_match = re.match(r"^(/dev/disk\d+)(?:\s|$)", stripped)
             if dev_match:
                 root_device = dev_match.group(1)
-        if "/Volumes/" in line:
+        if "/Volumes/" in line and "\t" in line:
             parts = line.split("\t")
-            mount_device = parts[0].strip()
-            mount_point = Path(parts[-1].strip())
-            break
+            if len(parts) >= 2 and parts[-1].strip().startswith("/Volumes/"):
+                mount_device = parts[0].strip()
+                mount_point = Path(parts[-1].strip())
+                break
 
     if not mount_point:
         match = re.search(r"(/dev/disk\d+\S*).*?(/Volumes/.+)", stdout)
@@ -1232,9 +1235,9 @@ def attach_macos_dmg_license(
 
         (xml_offset,) = struct.unpack_from(">Q", trailer, _UDIF_XML_OFFSET_POS)
         (xml_length,) = struct.unpack_from(">Q", trailer, _UDIF_XML_LENGTH_POS)
-        if xml_length == 0 or xml_offset + xml_length > file_size - _UDIF_KOLY_SIZE:
+        if xml_length == 0 or xml_offset + xml_length != file_size - _UDIF_KOLY_SIZE:
             raise ValueError(
-                f"Invalid UDIF XML plist bounds ({xml_offset}, {xml_length}) in {dmg_path}"
+                f"Invalid UDIF XML plist bounds ({xml_offset}, {xml_length}, size={file_size}) in {dmg_path}"
             )
 
         fh.seek(xml_offset)
@@ -1743,10 +1746,42 @@ def create_zip_archive(
     *,
     arch: Optional[str] = None,
 ) -> Path:
-    """Create a distributable ``.zip`` archive of the built bundle directory."""
+    """Create a distributable ``.zip`` archive of the built bundle directory, preserving symlinks."""
+    target_dir = Path(target_dir)
+    DIST_DIR.mkdir(parents=True, exist_ok=True)
     archive_base = DIST_DIR / zip_archive_stem(
         version, target_dir, machine=arch
     )
+    out_zip = archive_base.with_suffix(".zip")
+    if out_zip.exists():
+        out_zip.unlink()
+
+    if sys.platform == "darwin":
+        ditto_bin = shutil.which("ditto")
+        if ditto_bin:
+            subprocess.run(
+                [
+                    ditto_bin,
+                    "-c",
+                    "-k",
+                    "--sequesterRsrc",
+                    "--keepParent",
+                    str(target_dir),
+                    str(out_zip),
+                ],
+                check=True,
+            )
+            return out_zip
+    elif not sys.platform.startswith("win"):
+        zip_bin = shutil.which("zip")
+        if zip_bin:
+            subprocess.run(
+                [zip_bin, "-ry", str(out_zip), target_dir.name],
+                cwd=str(target_dir.parent),
+                check=True,
+            )
+            return out_zip
+
     out = shutil.make_archive(
         str(archive_base),
         "zip",

@@ -127,7 +127,10 @@ def _warp_perspective_image(
 
         return cv2.warpPerspective(im, np.asarray(homography, dtype=np.float64), (width, height))
     except ImportError:
-        h_inv = np.linalg.inv(np.asarray(homography, dtype=np.float64))
+        try:
+            h_inv = np.linalg.inv(np.asarray(homography, dtype=np.float64))
+        except np.linalg.LinAlgError:
+            return np.zeros((height, width), dtype=im.dtype)
         yy, xx = np.mgrid[0:height, 0:width]
         denom = h_inv[2, 0] * xx + h_inv[2, 1] * yy + h_inv[2, 2]
         denom = np.where(np.abs(denom) < 1e-12, 1e-12, denom)
@@ -467,15 +470,15 @@ def extract_bead_quadrants(
         whitelight, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
     )
     contours, _ = cv2.findContours(
-        wl_bin, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE
+        wl_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
     )
-    contours = [c.reshape((-1, 2)) for c in contours if len(c) >= 200]
-    if len(contours) < 4:
+    valid_contours = [c for c in contours if len(c) >= 200]
+    if len(valid_contours) < 4:
         raise RegistrationError(
             "Could not detect the 4 quadrant apertures in the whitelight image.",
             reasons=[
                 f"Expected 4 quadrant contours (perimeter ≥ 200 px) in '{whitelight_path.name}', "
-                f"but found {len(contours)}."
+                f"but found {len(valid_contours)}."
             ],
             suggestions=[
                 "Verify that the whitelight image clearly shows all 4 separated bright polarization quadrants.",
@@ -484,9 +487,13 @@ def extract_bead_quadrants(
             ],
         )
 
+    # Keep the 4 largest external contours by area so stray artifacts cannot corrupt ordering
+    valid_contours.sort(key=cv2.contourArea, reverse=True)
+    top_contours = [c.reshape((-1, 2)) for c in valid_contours[:4]]
+
     centers_list: List[Tuple[float, float]] = []
     radii: List[float] = []
-    for contour in contours:
+    for contour in top_contours:
         center, rad = cv2.minEnclosingCircle(contour)
         centers_list.append(center)
         radii.append(rad)
@@ -494,25 +501,37 @@ def extract_bead_quadrants(
     centers_arr = np.asarray(centers_list, dtype=np.int32)
     radius = int(round(max(radii))) + margin_px
 
-    ind = np.arange(len(contours))
-    dist_origin = np.abs(centers_arr[:, 0] + 1j * centers_arr[:, 1])
-    idx_ul = int(np.argmin(dist_origin))
-    idx_lr = int(np.argmax(dist_origin))
-    remaining = np.delete(ind, [idx_ul, idx_lr])
-    idx_ur = int(remaining[np.argmin(centers_arr[remaining, 1])])
-    idx_ll = int(remaining[np.argmax(centers_arr[remaining, 1])])
+    # Split into top-2 and bottom-2 by y, then left and right by x -> [UL, UR, LR, LL]
+    y_order = np.argsort(centers_arr[:, 1])
+    top_two = y_order[:2]
+    bot_two = y_order[2:]
+    idx_ul, idx_ur = (
+        (int(top_two[0]), int(top_two[1]))
+        if centers_arr[top_two[0], 0] <= centers_arr[top_two[1], 0]
+        else (int(top_two[1]), int(top_two[0]))
+    )
+    idx_ll, idx_lr = (
+        (int(bot_two[0]), int(bot_two[1]))
+        if centers_arr[bot_two[0], 0] <= centers_arr[bot_two[1], 0]
+        else (int(bot_two[1]), int(bot_two[0]))
+    )
     ordered_centers = centers_arr[[idx_ul, idx_ur, idx_lr, idx_ll], :]
 
     quadrant_images: List[np.ndarray] = []
     empty_quads: List[str] = []
+    quad_dim = 2 * radius
     for i in range(4):
         cx, cy = int(ordered_centers[i, 0]), int(ordered_centers[i, 1])
-        xi, yi = max(0, cx - radius), max(0, cy - radius)
+        x0, y0 = cx - radius, cy - radius
+        xi, yi = max(0, x0), max(0, y0)
         xf, yf = min(intensity.shape[1], cx + radius), min(intensity.shape[0], cy + radius)
-        im = intensity[yi:yf, xi:xf]
-        if im.size == 0 or float(np.amax(im)) <= 0.0:
+        im_crop = intensity[yi:yf, xi:xf]
+        im = np.zeros((quad_dim, quad_dim), dtype=intensity.dtype)
+        if im_crop.size > 0:
+            im[yi - y0 : yf - y0, xi - x0 : xf - x0] = im_crop
+        if im_crop.size == 0 or float(np.amax(im)) <= 0.0:
             empty_quads.append(QUADRANT_NAMES[i])
-            quadrant_images.append(np.zeros_like(im, dtype=np.uint8))
+            quadrant_images.append(np.zeros((quad_dim, quad_dim), dtype=np.uint8))
             continue
         peak = float(np.amax(im))
         im_u8 = (im / peak * 255).astype(np.uint8)
@@ -661,6 +680,8 @@ def optimize_quadrant_alignment(
     """
     ref = quadrant_images[0]
     ref_mask = ref > 0
+    if not contrast_grid or not sigma_grid:
+        raise ValueError("contrast_grid and sigma_grid must be non-empty.")
     grid_pairs = [(ct, sg) for ct in contrast_grid for sg in sigma_grid]
     n_refine = 3 if refine_homographies else 0
     total_steps = len(grid_pairs) + n_refine
@@ -678,6 +699,8 @@ def optimize_quadrant_alignment(
     history: List[Dict[str, float]] = []
     failure_samples: List[str] = []
 
+    import cv2
+
     for step_idx, (ct, sg) in enumerate(grid_pairs, start=1):
         if should_cancel is not None and should_cancel():
             break
@@ -689,7 +712,7 @@ def optimize_quadrant_alignment(
                 f"contrast={ct:.3f}, sigma={sg:.2f}",
             )
         try:
-            res = compute_quadrant_alignment(
+            cand = compute_quadrant_alignment(
                 quadrant_images,
                 beads_stem=beads_stem,
                 radius=radius,
@@ -698,19 +721,50 @@ def optimize_quadrant_alignment(
                 sigma=sg,
                 refine=False,
             )
-        except RegistrationError as exc:
-            for r in exc.reasons:
-                if r not in failure_samples and len(failure_samples) < 4:
-                    failure_samples.append(r)
-            continue
         except Exception as exc:
             msg = str(exc).strip()
             if msg and msg not in failure_samples and len(failure_samples) < 4:
                 failure_samples.append(msg)
+            # Salvage any individual quadrants that do align at this (ct, sg)
+            try:
+                sift = cv2.SIFT_create(contrastThreshold=float(ct), sigma=float(sg))
+                kp0 = sift.detect(ref, None)
+            except Exception:
+                kp0 = None
+            if not kp0:
+                continue
+            points0 = np.unique(np.asarray([kp.pt for kp in kp0]), axis=0)
+            for q_idx in range(3):
+                im_q = quadrant_images[q_idx + 1]
+                try:
+                    kp = sift.detect(im_q, None)
+                    if not kp:
+                        continue
+                    points = np.unique(np.asarray([pt.pt for pt in kp]), axis=0)
+                    matched_p, matched_p0 = find_matches(points, points0)
+                    if len(matched_p) < 4:
+                        continue
+                    h_q, _ = cv2.findHomography(matched_p, matched_p0, cv2.RANSAC)
+                    if h_q is None:
+                        continue
+                    m_val, p_val, warped_q = evaluate_homography(
+                        im_q, ref, h_q, ref_mask=ref_mask
+                    )
+                except Exception:
+                    continue
+                q_score = registration_score(
+                    m_val,
+                    p_val,
+                    weight_manders=weight_manders,
+                    weight_pearson=weight_pearson,
+                )
+                prev = best_per_quad[q_idx]
+                if prev is None or q_score > prev[0]:
+                    best_per_quad[q_idx] = (q_score, h_q, m_val, p_val, warped_q)
             continue
 
-        min_m = float(np.amin(res.manders))
-        min_p = float(np.amin(res.pearson))
+        min_m = float(np.amin(cand.manders))
+        min_p = float(np.amin(cand.pearson))
         global_score = registration_score(
             min_m, min_p, weight_manders=weight_manders, weight_pearson=weight_pearson
         )
@@ -728,25 +782,21 @@ def optimize_quadrant_alignment(
             best_ct, best_sigma = float(ct), float(sg)
 
         for q_idx in range(3):
+            h_q = cand.registration["homographies"][q_idx]
+            m_val = float(cand.manders[q_idx])
+            p_val = float(cand.pearson[q_idx])
             q_score = registration_score(
-                res.manders[q_idx],
-                res.pearson[q_idx],
+                m_val,
+                p_val,
                 weight_manders=weight_manders,
                 weight_pearson=weight_pearson,
             )
             prev = best_per_quad[q_idx]
             if prev is None or q_score > prev[0]:
-                h_q = res.registration["homographies"][q_idx]
-                _, _, warped_q = evaluate_homography(
-                    quadrant_images[q_idx + 1], ref, h_q, ref_mask=ref_mask
+                warped_q = _warp_perspective_image(
+                    quadrant_images[q_idx + 1], h_q, ref.shape
                 )
-                best_per_quad[q_idx] = (
-                    q_score,
-                    h_q,
-                    res.manders[q_idx],
-                    res.pearson[q_idx],
-                    warped_q,
-                )
+                best_per_quad[q_idx] = (q_score, h_q, m_val, p_val, warped_q)
 
     if any(entry is None for entry in best_per_quad):
         missing_quads = [
@@ -773,6 +823,7 @@ def optimize_quadrant_alignment(
     final_manders: List[float] = []
     final_pearson: List[float] = []
     aligned_ims: List[np.ndarray] = [ref]
+    any_refined = False
 
     for q_idx in range(3):
         entry = best_per_quad[q_idx]
@@ -793,6 +844,7 @@ def optimize_quadrant_alignment(
                 weight_manders=weight_manders,
                 weight_pearson=weight_pearson,
             )
+            any_refined = True
             final_homographies.append(h_ref)
             final_manders.append(m_ref)
             final_pearson.append(p_ref)
@@ -816,7 +868,7 @@ def optimize_quadrant_alignment(
         pearson=final_pearson,
         contrast_threshold=best_ct,
         sigma=best_sigma,
-        refined=refine_homographies,
+        refined=any_refined,
         history=history,
     )
 

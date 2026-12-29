@@ -30,6 +30,7 @@ class BatchJobConfig:
     analysis_option: str = "Thresholding"
     manual_dark: bool = False
     auto_threshold_method: Optional[str] = None
+    override_roi_ilow: bool = False
     per_roi: bool = False
     calibration: Any = None
     registration: Optional[Dict[str, Any]] = None
@@ -38,6 +39,8 @@ class BatchJobConfig:
     mask_file: Optional[Path] = None
     roi_folder: Optional[Path] = None
     roi_file: Optional[Path] = None
+    use_stack_parent_sidecars: bool = False
+    enforce_sidecar_match: bool = False
     # Edge detection settings (None when disabled)
     edge_method: Optional[str] = None
     edge_mask: Optional[np.ndarray] = None
@@ -191,10 +194,17 @@ def process_single_stack(
         dark = params.dark
     else:
         stack = load_tiff_stack(file)
-        if params.method.startswith("4POLAR") and config.registration and config.polar_order_indices:
-            stack = slice_4polar_stack(
-                stack, config.registration, config.polar_order_indices
-            )
+        if params.method.startswith("4POLAR"):
+            if not config.registration or not config.polar_order_indices:
+                if stack.values.ndim != 3 or stack.values.shape[0] != 4:
+                    raise ValueError(
+                        f"{params.method} requires a 4POLAR registration (.pyreg) "
+                        f"to slice '{file.name}' (shape {stack.values.shape})."
+                    )
+            else:
+                stack = slice_4polar_stack(
+                    stack, config.registration, config.polar_order_indices
+                )
         dark = params.dark if config.manual_dark else stack.compute_dark()
         stack.dark = dark
         stack.intensity = stack.get_intensity(
@@ -209,12 +219,19 @@ def process_single_stack(
     if preloaded_mask is not None:
         base_mask = preloaded_mask
     elif config.analysis_option == "Mask":
-        mask_source = config.mask_file or config.mask_folder
+        mask_source = (
+            config.mask_file
+            or config.mask_folder
+            or (file.parent if config.use_stack_parent_sidecars else None)
+        )
         if mask_source is not None:
             resolved_mask = resolve_mask_for_stack(
                 mask_source,
                 datastack.name,
-                enforce_match=bool(config.is_folder_batch and config.mask_file is None),
+                enforce_match=bool(
+                    (config.is_folder_batch or config.enforce_sidecar_match)
+                    and config.mask_file is None
+                ),
             )
             loaded_mask = (
                 load_mask_from_file(resolved_mask) if resolved_mask is not None else None
@@ -240,12 +257,19 @@ def process_single_stack(
     if preloaded_rois is not None:
         datastack.rois = preloaded_rois
     elif config.analysis_option == "ROI":
-        roi_source = config.roi_file or config.roi_folder
+        roi_source = (
+            config.roi_file
+            or config.roi_folder
+            or (file.parent if config.use_stack_parent_sidecars else None)
+        )
         if roi_source is not None:
             resolved_roi = resolve_rois_for_stack(
                 roi_source,
                 datastack.name,
-                enforce_match=bool(config.is_folder_batch and config.roi_file is None),
+                enforce_match=bool(
+                    (config.is_folder_batch or config.enforce_sidecar_match)
+                    and config.roi_file is None
+                ),
             )
             datastack.rois = (
                 load_rois_from_file(resolved_roi) if resolved_roi is not None else []
@@ -267,8 +291,17 @@ def process_single_stack(
     effective_per_roi = config.per_roi and any(
         r.get("select") for r in datastack.rois
     )
+    override_roi_ilow = bool(config.override_roi_ilow or config.auto_threshold_method)
+    if override_roi_ilow and datastack.rois:
+        for roi in datastack.rois:
+            if roi.get("select"):
+                roi["ILow"] = effective_ilow
     roi_map, mask = compute_roi_map(
-        datastack, base_mask, effective_ilow, effective_per_roi
+        datastack,
+        base_mask,
+        effective_ilow,
+        effective_per_roi,
+        override_roi_ilow=override_roi_ilow,
     )
 
     # Pre-process 3D stack
@@ -278,6 +311,10 @@ def process_single_stack(
     if params.method == "CARS":
         field = np.sqrt(field)
     elif params.method.startswith("4POLAR"):
+        if field.ndim != 3 or field.shape[0] != 4:
+            raise ValueError(
+                f"{params.method} requires a 4-channel registered stack, got shape {field.shape}."
+            )
         field[[1, 2]] = field[[2, 1]]
 
     field = bin_field(field, (params.bin_width, params.bin_height))

@@ -245,8 +245,9 @@ def load_tinted_icon(
         )
         icon.addPixmap(normal_pm, QIcon.Mode.Normal, QIcon.State.Off)
 
+        disabled_color = get_palette().text_disabled
         disabled_pm = _pad_pixmap_right(
-            _tint_pixmap(raw, TEXT_DISABLED, size, dpr=dpr, source_path=path),
+            _tint_pixmap(raw, disabled_color, size, dpr=dpr, source_path=path),
             pad_right,
         )
         icon.addPixmap(disabled_pm, QIcon.Mode.Disabled, QIcon.State.Off)
@@ -458,7 +459,8 @@ def load_vector_icon(
         icon.addPixmap(normal_pm, QIcon.Mode.Normal, QIcon.State.Off)
 
         disabled_pm = _pad_pixmap_right(
-            _render_vector_pixmap(stem, TEXT_DISABLED, size, dpr=dpr), pad_right
+            _render_vector_pixmap(stem, get_palette().text_disabled, size, dpr=dpr),
+            pad_right,
         )
         icon.addPixmap(disabled_pm, QIcon.Mode.Disabled, QIcon.State.Off)
 
@@ -476,7 +478,7 @@ class IconRegistry:
 
     def __init__(self, icons_dir: Path = ICONS_DIR) -> None:
         self._dir = icons_dir
-        self._cache: Dict[Tuple[str, str, int, Optional[str], int], QIcon] = {}
+        self._cache: Dict[Tuple[str, str, int, Optional[str], int, str], QIcon] = {}
 
     def get(
         self,
@@ -487,7 +489,8 @@ class IconRegistry:
         active_color: Optional[str] = None,
         pad_right: int = 0,
     ) -> QIcon:
-        key = (stem, color, size, active_color, pad_right)
+        disabled_color = get_palette().text_disabled
+        key = (stem, color, size, active_color, pad_right, disabled_color)
         if key not in self._cache:
             if stem in _VECTOR_ICONS and not (self._dir / f"{stem}.png").exists():
                 self._cache[key] = load_vector_icon(

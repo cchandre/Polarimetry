@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import matplotlib as mpl
+from matplotlib import _pylab_helpers
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.backend_bases import MouseEvent
@@ -641,6 +642,8 @@ class Polarimetry(QMainWindow):
         self._cid3: Optional[int] = None
         self._cid_key: Optional[int] = None
         self._cid_scroll: Optional[int] = None
+        self._crosshair_canvas: Optional[Any] = None
+        self._crosshair_lines: List[Any] = []
         self._adding_roi: bool = False
         self.roi_shape: str = "Polygon / Freeform"
         self._roi_shape_actions: Dict[str, List[Any]] = {}
@@ -3675,12 +3678,23 @@ class Polarimetry(QMainWindow):
         self.define_variable_table(preset.method)
 
         if preset.calibration_path and Path(preset.calibration_path).exists():
-            self.CD = Calibration(
-                preset.method,
-                file_path=Path(preset.calibration_path),
-                interactive=False,
-            )
-            self.custom_calibration_path = preset.calibration_path
+            try:
+                self.CD = Calibration(
+                    preset.method,
+                    file_path=Path(preset.calibration_path),
+                    interactive=False,
+                )
+                self.custom_calibration_path = preset.calibration_path
+            except Exception as exc:
+                logger.warning(
+                    "Failed to load preset calibration %s: %s",
+                    preset.calibration_path,
+                    exc,
+                )
+                self.CD = Calibration(
+                    preset.method, label=preset.calibration_label, interactive=False
+                )
+                self.custom_calibration_path = ""
         else:
             self.CD = Calibration(
                 preset.method, label=preset.calibration_label, interactive=False
@@ -3701,8 +3715,22 @@ class Polarimetry(QMainWindow):
         if preset.polar_order and preset.polar_order in self.dict_polar:
             self.polar_combo.setCurrentText(preset.polar_order)
         if preset.registration_path and Path(preset.registration_path).exists():
-            self.registration = load_registration(Path(preset.registration_path))
-            self.registration_path = preset.registration_path
+            try:
+                self.registration = load_registration(Path(preset.registration_path))
+                self.registration_path = preset.registration_path
+            except Exception as exc:
+                logger.warning(
+                    "Failed to load preset registration %s: %s",
+                    preset.registration_path,
+                    exc,
+                )
+                prompt_action(
+                    self,
+                    f"Could not load registration referenced by preset:\n{exc}",
+                    ("OK",),
+                    title="Registration Load Failed",
+                    pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
+                )
 
         self.dark_switch.setChecked(preset.manual_dark)
         self.dark_input.setEnabled(preset.manual_dark)
@@ -3779,12 +3807,29 @@ class Polarimetry(QMainWindow):
         if preset.edge_detection and hasattr(self, "stack"):
             self.edge_method = "compute"
             self._insert_edge_detection_tab()
-            self.canny_high_spin.setValue(int(round(preset.canny_high)))
-            self.canny_low_spin.setValue(int(round(preset.canny_low)))
-            self.canny_len_spin.setValue(int(preset.canny_min_length))
-            self.canny_smooth_spin.setValue(int(preset.canny_window))
-            self.layer_dist_spin.setValue(int(preset.layer_distance))
-            self.layer_width_spin.setValue(int(preset.layer_width))
+            edge_spins = (
+                self.canny_high_spin,
+                self.canny_low_spin,
+                self.canny_len_spin,
+                self.canny_smooth_spin,
+                self.layer_dist_spin,
+                self.layer_width_spin,
+            )
+            for sp in edge_spins:
+                sp.blockSignals(True)
+            try:
+                hi_val = max(1, min(255, int(round(preset.canny_high))))
+                lo_val = max(0, min(hi_val - 1, int(round(preset.canny_low))))
+                self.canny_high_spin.setValue(hi_val)
+                self.canny_low_spin.setMaximum(hi_val - 1)
+                self.canny_low_spin.setValue(lo_val)
+                self.canny_len_spin.setValue(int(preset.canny_min_length))
+                self.canny_smooth_spin.setValue(int(preset.canny_window))
+                self.layer_dist_spin.setValue(int(preset.layer_distance))
+                self.layer_width_spin.setValue(int(preset.layer_width))
+            finally:
+                for sp in edge_spins:
+                    sp.blockSignals(False)
             self.edge_button.setChecked(True)
             self.compute_edges()
         elif not preset.edge_detection and self._edge_tab_widget is not None:
@@ -3898,8 +3943,10 @@ class Polarimetry(QMainWindow):
         self.initialize_tables()
         while self.variable_grid.count():
             item = self.variable_grid.takeAt(0)
-            if item.widget() is not None:
-                item.widget().deleteLater()
+            w = item.widget()
+            if w is not None:
+                w.blockSignals(True)
+                w.deleteLater()
 
         self.variable_bounds_switch.setChecked(False)
 
@@ -4015,6 +4062,13 @@ class Polarimetry(QMainWindow):
         self, indx: int, *, edited: Optional[str] = None
     ) -> Tuple[float, float]:
         """Clamp ``variable_min_edits[indx]`` and ``variable_max_edits[indx]`` to allowed physical bounds."""
+        if (
+            indx < 0
+            or indx >= len(self._variable_bound_limits)
+            or indx >= len(self.variable_min_edits)
+            or indx >= len(self.variable_max_edits)
+        ):
+            return 0.0, 1.0
         lim_lo, lim_hi = self._variable_bound_limits[indx]
         def_lo, def_hi = self._variable_default_bounds[indx]
         min_edit = self.variable_min_edits[indx]
@@ -4049,6 +4103,8 @@ class Polarimetry(QMainWindow):
         return vmin, vmax
 
     def get_variable(self, indx: int) -> Tuple[bool, float, float]:
+        if indx < 0 or indx >= len(self.variable_checks):
+            return False, 0.0, 1.0
         vmin, vmax = self._clamp_variable_bounds(indx)
         return (
             self.variable_checks[indx].isChecked(),
@@ -4144,34 +4200,48 @@ class Polarimetry(QMainWindow):
             tab_bar.style().polish(tab_bar)
             tab_bar.update()
 
-    def _remove_edge_detection(self) -> None:
-        for attr in (
-            "edge_contours",
-            "edge_method",
-            "edge_mask",
+    def _remove_edge_detection(self, *, from_window_close: bool = False) -> None:
+        spin_attrs = (
             "canny_low_spin",
             "canny_high_spin",
             "canny_len_spin",
             "canny_smooth_spin",
             "layer_dist_spin",
             "layer_width_spin",
-        ):
-            if hasattr(self, attr):
-                delattr(self, attr)
+        )
+        for attr in spin_attrs:
+            sp = getattr(self, attr, None)
+            if sp is not None:
+                try:
+                    sp.blockSignals(True)
+                except RuntimeError:
+                    pass
+
+        edge_widget = self._edge_tab_widget
+        self._edge_tab_widget = None
         if self._edge_undocked_window is not None:
             win = self._edge_undocked_window
             self._edge_undocked_window = None
             win._redocking = True  # type: ignore[attr-defined]
             win.takeCentralWidget()
-            win.close()
+            if not from_window_close:
+                win.close()
             win.deleteLater()
-        if self._edge_tab_widget is not None:
-            idx = self.tabs.indexOf(self._edge_tab_widget)
+        if edge_widget is not None:
+            idx = self.tabs.indexOf(edge_widget)
             if idx >= 0:
                 self.tabs.removeTab(idx)
-            self._edge_tab_widget.setParent(None)
-            self._edge_tab_widget.deleteLater()
-            self._edge_tab_widget = None
+            edge_widget.setParent(None)
+            edge_widget.deleteLater()
+
+        for attr in (
+            "edge_contours",
+            "edge_method",
+            "edge_mask",
+            *spin_attrs,
+        ):
+            if hasattr(self, attr):
+                delattr(self, attr)
         self._edge_dock_btn = None
         self._edge_close_btn = None
         self.edge_button.setChecked(False)
@@ -4234,7 +4304,7 @@ class Polarimetry(QMainWindow):
 
             def closeEvent(self, event: Any) -> None:
                 if not self._redocking and owner._edge_undocked_window is self:
-                    owner._remove_edge_detection()
+                    owner._remove_edge_detection(from_window_close=True)
                 super().closeEvent(event)
 
         win = _UndockedEdgeDetectionWindow(self._edge_tab_widget, parent=self)
@@ -4301,6 +4371,12 @@ class Polarimetry(QMainWindow):
         self.canny_low_spin.setToolTip(edge_tooltips[1])
 
         def _on_canny_high_changed(hi_val: int) -> None:
+            if (
+                self._edge_tab_widget is None
+                or not hasattr(self, "canny_high_spin")
+                or not hasattr(self, "canny_low_spin")
+            ):
+                return
             hi_clamped = max(1, min(255, int(hi_val)))
             if hi_clamped != hi_val:
                 self.canny_high_spin.blockSignals(True)
@@ -4315,6 +4391,12 @@ class Polarimetry(QMainWindow):
             self.compute_edges()
 
         def _on_canny_low_changed(lo_val: int) -> None:
+            if (
+                self._edge_tab_widget is None
+                or not hasattr(self, "canny_high_spin")
+                or not hasattr(self, "canny_low_spin")
+            ):
+                return
             max_low = max(0, self.canny_high_spin.value() - 1)
             if lo_val > max_low:
                 self.canny_low_spin.blockSignals(True)
@@ -4534,17 +4616,31 @@ class Polarimetry(QMainWindow):
         self._refresh_status_hud()
 
     def _on_roi_manager_closed(self) -> None:
-        if self.roi_manager is not None:
+        mgr = self.roi_manager
+        if mgr is not None:
+            self.roi_manager = None
             if hasattr(self, "datastack"):
-                self.roi_manager.sync_to_rois()
+                mgr.sync_to_rois()
                 self.ontab_intensity()
                 self.ontab_thrsh()
-            self.roi_manager = None
+            mgr.deleteLater()
+
+    def _on_crop_window_closed(self, _res: int = 0) -> None:
+        dlg = self.crop_window
+        self.crop_window = None
+        if dlg is not None:
+            dlg.deleteLater()
+
+    def _on_calib_window_closed(self, _res: int = 0) -> None:
+        dlg = self.calib_window
+        self.calib_window = None
+        if dlg is not None:
+            dlg.deleteLater()
 
     def crop_figures_callback(self) -> None:
         if self.crop_window is None:
             self.crop_window = CropManagerDialog(self, parent=self)
-            self.crop_window.finished.connect(lambda _r: setattr(self, "crop_window", None))
+            self.crop_window.finished.connect(self._on_crop_window_closed)
             self.crop_window.show()
         else:
             self.crop_window.sync_to_image_size(
@@ -4556,9 +4652,7 @@ class Polarimetry(QMainWindow):
     def calibration_procedure_callback(self) -> None:
         if self.calib_window is None:
             self.calib_window = CalibrationDialog(self, parent=self)
-            self.calib_window.finished.connect(
-                lambda _r: setattr(self, "calib_window", None)
-            )
+            self.calib_window.finished.connect(self._on_calib_window_closed)
             self.calib_window.show()
         else:
             self.calib_window.raise_()
@@ -4576,7 +4670,11 @@ class Polarimetry(QMainWindow):
     # ------------------------------------------------------------------
 
     def _all_output_figures(self) -> List[Any]:
-        figs = [plt.figure(num) for num in plt.get_fignums()]
+        figs = [
+            mgr.canvas.figure
+            for mgr in _pylab_helpers.Gcf.get_all_fig_managers()
+            if getattr(mgr, "canvas", None) is not None
+        ]
         if self.docked_figures_widget is not None:
             figs.extend(self.docked_figures_widget.figures)
         figs.extend(win.figure for win in self._undocked_figure_windows)
@@ -4599,6 +4697,8 @@ class Polarimetry(QMainWindow):
     def add_axes_on_all_figures(self) -> None:
         show_axes = self.add_axes_checkbox.isChecked()
         for fig in self._all_output_figures():
+            if not getattr(fig, "axes", None):
+                continue
             fig_type = getattr(fig, "type", None)
             if not self._is_target_figure(fig):
                 continue
@@ -4617,6 +4717,8 @@ class Polarimetry(QMainWindow):
     def colorbar_on_all_figures(self) -> None:
         show_cb = self.colorbar_checkbox.isChecked()
         for fig in self._all_output_figures():
+            if not getattr(fig, "axes", None):
+                continue
             fig_type = getattr(fig, "type", None)
             if fig_type not in ("Composite", "Sticks", "Intensity"):
                 continue
@@ -4699,6 +4801,8 @@ class Polarimetry(QMainWindow):
         cb_flag = self.colorblind_checkbox.isChecked()
         self._refresh_variable_swatches()
         for fig in self._all_output_figures():
+            if not getattr(fig, "axes", None):
+                continue
             title = self._figure_title(fig)
             fig_type = getattr(fig, "type", None)
             if hasattr(self, "datastack") and self.datastack.stem in title:
@@ -4764,6 +4868,8 @@ class Polarimetry(QMainWindow):
             return
         opts = self._current_plot_options()
         for fig in self._all_output_figures():
+            if not getattr(fig, "axes", None):
+                continue
             title = self._figure_title(fig)
             if (
                 getattr(fig, "type", None) != "Sticks"
@@ -4771,7 +4877,7 @@ class Polarimetry(QMainWindow):
             ):
                 continue
             var = self.datastack.get_var(getattr(fig, "var", "") or "")
-            if var is None:
+            if var is None or var.indx < 0 or var.indx >= len(self.variable_checks):
                 continue
             ax = fig.axes[0]
             for coll in list(ax.collections):
@@ -4848,10 +4954,10 @@ class Polarimetry(QMainWindow):
         return choice
 
     def _require_4polar_registration(self, reason: str) -> bool:
-        """If 4POLAR is active without a registration, request registration and return False."""
+        """If 4POLAR is active without a registration, request registration and return whether one is now loaded."""
         if self.method_combo.currentText().startswith("4POLAR") and not self.registration:
             self.open_4polar_registration_prompt(message_prefix=reason)
-            return False
+            return bool(self.registration)
         return True
 
     def _update_calibration_card(self, method: str) -> None:
@@ -4926,6 +5032,7 @@ class Polarimetry(QMainWindow):
             self.CD.display(colorblind=self.colorblind_checkbox.isChecked())
 
     def _reset_before_open(self) -> None:
+        self._cancel_active_canvas_tools()
         if self.roi_manager is not None:
             self.roi_manager.clear_rois()
         self.filelist = []
@@ -4998,13 +5105,26 @@ class Polarimetry(QMainWindow):
             self._record_recent_path(folder)
 
     def _open_pyfig_file(self, file: Path) -> None:
+        try:
+            fig = load_pyfig(file)
+        except Exception as exc:
+            logger.warning("Failed to open saved figure %s: %s", file, exc)
+            prompt_action(
+                self,
+                f"Could not open figure '{file.name}':\n\n{exc}",
+                ("OK",),
+                title="Open Figure Failed",
+                pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
+            )
+            return
         self.open_mode = "Open figure"
         self.last_opened_dir = file.parent
         self._set_open_combo_mode("Open figure")
-        fig = load_pyfig(file)
-        fig.canvas.manager.set_window_title(
-            f"{getattr(fig, 'var', '')} {getattr(fig, 'type', '')}"
-        )
+        mgr = getattr(getattr(fig, "canvas", None), "manager", None)
+        if mgr is not None:
+            mgr.set_window_title(
+                f"{getattr(fig, 'var', '')} {getattr(fig, 'type', '')}"
+            )
         apply_figure_theme(fig, self.theme_mode)
         fig.show()
         if self.crop_window is not None:
@@ -5013,6 +5133,10 @@ class Polarimetry(QMainWindow):
 
     def open_file_action(self, mode: str) -> None:
         if mode == "Open file":
+            if not self._require_4polar_registration(
+                "4POLAR requires a registration before opening files or folders."
+            ):
+                return
             selected, _ = QFileDialog.getOpenFileName(
                 self,
                 "Select a TIFF Stack",
@@ -5024,6 +5148,10 @@ class Polarimetry(QMainWindow):
             self._open_single_tiff(Path(selected))
 
         elif mode == "Open folder":
+            if not self._require_4polar_registration(
+                "4POLAR requires a registration before opening files or folders."
+            ):
+                return
             selected = QFileDialog.getExistingDirectory(
                 self, "Select a Folder of TIFF Stacks", str(self.initial_dir())
             )
@@ -5140,7 +5268,18 @@ class Polarimetry(QMainWindow):
                     pixmap=self.icons.pixmap("roi", color=ORANGE[0], size=32),
                 )
                 return
-            loaded = load_rois_from_file(payload.source)
+            try:
+                loaded = load_rois_from_file(payload.source)
+            except Exception as exc:
+                logger.warning("Failed to load ROI file %s: %s", payload.source, exc)
+                prompt_action(
+                    self,
+                    f"Could not read ROI file '{payload.source.name}':\n\n{exc}",
+                    ("OK",),
+                    title="Invalid ROI File",
+                    pixmap=self.icons.pixmap("roi", color=ORANGE[0], size=32),
+                )
+                return
             self.push_roi_undo_state()
             self.roifile = payload.source
             self.roifolder = payload.source.parent
@@ -5197,7 +5336,16 @@ class Polarimetry(QMainWindow):
             self.tabs.setCurrentIndex(1)
             self._update_status_bar(f"Loaded mask from {payload.source.name}")
         elif payload.kind == "pyreg" and payload.source is not None:
-            self.registration = load_registration(payload.source)
+            try:
+                self.registration = load_registration(payload.source)
+            except Exception as exc:
+                logger.warning("Failed to load registration %s: %s", payload.source, exc)
+                self._show_registration_failure_dialog(
+                    f"Could not load registration file '{payload.source.name}'.\n\n"
+                    f"Reason(s):\n• {exc}",
+                    title="Registration Load Failed",
+                )
+                return
             self.registration_path = str(payload.source)
             if hasattr(self, "stack_unsliced") and self.registration:
                 self.polar_dropdown_callback(self.polar_combo.currentText())
@@ -5301,7 +5449,6 @@ class Polarimetry(QMainWindow):
             self._highlighted_roi_indx = None
             if hasattr(self, "datastack"):
                 self.datastack.rois = []
-                self._seg_mask = self.get_mask(self.datastack)
         elif option.startswith("ROI"):
             if is_batch:
                 choice = prompt_action(
@@ -5465,6 +5612,7 @@ class Polarimetry(QMainWindow):
         overlay_images: Optional[List[np.ndarray]] = None
         manders_vals: Optional[List[float]] = None
         pearson_vals: Optional[List[float]] = None
+        pending_registration: Optional[Dict[str, Any]] = None
         try:
             result = (
                 precomputed
@@ -5484,7 +5632,7 @@ class Polarimetry(QMainWindow):
             overlay_images = list(result.overlay_images)
             manders_vals = list(result.manders)
             pearson_vals = list(result.pearson)
-            self.registration = result.registration
+            pending_registration = result.registration
             min_m = float(np.amin(result.manders))
             min_p = float(np.amin(result.pearson))
             prev_metrics = (min_m, min_p)
@@ -5522,8 +5670,8 @@ class Polarimetry(QMainWindow):
         )
         self._reg_quality_dialog = dlg
         dlg.finished.connect(
-            lambda _res, d=dlg: self._handle_registration_quality_choice(
-                d, ims, beadstack, prev_metrics
+            lambda _res, d=dlg, reg=pending_registration: self._handle_registration_quality_choice(
+                d, ims, beadstack, prev_metrics, pending_registration=reg
             )
         )
         dlg.show()
@@ -5536,19 +5684,37 @@ class Polarimetry(QMainWindow):
         ims: List[np.ndarray],
         beadstack: Stack,
         prev_metrics: Optional[Tuple[float, float]],
+        *,
+        pending_registration: Optional[Dict[str, Any]] = None,
     ) -> None:
         if self._reg_quality_dialog is dlg:
             self._reg_quality_dialog = None
         choice = dlg.selected_label
         dlg.deleteLater()
         if choice == "Validate":
+            if pending_registration:
+                self.registration = pending_registration
             if hasattr(self, "stack_unsliced") and self.registration:
                 self.polar_dropdown_callback(self.polar_combo.currentText())
+            self._update_status_bar("4POLAR registration validated.")
         elif choice == "Save":
-            save_registration(self.registration, beadstack.file)
-            self.registration_path = str(beadstack.file.with_suffix(".pyreg"))
+            if pending_registration:
+                self.registration = pending_registration
+            try:
+                save_registration(self.registration, beadstack.file)
+                self.registration_path = str(beadstack.file.with_suffix(".pyreg"))
+            except Exception as exc:
+                logger.warning("Failed to save registration: %s", exc)
+                prompt_action(
+                    self,
+                    f"Could not save registration file:\n\n{exc}",
+                    ("OK",),
+                    title="Save Registration Failed",
+                    pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
+                )
             if hasattr(self, "stack_unsliced") and self.registration:
                 self.polar_dropdown_callback(self.polar_combo.currentText())
+            self._update_status_bar("4POLAR registration saved.")
         elif choice == "Optimize":
             self._start_registration_optimization(ims, beadstack, prev_metrics)
         elif choice == "Change":
@@ -5569,12 +5735,34 @@ class Polarimetry(QMainWindow):
             self.registration = {}
             self.method_combo.setCurrentText("1PF")
 
+    @staticmethod
+    def _worker_is_running(worker: Optional[Any]) -> bool:
+        if worker is None:
+            return False
+        try:
+            return bool(worker.isRunning())
+        except RuntimeError:
+            return False
+
+    def _set_reg_opt_ui_busy(self, busy: bool) -> None:
+        self.analysis_button.setEnabled(not busy)
+        if hasattr(self, "mini_analysis_btn"):
+            self.mini_analysis_btn.setEnabled(not busy)
+        self.method_combo.setEnabled(not busy)
+        if hasattr(self, "mini_method_btn"):
+            self.mini_method_btn.setEnabled(not busy)
+        if hasattr(self, "registration_btn"):
+            is_4polar = self.method_combo.currentText().startswith("4POLAR")
+            self.registration_btn.setEnabled((not busy) and is_4polar)
+
     def _start_registration_optimization(
         self,
         ims: List[np.ndarray],
         beadstack: Stack,
         prev_metrics: Optional[Tuple[float, float]],
     ) -> None:
+        if self._worker_is_running(self._reg_worker):
+            return
         self._reg_context = (ims, beadstack, prev_metrics)
         self._reg_worker = RegistrationOptimizeWorker(
             ims,
@@ -5590,9 +5778,7 @@ class Polarimetry(QMainWindow):
         self._reg_worker.cancelled.connect(self._on_registration_opt_cancelled)
         self._reg_worker.finished.connect(self._reg_worker.deleteLater)
 
-        self.analysis_button.setEnabled(False)
-        if hasattr(self, "mini_analysis_btn"):
-            self.mini_analysis_btn.setEnabled(False)
+        self._set_reg_opt_ui_busy(True)
         self.batch_progress.setRange(0, 100)
         self.batch_progress.setValue(0)
         self.batch_progress.setVisible(True)
@@ -5603,9 +5789,7 @@ class Polarimetry(QMainWindow):
 
     def _on_registration_optimized(self, result: AlignmentResult) -> None:
         self._reg_worker = None
-        self.analysis_button.setEnabled(True)
-        if hasattr(self, "mini_analysis_btn"):
-            self.mini_analysis_btn.setEnabled(True)
+        self._set_reg_opt_ui_busy(False)
         self.batch_progress.setVisible(False)
         self.cancel_batch_button.setVisible(False)
         ims, beadstack, prev_metrics = self._reg_context
@@ -5628,9 +5812,7 @@ class Polarimetry(QMainWindow):
 
     def _on_registration_opt_failed(self, error_msg: str) -> None:
         self._reg_worker = None
-        self.analysis_button.setEnabled(True)
-        if hasattr(self, "mini_analysis_btn"):
-            self.mini_analysis_btn.setEnabled(True)
+        self._set_reg_opt_ui_busy(False)
         self.batch_progress.setVisible(False)
         self.cancel_batch_button.setVisible(False)
         self._update_status_bar(f"4POLAR optimization failed: {error_msg}")
@@ -5646,9 +5828,7 @@ class Polarimetry(QMainWindow):
 
     def _on_registration_opt_cancelled(self) -> None:
         self._reg_worker = None
-        self.analysis_button.setEnabled(True)
-        if hasattr(self, "mini_analysis_btn"):
-            self.mini_analysis_btn.setEnabled(True)
+        self._set_reg_opt_ui_busy(False)
         self.batch_progress.setVisible(False)
         self.cancel_batch_button.setVisible(False)
         self._update_status_bar("4POLAR registration optimization cancelled.")
@@ -5677,9 +5857,20 @@ class Polarimetry(QMainWindow):
     def polar_dropdown_callback(self, order: str) -> None:
         self._refresh_status_hud()
         if hasattr(self, "stack_unsliced") and self.registration:
-            self.stack = slice_4polar_stack(
-                self.stack_unsliced, self.registration, self.dict_polar[order]
-            )
+            try:
+                self.stack = slice_4polar_stack(
+                    self.stack_unsliced, self.registration, self.dict_polar[order]
+                )
+            except Exception as exc:
+                logger.warning("Failed to slice 4POLAR stack: %s", exc)
+                prompt_action(
+                    self,
+                    f"Could not apply 4POLAR registration to the current stack:\n\n{exc}",
+                    ("OK",),
+                    title="4POLAR Slicing Failed",
+                    pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
+                )
+                return
             self.compute_intensity(self.stack)
             self.datastack = self.define_datastack(self.stack)
             self.crop_limits = None
@@ -5713,14 +5904,30 @@ class Polarimetry(QMainWindow):
             "4POLAR requires a registration before opening files or folders."
         ):
             return
-        self.stack = self.define_stack(file)
-        if self.method_combo.currentText().startswith("4POLAR"):
-            self.stack_unsliced = copy.deepcopy(self.stack)
-            self.stack = slice_4polar_stack(
-                self.stack_unsliced,
-                self.registration,
-                self.dict_polar[self.polar_combo.currentText()],
+        self._cancel_active_canvas_tools()
+        try:
+            loaded_stack = self.define_stack(file)
+            if self.method_combo.currentText().startswith("4POLAR"):
+                unsliced = copy.deepcopy(loaded_stack)
+                sliced = slice_4polar_stack(
+                    unsliced,
+                    self.registration,
+                    self.dict_polar[self.polar_combo.currentText()],
+                )
+                self.stack_unsliced = unsliced
+                self.stack = sliced
+            else:
+                self.stack = loaded_stack
+        except Exception as exc:
+            logger.warning("Failed to open TIFF stack %s: %s", file, exc)
+            prompt_action(
+                self,
+                f"Could not open '{file.name}':\n\n{exc}",
+                ("OK",),
+                title="Open File Failed",
+                pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
             )
+            return
 
         if self.stack.nangle >= 2:
             self.stack_slider.setRange(0, self.stack.nangle)
@@ -5806,9 +6013,22 @@ class Polarimetry(QMainWindow):
     def get_rois(
         self, roifolder: Path, datastack: DataStack, display: bool = True
     ) -> List[Dict[str, Any]]:
-        if self.roifile is not None and self.roifile.is_file():
-            return load_rois_from_file(self.roifile)
-        loaded = load_rois_for_stack(roifolder, datastack.name)
+        try:
+            if self.roifile is not None and self.roifile.is_file():
+                return load_rois_from_file(self.roifile)
+            loaded = load_rois_for_stack(roifolder, datastack.name)
+        except Exception as exc:
+            logger.warning("Failed to load ROIs for %s: %s", datastack.name, exc)
+            if display:
+                prompt_action(
+                    self,
+                    f"Could not read ROIs for '{datastack.stem}':\n\n{exc}\n"
+                    "Continuing without ROIs...",
+                    ("OK",),
+                    title="Invalid ROI File",
+                    pixmap=self.icons.pixmap("roi", color=ORANGE[0], size=32),
+                )
+            return []
         if loaded is not None:
             return loaded
         if display:
@@ -6266,7 +6486,7 @@ class Polarimetry(QMainWindow):
         if not hasattr(self, "add_roi_button"):
             return
         tip = (
-            "Draw a region of interest on Thresholding / Mask Tab:\n"
+            "Draw a region of interest on Thresholding / Mask tab:\n"
             "\u2022 If thresholding, always threshold before adding an ROI\n"
             "\u2022 Polygon: left-click vertices, Backspace to undo, double-click to finish\n"
             "\u2022 Freeform: right-drag contour\n"
@@ -6348,6 +6568,37 @@ class Polarimetry(QMainWindow):
         self._roi_draw_angle = (self._roi_draw_angle + delta_deg) % 360.0
         self._redraw_shape_preview()
 
+    def _cancel_crosshair(self) -> None:
+        canvas = self._crosshair_canvas
+        lines = list(self._crosshair_lines)
+        self._crosshair_canvas = None
+        self._crosshair_lines = []
+        if canvas is not None:
+            try:
+                self._disconnect_canvas_cids(canvas)
+            except Exception:
+                pass
+        for line in lines:
+            try:
+                line.remove()
+            except (ValueError, NotImplementedError, RuntimeError):
+                pass
+        if canvas is not None:
+            try:
+                canvas.draw_idle()
+            except Exception:
+                pass
+
+    def _cancel_active_canvas_tools(self) -> None:
+        self._cancel_direct_drag()
+        self._clear_roi_hover_handle(redraw=False)
+        if self._adding_roi:
+            self._cancel_roi_drawing()
+        if self._computing_angle:
+            self._deactivate_angle_tool()
+        if self._crosshair_canvas is not None or self._crosshair_lines:
+            self._cancel_crosshair()
+
     def add_roi_callback(self) -> None:
         if not hasattr(self, "stack"):
             self.add_roi_button.setChecked(False)
@@ -6357,6 +6608,10 @@ class Polarimetry(QMainWindow):
         if self._adding_roi:
             self._cancel_roi_drawing()
             return
+        if self._computing_angle:
+            self._deactivate_angle_tool()
+        if self._crosshair_canvas is not None or self._crosshair_lines:
+            self._cancel_crosshair()
 
         canvas = self.thrsh_canvas_widget.canvas
         self._adding_roi = True
@@ -6761,24 +7016,82 @@ class Polarimetry(QMainWindow):
         if sync_table and self.roi_manager is not None and hasattr(self, "datastack"):
             self.roi_manager.set_rois(self.datastack.rois)
 
-    def roi_specify_callback(self) -> None:
+    def roi_specify_callback(
+        self, specific_roi: Optional[Dict[str, Any]] = None
+    ) -> None:
         if not hasattr(self, "datastack"):
             return
-        dlg = SpecifyROIDialog(
-            self.datastack.width,
-            self.datastack.height,
-            default_shape=self.roi_shape,
-            parent=self,
-        )
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        if self.tabs.currentIndex() not in (0, 1):
+            self.tabs.setCurrentIndex(1)
+
+        target_roi = specific_roi if isinstance(specific_roi, dict) else None
+        if target_roi is not None:
+            snap = self._snapshot_rois()
+            dlg = SpecifyROIDialog(
+                self.datastack.width,
+                self.datastack.height,
+                default_shape=self.roi_shape,
+                target_roi=target_roi,
+                on_preview=lambda _geom: self._refresh_after_roi_option(),
+                parent=self,
+            )
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self.push_roi_undo_state(snap)
+                self._refresh_after_roi_option(sync_table=True)
+                self._update_status_bar(
+                    f"Updated ROI #{target_roi['indx']} via Specify"
+                )
             return
-        self.push_roi_undo_state()
-        verts, label_pos, angle = dlg.build_roi_geometry()
+
         indx = (
             self.datastack.rois[-1]["indx"] + 1
             if self.datastack.rois
             else 1
         )
+        preview_roi: Dict[str, Any] = {
+            "indx": indx,
+            "label": (0.0, 0.0),
+            "vertices": np.zeros((2, 4), dtype=float),
+            "shape": "Rectangle",
+            "angle": 0.0,
+            "ILow": self.ilow_input.text(),
+            "label 1": "",
+            "label 2": "",
+            "label 3": "",
+            "select": True,
+        }
+
+        def _on_preview(
+            geom: Optional[Tuple[np.ndarray, Tuple[float, float], float, str]]
+        ) -> None:
+            if geom is None:
+                if preview_roi in self.datastack.rois:
+                    self.datastack.rois.remove(preview_roi)
+            else:
+                verts, label_pos, angle, shape = geom
+                preview_roi["vertices"] = verts
+                preview_roi["label"] = label_pos
+                preview_roi["angle"] = angle
+                preview_roi["shape"] = shape
+                if preview_roi not in self.datastack.rois:
+                    self.datastack.rois.append(preview_roi)
+            self._refresh_after_roi_option()
+
+        dlg = SpecifyROIDialog(
+            self.datastack.width,
+            self.datastack.height,
+            default_shape=self.roi_shape,
+            on_preview=_on_preview,
+            parent=self,
+        )
+        res = dlg.exec()
+        if preview_roi in self.datastack.rois:
+            self.datastack.rois.remove(preview_roi)
+        if res != QDialog.DialogCode.Accepted:
+            self._refresh_after_roi_option()
+            return
+        self.push_roi_undo_state()
+        verts, label_pos, angle = dlg.build_roi_geometry()
         new_roi = {
             "indx": indx,
             "label": label_pos,
@@ -7713,6 +8026,11 @@ class Polarimetry(QMainWindow):
             header_act.setEnabled(False)
             menu.addSeparator()
             menu.addAction(
+                self.icons.get("build", size=16),
+                "Specify...",
+                lambda _c=False, r=roi: self.roi_specify_callback(r),
+            )
+            menu.addAction(
                 self.icons.get("clockwise", size=16),
                 "Rotate...",
                 lambda _c=False, r=roi: self.roi_rotate_dialog_callback(r),
@@ -7789,6 +8107,10 @@ class Polarimetry(QMainWindow):
         if self._computing_angle:
             self._deactivate_angle_tool()
             return
+        if self._adding_roi:
+            self._cancel_roi_drawing()
+        if self._crosshair_canvas is not None or self._crosshair_lines:
+            self._cancel_crosshair()
         self._computing_angle = True
         self.compute_angle_button.setChecked(True)
         self.intensity_canvas_widget.toolbar.reset_mode()
@@ -7811,7 +8133,10 @@ class Polarimetry(QMainWindow):
         self._disconnect_canvas_cids(canvas)
         if hasattr(self, "active_angle_roi"):
             while self.active_angle_roi.lines:
-                self.active_angle_roi.lines.pop().remove()
+                try:
+                    self.active_angle_roi.lines.pop().remove()
+                except (ValueError, NotImplementedError, RuntimeError):
+                    pass
             canvas.draw_idle()
         self._update_status_bar()
 
@@ -7875,6 +8200,7 @@ class Polarimetry(QMainWindow):
     def click_callback(self, ax: plt.Axes, canvas: Any, mode: str) -> None:
         if not hasattr(self, "datastack"):
             return
+        self._cancel_active_canvas_tools()
         if mode == "click background":
             self.tabs.setCurrentIndex(0)
         xlim, ylim = ax.get_xlim(), ax.get_ylim()
@@ -7894,6 +8220,8 @@ class Polarimetry(QMainWindow):
         ]
         for line in hlines:
             ax.add_line(line)
+        self._crosshair_canvas = canvas
+        self._crosshair_lines = list(hlines)
         self._cid1 = canvas.mpl_connect(
             "motion_notify_event",
             lambda event: self._crosshair_motion(event, hlines, ax, canvas),
@@ -7958,9 +8286,14 @@ class Polarimetry(QMainWindow):
             self.intensity_removal_label.setText(
                 f"Removed intensity value = {self.removed_intensity}"
             )
+        self._crosshair_canvas = None
+        self._crosshair_lines = []
         self._disconnect_canvas_cids(canvas)
         for line in hlines:
-            line.remove()
+            try:
+                line.remove()
+            except (ValueError, NotImplementedError, RuntimeError):
+                pass
         canvas.draw_idle()
 
     def show_individual_fit_callback(self) -> None:
@@ -8034,9 +8367,14 @@ class Polarimetry(QMainWindow):
                     offset_angle=float(self.offset_angle_spin.value()),
                     figure_rotation=fig_rot,
                 )
+        self._crosshair_canvas = None
+        self._crosshair_lines = []
         self._disconnect_canvas_cids(canvas)
         for line in hlines:
-            line.remove()
+            try:
+                line.remove()
+            except (ValueError, NotImplementedError, RuntimeError):
+                pass
         canvas.draw_idle()
 
     def _sync_live_inspector_toggle_state(self, active: bool) -> None:
@@ -8060,6 +8398,10 @@ class Polarimetry(QMainWindow):
             try:
                 canvas.removeEventFilter(ev_filter)
             except Exception:
+                pass
+            try:
+                ev_filter.deleteLater()
+            except RuntimeError:
                 pass
         self._live_fit_event_filters.clear()
         for canvas, vline, hline in list(self._live_fit_crosshairs.values()):
@@ -8096,6 +8438,10 @@ class Polarimetry(QMainWindow):
                 try:
                     c.removeEventFilter(ev_filter)
                 except Exception:
+                    pass
+                try:
+                    ev_filter.deleteLater()
+                except RuntimeError:
                     pass
             else:
                 remaining_filters.append((c, ev_filter))
@@ -8268,7 +8614,6 @@ class Polarimetry(QMainWindow):
         if self._live_fit_inspector is None:
             self._live_fit_inspector = LiveFitInspectorDialog(
                 self.icons,
-                on_pop_out=self._open_full_fit_for_pixel,
                 parent=self,
             )
             self._live_fit_inspector.closed.connect(self._on_live_inspector_closed)
@@ -8462,18 +8807,6 @@ class Polarimetry(QMainWindow):
                 data, cursor_xy=cursor_xy, force=True
             )
 
-    def _open_full_fit_for_pixel(self, ix: int, iy: int) -> None:
-        if not hasattr(self, "datastack"):
-            return
-        plot_individual_fit(
-            self.datastack,
-            ix,
-            iy,
-            polar_dir=self.polar_dir_value,
-            offset_angle=float(self.offset_angle_spin.value()),
-            figure_rotation=float(self.figure_rotation_spin.value()),
-        )
-
     # ------------------------------------------------------------------
     # Mask Export, Data Merging, Analysis & Output
     # ------------------------------------------------------------------
@@ -8629,8 +8962,10 @@ class Polarimetry(QMainWindow):
         if not hasattr(self, "datastack") or len(self.datastack.rois) < 2:
             return
         redraw = False
-        for fig_num in plt.get_fignums():
-            fig = plt.figure(fig_num)
+        for mgr in list(_pylab_helpers.Gcf.get_all_fig_managers()):
+            if getattr(mgr, "canvas", None) is None:
+                continue
+            fig = mgr.canvas.figure
             title = self._figure_title(fig)
             if (
                 getattr(fig, "type", None) == "Histogram"
@@ -8672,8 +9007,14 @@ class Polarimetry(QMainWindow):
         params = self.current_analysis_params()
         has_edges = hasattr(self, "edge_contours") and self._edge_tab_widget is not None
         calibration = (
-            self.CD
+            copy.deepcopy(self.CD)
             if params.method in ("1PF", "4POLAR 2D", "4POLAR 3D")
+            else None
+        )
+        reg_copy = copy.deepcopy(self.registration) if self.registration else None
+        edge_mask_copy = (
+            self.edge_mask.copy()
+            if has_edges and getattr(self, "edge_mask", None) is not None
             else None
         )
         return BatchJobConfig(
@@ -8682,14 +9023,14 @@ class Polarimetry(QMainWindow):
             manual_dark=self.dark_switch.isChecked(),
             per_roi=self.per_roi_check.isChecked(),
             calibration=calibration,
-            registration=self.registration if self.registration else None,
+            registration=reg_copy,
             polar_order_indices=self.dict_polar.get(self.polar_combo.currentText()),
             mask_folder=getattr(self, "maskfolder", None),
             mask_file=getattr(self, "maskfile", None),
             roi_folder=getattr(self, "roifolder", None),
             roi_file=getattr(self, "roifile", None),
             edge_method=getattr(self, "edge_method", None) if has_edges else None,
-            edge_mask=getattr(self, "edge_mask", None) if has_edges else None,
+            edge_mask=edge_mask_copy,
             canny_low=float(self.canny_low_spin.value()) if has_edges else 60.0,
             canny_high=float(self.canny_high_spin.value()) if has_edges else 100.0,
             canny_min_length=int(self.canny_len_spin.value()) if has_edges else 100,
@@ -8752,6 +9093,9 @@ class Polarimetry(QMainWindow):
                 self.mini_analysis_btn.setEnabled(True)
             self.batch_progress.setVisible(False)
             self.cancel_batch_button.setVisible(False)
+        self.method_combo.setEnabled(not running)
+        if hasattr(self, "mini_method_btn"):
+            self.mini_method_btn.setEnabled(not running)
         self.analysis_button.style().unpolish(self.analysis_button)
         self.analysis_button.style().polish(self.analysis_button)
         if hasattr(self, "mini_analysis_btn"):
@@ -8766,8 +9110,8 @@ class Polarimetry(QMainWindow):
 
     def cancel_analysis(self) -> None:
         """Request cooperative cancellation of the active background analysis or optimization job."""
-        if self._analysis_worker is not None and self._analysis_worker.isRunning():
-            self._analysis_worker.cancel()
+        if self._worker_is_running(self._analysis_worker):
+            self._analysis_worker.cancel()  # type: ignore[union-attr]
             self.cancel_batch_button.setEnabled(False)
             self.analysis_button.setEnabled(False)
             self.analysis_button.setText("Cancelling...")
@@ -8775,16 +9119,16 @@ class Polarimetry(QMainWindow):
                 self.mini_analysis_btn.setEnabled(False)
                 self.mini_analysis_btn.setToolTip("Cancelling analysis...")
             self._update_status_bar("Cancelling analysis after current stack...")
-        elif self._reg_worker is not None and self._reg_worker.isRunning():
-            self._reg_worker.cancel()
+        elif self._worker_is_running(self._reg_worker):
+            self._reg_worker.cancel()  # type: ignore[union-attr]
             self.cancel_batch_button.setEnabled(False)
             self._update_status_bar("Stopping registration optimization...")
 
     def analysis_callback(self) -> None:
-        if self._analysis_worker is not None and self._analysis_worker.isRunning():
+        if self._worker_is_running(self._analysis_worker):
             self.cancel_analysis()
             return
-        if self._reg_worker is not None and self._reg_worker.isRunning():
+        if self._worker_is_running(self._reg_worker):
             return
         if not self._require_4polar_registration(
             "4POLAR analysis requires a registration before running analysis."
@@ -9255,6 +9599,12 @@ class Polarimetry(QMainWindow):
             self._deactivate_angle_tool()
             event.accept()
             return
+        if (
+            self._crosshair_canvas is not None or self._crosshair_lines
+        ) and key == Qt.Key.Key_Escape:
+            self._cancel_crosshair()
+            event.accept()
+            return
         if not self._focus_is_editable_input():
             if key == Qt.Key.Key_Left:
                 self.step_stack_slice(-1)
@@ -9308,12 +9658,16 @@ class Polarimetry(QMainWindow):
             self._live_fit_inspector.blockSignals(True)
             self._live_fit_inspector.close()
             self._live_fit_inspector = None
-        if self._analysis_worker is not None and self._analysis_worker.isRunning():
-            self._analysis_worker.cancel()
-            self._analysis_worker.wait(3000)
-        if self._reg_worker is not None and self._reg_worker.isRunning():
-            self._reg_worker.cancel()
-            self._reg_worker.wait(3000)
+        for worker_attr in ("_analysis_worker", "_reg_worker"):
+            worker = getattr(self, worker_attr, None)
+            setattr(self, worker_attr, None)
+            if self._worker_is_running(worker):
+                try:
+                    worker.cancel()
+                    if not worker.wait(5000):
+                        worker.wait()
+                except RuntimeError:
+                    pass
         self._save_settings()
         plt.close("all")
         super().closeEvent(event)

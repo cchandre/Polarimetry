@@ -1522,6 +1522,70 @@ def _install_wheel_guard_filter(app: Any) -> None:
     app._pypolar_wheel_guard_filter = flt
 
 
+def _install_tooltip_max_width_filter(app: Any) -> None:
+    """Cap tooltip width to at most half of the main window's width with clean word wrapping."""
+    if getattr(app, "_pypolar_tooltip_width_filter", None) is not None:
+        return
+
+    from PySide6.QtCore import QEvent, QObject
+    from PySide6.QtWidgets import QLabel, QMainWindow
+
+    def _main_window_width() -> int:
+        if hasattr(app, "topLevelWidgets"):
+            for w in app.topLevelWidgets():
+                if type(w).__name__ == "Polarimetry" and w.isVisible() and w.width() > 0:
+                    return int(w.width())
+            for w in app.topLevelWidgets():
+                if isinstance(w, QMainWindow) and w.isVisible() and w.width() > 0:
+                    return int(w.width())
+        active = app.activeWindow() if hasattr(app, "activeWindow") else None
+        if active is not None and active.width() > 0:
+            return int(active.width())
+        return 1000
+
+    class _TooltipMaxWidthFilter(QObject):
+        def _constrain(self, tip: QLabel) -> None:
+            if getattr(tip, "_pypolar_constraining", False):
+                return
+            max_w = max(180, _main_window_width() // 2)
+            sig = (tip.text(), max_w)
+            if (
+                getattr(tip, "_pypolar_tip_sig", None) == sig
+                and tip.width() <= max_w
+            ):
+                return
+            tip._pypolar_constraining = True  # type: ignore[attr-defined]
+            try:
+                tip._pypolar_tip_sig = sig  # type: ignore[attr-defined]
+                tip.setMaximumWidth(16777215)
+                tip.setWordWrap(False)
+                unwrapped = tip.sizeHint()
+                if unwrapped.width() > max_w:
+                    tip.setWordWrap(True)
+                    tip.setMaximumWidth(max_w)
+                    h = tip.heightForWidth(max_w)
+                    if h <= 0:
+                        h = tip.sizeHint().height()
+                    tip.resize(max_w, h)
+                else:
+                    tip.setMaximumWidth(max_w)
+                    if tip.size() != unwrapped:
+                        tip.resize(unwrapped)
+            finally:
+                tip._pypolar_constraining = False  # type: ignore[attr-defined]
+
+        def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+            if isinstance(obj, QLabel) and obj.objectName() == "qtooltip_label":
+                et = event.type()
+                if et in (QEvent.Type.Show, QEvent.Type.Resize):
+                    self._constrain(obj)
+            return False
+
+    flt = _TooltipMaxWidthFilter(app)
+    app.installEventFilter(flt)
+    app._pypolar_tooltip_width_filter = flt
+
+
 def apply_theme(
     app: Any,
     font_family: str = DEFAULT_FONTNAME,
@@ -1565,3 +1629,4 @@ def apply_theme(
     app.setStyleSheet(build_stylesheet(font_family, theme_mode=mode))
     _install_spinbox_frame_filter(app)
     _install_wheel_guard_filter(app)
+    _install_tooltip_max_width_filter(app)

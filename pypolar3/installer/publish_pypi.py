@@ -127,8 +127,20 @@ def validate_release_metadata(
     sys.path.insert(0, str(ROOT_DIR))
     from installer.build_app import validate_assets
 
-    problems.extend(validate_assets(config_path.parent))
+    problems.extend(validate_assets(config_path.parent, all_platforms=True))
     return problems
+
+
+REQUIRED_WHEEL_ICON_FILES = (
+    "pypolar/main_icon.ico",
+    "pypolar/main_icon.icns",
+    "pypolar/icons/pyroi.ico",
+    "pypolar/icons/pyreg.ico",
+    "pypolar/icons/pyfig.ico",
+    "pypolar/icons/pyroi.icns",
+    "pypolar/icons/pyreg.icns",
+    "pypolar/icons/pyfig.icns",
+)
 
 
 def inspect_wheel_contents(wheel_path: Path) -> List[str]:
@@ -136,9 +148,13 @@ def inspect_wheel_contents(wheel_path: Path) -> List[str]:
     problems: List[str] = []
     with zipfile.ZipFile(wheel_path, "r") as zf:
         names = zf.namelist()
+    name_set = set(names)
     for prefix in REQUIRED_WHEEL_ASSET_PREFIXES:
         if not any(n.startswith(prefix) for n in names):
             problems.append(f"Wheel {wheel_path.name} is missing assets under '{prefix}'")
+    for icon_rel in REQUIRED_WHEEL_ICON_FILES:
+        if icon_rel not in name_set:
+            problems.append(f"Wheel {wheel_path.name} is missing required icon '{icon_rel}'")
     junk = [n for n in names if n.endswith(".DS_Store") or "/__pycache__/" in n]
     if junk:
         problems.append(

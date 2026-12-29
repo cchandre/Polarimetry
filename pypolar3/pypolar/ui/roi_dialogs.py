@@ -20,7 +20,9 @@ from PySide6.QtWidgets import (
 
 from pypolar.core.math_utils import (
     enlarge_roi,
+    infer_roi_shape,
     make_specified_roi_vertices,
+    roi_oriented_box,
     rotate_roi,
     scale_roi,
     translate_roi,
@@ -34,7 +36,7 @@ from pypolar.ui.widgets import (
 
 
 class SpecifyROIDialog(QDialog):
-    """ImageJ-style ``Specify...`` dialog for numerically creating a Rectangle or Oval ROI."""
+    """ImageJ-style ``Specify...`` dialog for numerically creating or reshaping a Rectangle or Oval ROI."""
 
     def __init__(
         self,
@@ -42,6 +44,12 @@ class SpecifyROIDialog(QDialog):
         image_height: int,
         *,
         default_shape: str = "Rectangle",
+        target_roi: Optional[Dict[str, Any]] = None,
+        on_preview: Optional[
+            Callable[
+                [Optional[Tuple[np.ndarray, Tuple[float, float], float, str]]], None
+            ]
+        ] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -50,16 +58,48 @@ class SpecifyROIDialog(QDialog):
         self.setModal(True)
         self.setMinimumWidth(340)
 
+        self._target_roi: Optional[Dict[str, Any]] = target_roi
+        self._on_preview = on_preview
+        self._snapshot: Optional[
+            Tuple[np.ndarray, Tuple[float, float], Optional[float], Optional[str]]
+        ] = None
+
         w = max(1, int(image_width))
         h = max(1, int(image_height))
         default_w = max(4.0, round(w * 0.25))
         default_h = max(4.0, round(h * 0.25))
+        default_x = round(w / 2.0, 1)
+        default_y = round(h / 2.0, 1)
+        default_angle = 0.0
+        is_oval = default_shape.lower().startswith(("ellip", "oval"))
+
+        if target_roi is not None:
+            self._snapshot = (
+                np.asarray(target_roi["vertices"], dtype=float).copy(),
+                (float(target_roi["label"][0]), float(target_roi["label"][1])),
+                float(target_roi["angle"]) if "angle" in target_roi else None,
+                str(target_roi["shape"]) if "shape" in target_roi else None,
+            )
+            (cx, cy), box_w, box_h, box_angle = roi_oriented_box(target_roi)
+            default_w = max(1.0, round(box_w, 1))
+            default_h = max(1.0, round(box_h, 1))
+            default_x = round(cx, 1)
+            default_y = round(cy, 1)
+            default_angle = round(box_angle % 360.0, 1)
+            if abs(default_angle - 360.0) < 1e-6:
+                default_angle = 0.0
+            is_oval = infer_roi_shape(target_roi).lower().startswith(("ellip", "oval"))
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(12)
 
-        header = QLabel("Specify ROI Geometry", self)
+        header_text = (
+            f"Specify ROI #{target_roi['indx']} Geometry"
+            if target_roi is not None and "indx" in target_roi
+            else "Specify ROI Geometry"
+        )
+        header = QLabel(header_text, self)
         header.setObjectName("CardTitle")
         layout.addWidget(header)
 
@@ -82,20 +122,20 @@ class SpecifyROIDialog(QDialog):
         self.x_spin.setRange(-10000.0, float(max(w * 2, 10000)))
         self.x_spin.setDecimals(1)
         self.x_spin.setSuffix(" px")
-        self.x_spin.setValue(round(w / 2.0, 1))
+        self.x_spin.setValue(default_x)
 
         self.y_spin = QDoubleSpinBox(self)
         self.y_spin.setRange(-10000.0, float(max(h * 2, 10000)))
         self.y_spin.setDecimals(1)
         self.y_spin.setSuffix(" px")
-        self.y_spin.setValue(round(h / 2.0, 1))
+        self.y_spin.setValue(default_y)
 
         self.angle_spin = QDoubleSpinBox(self)
         self.angle_spin.setRange(-360.0, 360.0)
         self.angle_spin.setDecimals(1)
         self.angle_spin.setSingleStep(5.0)
         self.angle_spin.setSuffix("\u00B0")
-        self.angle_spin.setValue(0.0)
+        self.angle_spin.setValue(default_angle)
 
         form.addRow("Width:", self.width_spin)
         form.addRow("Height:", self.height_spin)
@@ -107,7 +147,7 @@ class SpecifyROIDialog(QDialog):
         opts_row = QHBoxLayout()
         opts_row.setSpacing(16)
         self.oval_check = QCheckBox("Oval / Ellipse", self)
-        self.oval_check.setChecked(default_shape.lower().startswith(("ellip", "oval")))
+        self.oval_check.setChecked(is_oval)
         self.centered_check = QCheckBox("Centered", self)
         self.centered_check.setChecked(True)
         self.centered_check.setToolTip(
@@ -118,6 +158,22 @@ class SpecifyROIDialog(QDialog):
         opts_row.addStretch(1)
         layout.addLayout(opts_row)
 
+        self.preview_check = QCheckBox("Preview", self)
+        self.preview_check.setChecked(True)
+        layout.addWidget(self.preview_check)
+
+        for spin in (
+            self.width_spin,
+            self.height_spin,
+            self.x_spin,
+            self.y_spin,
+            self.angle_spin,
+        ):
+            spin.valueChanged.connect(self._update_preview)
+        self.oval_check.toggled.connect(self._update_preview)
+        self.centered_check.toggled.connect(self._update_preview)
+        self.preview_check.toggled.connect(self._update_preview)
+
         icons: IconRegistry = _resolve_icon_registry(parent)
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
@@ -126,14 +182,18 @@ class SpecifyROIDialog(QDialog):
         cancel_btn.setIcon(icons.get("close", size=18))
         cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         cancel_btn.clicked.connect(self.reject)
-        ok_btn = QPushButton("Create ROI", self)
-        ok_btn.setIcon(icons.get("roi", size=18))
+        ok_label = "OK" if target_roi is not None else "Create ROI"
+        ok_icon = "check_circle" if target_roi is not None else "roi"
+        ok_btn = QPushButton(ok_label, self)
+        ok_btn.setIcon(icons.get(ok_icon, size=18))
         ok_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         ok_btn.clicked.connect(self.accept)
         btn_row.addWidget(cancel_btn)
         btn_row.addWidget(ok_btn)
         layout.addLayout(btn_row)
         apply_uniform_icon_spacing(self)
+
+        self._update_preview()
 
     def build_roi_geometry(self) -> Tuple[np.ndarray, Tuple[float, float], float]:
         """Return ``(vertices, label_pos, angle_deg)`` matching the dialog values."""
@@ -149,6 +209,64 @@ class SpecifyROIDialog(QDialog):
             angle_deg=angle,
         )
         return verts, label, angle
+
+    def _restore_target_snapshot(self) -> None:
+        if self._target_roi is None or self._snapshot is None:
+            return
+        verts, label, angle, shape = self._snapshot
+        self._target_roi["vertices"] = verts.copy()
+        self._target_roi["label"] = label
+        if angle is None:
+            self._target_roi.pop("angle", None)
+        else:
+            self._target_roi["angle"] = angle
+        if shape is None:
+            self._target_roi.pop("shape", None)
+        else:
+            self._target_roi["shape"] = shape
+
+    def _apply_to_target(self) -> Tuple[np.ndarray, Tuple[float, float], float, str]:
+        verts, label_pos, angle = self.build_roi_geometry()
+        shape = "Ellipse" if self.oval_check.isChecked() else "Rectangle"
+        if self._target_roi is not None:
+            self._target_roi["vertices"] = verts
+            self._target_roi["label"] = label_pos
+            self._target_roi["angle"] = angle
+            self._target_roi["shape"] = shape
+        return verts, label_pos, angle, shape
+
+    def _update_preview(self) -> None:
+        if self._target_roi is not None:
+            if self.preview_check.isChecked():
+                geom = self._apply_to_target()
+                if self._on_preview is not None:
+                    self._on_preview(geom)
+            else:
+                self._restore_target_snapshot()
+                if self._on_preview is not None:
+                    self._on_preview(None)
+        elif self._on_preview is not None:
+            if self.preview_check.isChecked():
+                verts, label_pos, angle = self.build_roi_geometry()
+                shape = "Ellipse" if self.oval_check.isChecked() else "Rectangle"
+                self._on_preview((verts, label_pos, angle, shape))
+            else:
+                self._on_preview(None)
+
+    def accept(self) -> None:
+        if self._target_roi is not None:
+            geom = self._apply_to_target()
+            if self._on_preview is not None:
+                self._on_preview(geom)
+        elif self._on_preview is not None:
+            self._on_preview(None)
+        super().accept()
+
+    def reject(self) -> None:
+        self._restore_target_snapshot()
+        if self._on_preview is not None:
+            self._on_preview(None)
+        super().reject()
 
 
 class _LiveROITransformDialog(QDialog):

@@ -86,14 +86,21 @@ class TestLiveFitInspector(unittest.TestCase):
         data_b = extract_pixel_modulation(ds, 9, 9)
         assert data_a is not None and data_b is not None
 
-        popped: list[tuple[int, int]] = []
-        dlg = LiveFitInspectorDialog(
-            IconRegistry(), on_pop_out=lambda x, y: popped.append((x, y))
-        )
+        import tempfile
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QPushButton
+
+        dlg = LiveFitInspectorDialog(IconRegistry())
         try:
-            self.assertFalse(dlg.pop_out_btn.isEnabled())
+            self.assertFalse(hasattr(dlg, "pop_out_btn"))
+            self.assertNotIn(
+                "Open Full Fit",
+                [btn.text() for btn in dlg.findChildren(QPushButton)],
+            )
+            self.assertFalse(dlg.save_btn.isEnabled())
+            self.assertFalse(dlg.save_btn.icon().isNull())
             self.assertTrue(dlg.update_pixel(data_a))
-            self.assertTrue(dlg.pop_out_btn.isEnabled())
+            self.assertTrue(dlg.save_btn.isEnabled())
             self.assertIn("(6, 6)", dlg.coord_label.text())
             self.assertIn("R\u00B2", dlg.metrics_label.text())
 
@@ -105,9 +112,16 @@ class TestLiveFitInspector(unittest.TestCase):
             self.assertFalse(dlg.update_pixel(data_b))
             self.assertEqual((dlg.current_data.x, dlg.current_data.y), (6, 6))  # type: ignore[union-attr]
 
-            # Pop-out triggers callback with current locked pixel
-            dlg.pop_out_btn.click()
-            self.assertEqual(popped, [(6, 6)])
+            # Save button exports the embedded fit figure via the navigation toolbar dialog
+            with tempfile.TemporaryDirectory() as tmp:
+                out_png = Path(tmp) / "live_fit_saved.png"
+                with patch(
+                    "pypolar.plotting.toolbar.QFileDialog.getSaveFileName",
+                    return_value=(str(out_png), "Portable Network Graphics (*.png)"),
+                ):
+                    dlg.save_btn.click()
+                self.assertTrue(out_png.is_file())
+                self.assertGreater(out_png.stat().st_size, 0)
 
             # Toggling residuals hides/shows bottom axes cleanly and keeps mathtext alpha x-label
             self.assertIn(r"$\alpha$", dlg._ax_resid.get_xlabel())
@@ -266,7 +280,7 @@ class TestLiveFitInspector(unittest.TestCase):
             fake_nan_move = SimpleNamespace(inaxes=fig.axes[0], xdata=0.0, ydata=0.0)
             win._on_live_inspector_motion(fake_nan_move, fig.axes[0], fig.canvas)  # type: ignore[arg-type]
             self.assertIsNone(win._live_fit_inspector.current_data)
-            self.assertFalse(win._live_fit_inspector.pop_out_btn.isEnabled())
+            self.assertFalse(win._live_fit_inspector.save_btn.isEnabled())
             for line in (
                 win._live_fit_inspector._line_meas,
                 win._live_fit_inspector._line_fit,

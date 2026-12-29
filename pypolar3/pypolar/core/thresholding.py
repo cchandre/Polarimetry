@@ -95,6 +95,7 @@ def compute_intensity_histogram(
     mask: Optional[np.ndarray] = None,
 ) -> IntensityHistogram:
     """Compute a normalized intensity histogram for live threshold visualization."""
+    nbins = max(1, int(nbins))
     vals = _extract_valid_values(intensity, mask=mask)
     if vals.size == 0:
         counts = np.zeros(nbins, dtype=np.int64)

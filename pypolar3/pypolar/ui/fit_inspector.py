@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Optional, Tuple
+from pathlib import Path
+from typing import Any, Optional, Tuple
 
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from pypolar.plotting.figures import PixelModulationData
+from pypolar.plotting.toolbar import save_canvas_figure
 from pypolar.theme import get_palette
 from pypolar.ui.widgets import (
     IconRegistry,
@@ -40,12 +42,10 @@ class LiveFitInspectorDialog(QDialog):
         self,
         icons: IconRegistry,
         *,
-        on_pop_out: Optional[Callable[[int, int], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self._icons = icons
-        self._on_pop_out = on_pop_out
         self._current_data: Optional[PixelModulationData] = None
         self._last_pixel: Optional[Tuple[int, int]] = None
 
@@ -152,15 +152,13 @@ class LiveFitInspectorDialog(QDialog):
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
 
-        self.pop_out_btn = QPushButton("Open Full Fit", self)
-        self.pop_out_btn.setIcon(icons.get("open_in_new", size=18))
-        self.pop_out_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.pop_out_btn.setEnabled(False)
-        self.pop_out_btn.setToolTip(
-            "Open the standalone Individual Fit figure window for the current pixel"
-        )
-        self.pop_out_btn.clicked.connect(self._pop_out_current)
-        btn_row.addWidget(self.pop_out_btn)
+        self.save_btn = QPushButton("Save", self)
+        self.save_btn.setIcon(icons.get("save", size=18))
+        self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_btn.setEnabled(False)
+        self.save_btn.setToolTip("Save the current fit figure")
+        self.save_btn.clicked.connect(self.save_figure)
+        btn_row.addWidget(self.save_btn)
 
         btn_row.addStretch(1)
 
@@ -290,7 +288,7 @@ class LiveFitInspectorDialog(QDialog):
                 return False
             self._current_data = None
             self._last_pixel = cursor_xy
-            self.pop_out_btn.setEnabled(False)
+            self.save_btn.setEnabled(False)
             if cursor_xy is not None:
                 self.coord_label.setText(
                     f"Pixel ({cursor_xy[0]}, {cursor_xy[1]}) \u2014 NaN / no fit"
@@ -317,7 +315,7 @@ class LiveFitInspectorDialog(QDialog):
 
         self._last_pixel = pixel_key
         self._current_data = data
-        self.pop_out_btn.setEnabled(True)
+        self.save_btn.setEnabled(True)
         self._refresh_header_labels(data, locked=self.lock_switch.isChecked())
 
         # Sort by angle for clean monotonic line rendering regardless of CW / CCW
@@ -363,7 +361,7 @@ class LiveFitInspectorDialog(QDialog):
         """Reset curves and readout when switching stacks or closing figures."""
         self._current_data = None
         self._last_pixel = None
-        self.pop_out_btn.setEnabled(False)
+        self.save_btn.setEnabled(False)
         self.lock_switch.setChecked(False)
         self.coord_label.setText(
             message or "Hover any Composite figure to inspect I(\u03B1) vs. fit"
@@ -381,9 +379,22 @@ class LiveFitInspectorDialog(QDialog):
             line.set_data([], [])
         self.canvas.draw_idle()
 
-    def _pop_out_current(self) -> None:
-        if self._current_data is not None and self._on_pop_out is not None:
-            self._on_pop_out(self._current_data.x, self._current_data.y)
+    def save_figure(self) -> Optional[Path]:
+        """Save the embedded fit figure using the navigation toolbar save dialog."""
+        default_ext = self.canvas.get_default_filetype()
+        default_name: Optional[str] = None
+        if self._current_data is not None:
+            stem = self._current_data.stem or "fit"
+            default_name = (
+                f"{stem}_fit_x{self._current_data.x}_y{self._current_data.y}.{default_ext}"
+            )
+        return save_canvas_figure(
+            self.canvas,
+            self,
+            title="Save Live Fit Figure",
+            default_filename=default_name,
+            savefig_kwargs={"facecolor": self.figure.get_facecolor()},
+        )
 
     def closeEvent(self, event: Any) -> None:
         super().closeEvent(event)

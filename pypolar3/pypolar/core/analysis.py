@@ -69,13 +69,16 @@ def compute_roi_map(
     base_mask: np.ndarray,
     default_ilow: float,
     per_roi: bool,
+    *,
+    override_roi_ilow: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Compute the 3D ROI index map and combined boolean mask for a stack.
 
     Returns
     -------
     roi_map:
-        Integer array of shape ``(num_selected_or_1, H, W)``.
+        Integer array of shape ``(num_selected_or_1, H, W)`` masked by
+        ``roi_mask`` so sub-threshold pixels cannot leak across overlapping ROIs.
     roi_mask:
         Boolean array of the same shape incorporating ``base_mask``, intensity
         thresholding, and ROI polygons.
@@ -89,7 +92,11 @@ def compute_roi_map(
         num_rois = len(selected_rois)
         roi_map = np.zeros((num_rois, *shape), dtype=np.int32)
         ilow_vals = np.array(
-            [float(roi["ILow"]) for roi in selected_rois], dtype=float
+            [
+                float(default_ilow) if override_roi_ilow else float(roi["ILow"])
+                for roi in selected_rois
+            ],
+            dtype=float,
         ).reshape(num_rois, 1, 1)
         for i, roi in enumerate(selected_rois):
             mask_bool = _fill_polygon_mask(shape, np.asarray(roi["vertices"]))
@@ -97,6 +104,7 @@ def compute_roi_map(
             roi_map[i, mask_bool] = idx_value
 
     roi_mask = (base_mask != 0) & (datastack.intensity >= ilow_vals) & (roi_map > 0)
+    roi_map = np.where(roi_mask, roi_map, 0)
     return roi_map, roi_mask
 
 
@@ -126,8 +134,10 @@ def smooth_contours(
     for contour in contours:
         if len(contour) >= min_length:
             pts = np.asarray(contour, dtype=float).reshape((-1, 2))
-            win = min(window_length, len(pts))
-            if win > 3:
+            win = min(int(window_length), len(pts))
+            if win % 2 == 0:
+                win -= 1
+            if win >= 5:
                 pts = savgol_filter(
                     pts, window_length=win, polyorder=3, mode="nearest", axis=0
                 )
@@ -266,6 +276,18 @@ def compute_fields(
     a4: Optional[np.ndarray] = None
 
     if method in ("1PF", "CARS", "SRS", "SHG", "2PF"):
+        min_angles = 3 if method == "1PF" else 5
+        if datastack.nangle < min_angles or field.shape[0] < min_angles:
+            raise ValueError(
+                f"{method} harmonic analysis requires at least {min_angles} polarization "
+                f"angles, got {field.shape[0]}."
+            )
+        if method == "1PF" and (
+            calibration is None
+            or getattr(calibration, "RhoPsi", None) is None
+            or getattr(calibration, "xy", None) is None
+        ):
+            raise ValueError("1PF analysis requires a valid disk-cone Calibration.")
         a0, a2, a4, field_fit, chi2, fit_mask = _compute_harmonic_fit(
             field,
             datastack.nangle,
@@ -276,6 +298,14 @@ def compute_fields(
         )
         mask &= fit_mask
     elif method.startswith("4POLAR"):
+        if calibration is None or getattr(calibration, "invKmat", None) is None:
+            raise ValueError(
+                f"{method} analysis requires a valid 4POLAR Calibration matrix."
+            )
+        if field.ndim != 3 or field.shape[0] != 4:
+            raise ValueError(
+                f"{method} analysis requires a 4-channel registered stack, got shape {field.shape}."
+            )
         is_3d = "3D" in method
         mat = np.einsum("ij,j...->i...", calibration.invKmat, field)
         s = mat[0] + mat[1] + (mat[2] if is_3d else 0.0)
@@ -289,7 +319,7 @@ def compute_fields(
             pzz = None
             p2d = np.sqrt(puv**2 + pxy**2)
             lam = (1.0 - p2d) / (3.0 - p2d)
-        a0 = np.mean(field, axis=0) / 4.0
+        a0 = np.mean(field, axis=0)
         a0 = np.where(a0 == 0, np.nan, a0)
     else:
         raise ValueError(f"Unsupported polarimetry method: {method!r}")
@@ -385,6 +415,10 @@ def compute_fields(
         rho_ct.values[ct_filter] = (
             rho_.values[ct_filter] - edge_contours[ct_filter]
         ) % 180.0
+        if datastack.xct.shape != a0.shape:
+            datastack.xct = xx.copy()
+        if datastack.yct.shape != a0.shape:
+            datastack.yct = yy.copy()
         datastack.xct[~ct_filter] = np.nan
         datastack.yct[~ct_filter] = np.nan
         base_vars = list(datastack.vars[1:])

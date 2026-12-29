@@ -242,7 +242,7 @@ class Calibration:
     def load_4polar_matrix(self, matrix_file: Path, dim: int) -> None:
         """Load and pseudo-invert a 4POLAR calibration matrix file."""
         matrix_file = Path(matrix_file)
-        raw = np.genfromtxt(str(matrix_file), dtype=np.float64)
+        raw = np.genfromtxt(str(matrix_file), dtype=np.float64, encoding="utf-8-sig")
         self.set_4polar_matrix(raw, dim=dim, name=matrix_file.stem)
 
     def display(self, colorblind: bool = False) -> None:
@@ -269,6 +269,7 @@ class Calibration:
                 self.RhoPsi[:, :, idx],
                 cmap=cmap,
                 interpolation="nearest",
+                origin="lower",
                 extent=[-1, 1, -1, 1],
                 vmin=0,
                 vmax=180,
@@ -287,7 +288,7 @@ class Calibration:
         def _make_formatter(channel: int, symbol: str):
             def _format(xval: float, yval: float) -> str:
                 col = int(np.clip((xval + 1) / 2 * nx, 0, nx - 1))
-                row = int(np.clip((1 - yval) / 2 * ny, 0, ny - 1))
+                row = int(np.clip((yval + 1) / 2 * ny, 0, ny - 1))
                 val = self.RhoPsi[row, col, channel]  # type: ignore[index]
                 return f"(B2={xval:.2f}, A2={yval:.2f})\n {symbol}={val:.0f}\u00B0"
 
@@ -394,7 +395,7 @@ def save_4polar_matrix(matrix: np.ndarray, file: Path) -> Path:
         raise ValueError("Calibration matrix contains non-finite values.")
     out_path = Path(file)
     if out_path.suffix.lower() != ".txt":
-        out_path = out_path.with_suffix(".txt")
+        out_path = out_path.with_name(out_path.name + ".txt")
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     def _fmt(val: float) -> str:

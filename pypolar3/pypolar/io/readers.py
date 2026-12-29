@@ -24,20 +24,28 @@ def load_tiff_stack(file: Path, default_dark: Optional[float] = None) -> Stack:
     """
     file = Path(file)
     try:
+        import tifffile
+
+        arr = np.asarray(tifffile.imread(str(file)))
+    except Exception:
         import cv2
 
         ok, frames = cv2.imreadmulti(str(file), [], cv2.IMREAD_ANYDEPTH)
         if not ok or not frames:
-            raise ValueError(f"OpenCV could not read TIFF stack from {file}")
+            raise ValueError(f"Could not read TIFF stack from {file}")
         arr = np.asarray(frames)
-    except Exception:
-        import tifffile
-
-        arr = np.asarray(tifffile.imread(str(file)))
 
     if arr.ndim == 2:
         arr = arr[np.newaxis, :, :]
-    elif arr.ndim != 3:
+    elif arr.ndim == 3:
+        # Detect single-frame RGB/RGBA TIFF (H, W, 3/4) vs (nangle, H, W)
+        if arr.shape[2] in (3, 4) and arr.shape[0] > 4 and arr.shape[1] > 4:
+            # Convert RGB/RGBA luminance to single-frame grayscale stack
+            rgb = arr[..., :3].astype(np.float64)
+            arr = (0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2])[
+                np.newaxis, :, :
+            ]
+    else:
         raise ValueError(f"Expected 2D or 3D TIFF stack, got shape {arr.shape}")
 
     nangle, height, width = arr.shape
@@ -102,6 +110,10 @@ def list_roi_files(folder: Path) -> List[Path]:
 def load_mask_from_file(mask_file: Path) -> np.ndarray:
     """Load and normalize a ``.png`` segmentation mask from ``mask_file``."""
     with Image.open(Path(mask_file)) as im:
+        if im.mode == "P":
+            im = im.convert("RGB")
+        elif im.mode == "LA":
+            im = im.convert("L")
         im_binarized = np.asarray(im, dtype=np.float64)
     if im_binarized.ndim == 3:
         im_binarized = im_binarized[..., 0]
@@ -121,6 +133,10 @@ def load_and_validate_mask_file(
     path = Path(mask_file)
     try:
         with Image.open(path) as im:
+            if im.mode == "P":
+                im = im.convert("RGB")
+            elif im.mode == "LA":
+                im = im.convert("L")
             raw = np.asarray(im)
     except Exception as exc:
         raise ValueError(
@@ -197,6 +213,10 @@ def resolve_mask_for_stack(
     if candidate.exists():
         return candidate
     pngs = list_mask_files(source)
+    target_stem = Path(stack_name).stem.lower()
+    for p in pngs:
+        if p.stem.lower() == target_stem:
+            return p
     if len(pngs) == 1:
         return pngs[0]
     if enforce_match:
@@ -264,6 +284,11 @@ def resolve_rois_for_stack(
         if candidate.exists():
             return candidate
     roi_files = list_roi_files(source)
+    target_stem = Path(stack_name).stem.lower()
+    for suffix in (".pyroi", ".zip", ".roi"):
+        for p in roi_files:
+            if p.stem.lower() == target_stem and p.suffix.lower() == suffix:
+                return p
     if len(roi_files) == 1:
         return roi_files[0]
     if enforce_match:
@@ -288,9 +313,19 @@ def load_rois_for_stack(
 
 def has_mask_or_roi(stack_path: Path) -> bool:
     """Return ``True`` if a sidecar mask (``.png``) or ROI file exists for ``stack_path``."""
-    return any(
+    if any(
         stack_path.with_suffix(ext).exists()
         for ext in (".png", ".roi", ".pyroi", ".zip")
+    ):
+        return True
+    parent = stack_path.parent
+    if not parent.is_dir():
+        return False
+    target_stem = stack_path.stem.lower()
+    valid_exts = {".png", ".roi", ".pyroi", ".zip"}
+    return any(
+        p.is_file() and p.stem.lower() == target_stem and p.suffix.lower() in valid_exts
+        for p in parent.iterdir()
     )
 
 

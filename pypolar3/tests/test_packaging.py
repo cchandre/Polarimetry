@@ -396,6 +396,11 @@ class TestPackaging(unittest.TestCase):
                 zf.writestr("pypolar/fonts/Nunito-Regular.ttf", b"ttf")
                 zf.writestr("pypolar/diskcones/Disk.mat", b"mat")
                 zf.writestr("pypolar/calibration/k.txt", "1")
+                zf.writestr("pypolar/main_icon.ico", b"ico")
+                zf.writestr("pypolar/main_icon.icns", b"icns")
+                for stem in ("pyroi", "pyreg", "pyfig"):
+                    zf.writestr(f"pypolar/icons/{stem}.ico", b"ico")
+                    zf.writestr(f"pypolar/icons/{stem}.icns", b"icns")
             self.assertEqual(inspect_wheel_contents(good_whl), [])
 
     def test_diskutil_image_helpers_parse_size_and_copy_without_symlinks_following(
@@ -734,6 +739,40 @@ class TestPackaging(unittest.TestCase):
         self.assertEqual(prompt_calls, ["Report Bug"])
         self.assertEqual(len(launched), 1)
         self.assertTrue(launched[0].startswith(f"mailto:{CONTACT_EMAIL}?"))
+
+    def test_audit_regressions_attach_parser_udif_bounds_and_all_platforms(self) -> None:
+        import struct
+
+        from installer.build_app import (
+            _UDIF_KOLY_SIZE,
+            _UDIF_XML_LENGTH_POS,
+            _UDIF_XML_OFFSET_POS,
+            _parse_attach_output,
+            attach_macos_dmg_license,
+            validate_assets,
+        )
+
+        # 1. Space-separated (non-tab) attach output falls through to regex cleanly
+        space_out = "/dev/disk7s1   Apple_APFS_Volume   /Volumes/PyPOLAR_installer\n"
+        dev, mnt = _parse_attach_output(space_out)
+        self.assertEqual(dev, "/dev/disk7s1")
+        self.assertEqual(mnt, Path("/Volumes/PyPOLAR_installer"))
+
+        # 2. attach_macos_dmg_license rejects non-trailing XML plist layout
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_dmg = Path(tmp) / "bad.dmg"
+            xml_bytes = b'<?xml version="1.0"?><plist version="1.0"><dict/></plist>'
+            extra_gap = b"\x00" * 64
+            trailer = bytearray(_UDIF_KOLY_SIZE)
+            trailer[:4] = b"koly"
+            struct.pack_into(">Q", trailer, _UDIF_XML_OFFSET_POS, 0)
+            struct.pack_into(">Q", trailer, _UDIF_XML_LENGTH_POS, len(xml_bytes))
+            bad_dmg.write_bytes(xml_bytes + extra_gap + bytes(trailer))
+            with self.assertRaisesRegex(ValueError, "Invalid UDIF XML plist bounds"):
+                attach_macos_dmg_license(bad_dmg)
+
+        # 3. validate_assets(all_platforms=True) checks both macOS and Windows icons
+        self.assertEqual(validate_assets(all_platforms=True), [])
 
 
 if __name__ == "__main__":

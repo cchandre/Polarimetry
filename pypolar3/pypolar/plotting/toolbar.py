@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from pypolar.config import ICONS_DIR
-from pypolar.theme import ORANGE, TEXT_DISABLED
+from pypolar.theme import ORANGE, get_palette
 from pypolar.ui.widgets import (
     ICON_DPR_SCALES,
     _tint_pixmap,
@@ -74,7 +74,7 @@ def _tint_existing_icon(
             QIcon.State.Off,
         )
         tinted.addPixmap(
-            _tint_pixmap(base_pm, TEXT_DISABLED, size, dpr=dpr),
+            _tint_pixmap(base_pm, get_palette().text_disabled, size, dpr=dpr),
             QIcon.Mode.Disabled,
             QIcon.State.Off,
         )
@@ -525,6 +525,48 @@ class _CanvasLeaveFilter(QObject):
         return False
 
 
+def save_canvas_figure(
+    canvas: FigureCanvasQTAgg,
+    parent: Optional[QWidget] = None,
+    *,
+    title: str = "Save image",
+    default_filename: Optional[str] = None,
+    savefig_kwargs: Optional[Dict[str, Any]] = None,
+) -> Optional[Path]:
+    """Prompt for a destination path and save ``canvas.figure`` using Matplotlib's supported formats."""
+    filetypes = canvas.get_supported_filetypes_grouped()
+    default_ext = canvas.get_default_filetype()
+    filters = []
+    selected_filter = ""
+    for name, exts in sorted(filetypes.items()):
+        patterns = " ".join(f"*.{ext}" for ext in exts)
+        entry = f"{name} ({patterns})"
+        filters.append(entry)
+        if default_ext in exts:
+            selected_filter = entry
+
+    start_dir = Path(mpl.rcParams["savefig.directory"]).expanduser()
+    filename = default_filename or canvas.get_default_filename()
+    start_path = str(start_dir / filename)
+    fname, _ = QFileDialog.getSaveFileName(
+        parent,
+        title,
+        start_path,
+        ";;".join(filters),
+        selected_filter,
+    )
+    if not fname:
+        return None
+    if str(start_dir) != "":
+        mpl.rcParams["savefig.directory"] = str(Path(fname).parent)
+    try:
+        canvas.figure.savefig(fname, **(savefig_kwargs or {}))
+    except Exception as exc:
+        QMessageBox.critical(parent, "Error Saving File", str(exc))
+        return None
+    return Path(fname)
+
+
 class PyPOLARToolbar(NavigationToolbar2QT):
     """Dark-themed Qt navigation toolbar with custom Material icons and cursor readout."""
 
@@ -664,39 +706,12 @@ class PyPOLARToolbar(NavigationToolbar2QT):
         return ""
 
     def save_figure(self, *args: Any) -> None:
-        filetypes = self.canvas.get_supported_filetypes_grouped()
-        default_ext = self.canvas.get_default_filetype()
-        filters = []
-        selected_filter = ""
-        for name, exts in sorted(filetypes.items()):
-            patterns = " ".join(f"*.{ext}" for ext in exts)
-            entry = f"{name} ({patterns})"
-            filters.append(entry)
-            if default_ext in exts:
-                selected_filter = entry
-
-        start_dir = Path(mpl.rcParams["savefig.directory"]).expanduser()
-        start_path = str(start_dir / self.canvas.get_default_filename())
         title = (
             f"Save image from '{self._tab_title}' tab"
             if self._tab_title
             else "Save image"
         )
-        fname, _ = QFileDialog.getSaveFileName(
-            self,
-            title,
-            start_path,
-            ";;".join(filters),
-            selected_filter,
-        )
-        if not fname:
-            return
-        if str(start_dir) != "":
-            mpl.rcParams["savefig.directory"] = str(Path(fname).parent)
-        try:
-            self.canvas.figure.savefig(fname)
-        except Exception as exc:
-            QMessageBox.critical(self, "Error Saving File", str(exc))
+        save_canvas_figure(self.canvas, self, title=title)
 
 
 class PyPOLARCanvasWidget(QWidget):

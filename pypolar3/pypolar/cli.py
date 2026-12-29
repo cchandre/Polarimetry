@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import sys
 from pathlib import Path
 from typing import Any, List, Optional, Sequence, Tuple
@@ -31,11 +32,16 @@ def parse_ilow_spec(raw: str) -> Tuple[Optional[float], Optional[str]]:
             f"Unknown auto-threshold method {method_name!r}. Valid options: {choices}"
         )
     try:
-        return float(text), None
+        val = float(text)
     except ValueError as exc:
         raise ValueError(
             f"Invalid --ilow value {raw!r}: expected a number or 'auto:<method>'."
         ) from exc
+    if not math.isfinite(val):
+        raise ValueError(
+            f"Invalid --ilow value {raw!r}: expected a finite number or 'auto:<method>'."
+        )
+    return val, None
 
 
 def resolve_batch_files(inputs: Sequence[str]) -> List[Path]:
@@ -165,7 +171,10 @@ def _build_preset_from_args(args: argparse.Namespace) -> AnalysisPreset:
     if args.method:
         preset.method = args.method
     if args.dark is not None:
-        preset.dark = float(args.dark)
+        dark_val = float(args.dark)
+        if not math.isfinite(dark_val):
+            raise ValueError(f"Invalid --dark value {args.dark!r}: must be finite.")
+        preset.dark = dark_val
         preset.manual_dark = True
     if args.bin is not None:
         preset.bin_width = max(1, int(args.bin[0]))
@@ -188,6 +197,8 @@ def _build_preset_from_args(args: argparse.Namespace) -> AnalysisPreset:
         preset.registration_path = str(Path(args.registration).expanduser())
     if args.polar_order:
         preset.polar_order = args.polar_order
+    if args.roi_folder and args.mask_folder:
+        raise ValueError("Cannot specify both --roi-folder and --mask-folder.")
     if args.roi_folder:
         preset.analysis_option = "ROI"
     elif args.mask_folder:
@@ -217,7 +228,11 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     if args.dump_parameters:
-        out_path = save_preset(preset, Path(args.dump_parameters))
+        try:
+            out_path = save_preset(preset, Path(args.dump_parameters).expanduser())
+        except Exception as exc:
+            print(f"Error: Could not write parameters file: {exc}", file=sys.stderr)
+            return 1
         if not args.quiet:
             print(f"Wrote analysis parameters to {out_path}")
         if not args.batch:
@@ -241,7 +256,7 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
     calibration = None
     if preset.method in ("1PF", "4POLAR 2D", "4POLAR 3D"):
         if preset.calibration_path:
-            cal_path = Path(preset.calibration_path)
+            cal_path = Path(preset.calibration_path).expanduser()
             if not cal_path.exists():
                 print(f"Error: Calibration file not found: {cal_path}", file=sys.stderr)
                 return 2
@@ -268,18 +283,25 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
                 file=sys.stderr,
             )
             return 2
+        if not preset.manual_offset_angle and hasattr(calibration, "offset_default"):
+            preset.offset_angle = float(calibration.offset_default)
 
     registration = None
     polar_indices = None
     resolved_polar_order = preset.polar_order
     if preset.method.startswith("4POLAR"):
-        if not preset.registration_path or not Path(preset.registration_path).exists():
+        reg_path = Path(preset.registration_path).expanduser() if preset.registration_path else None
+        if reg_path is None or not reg_path.exists():
             print(
                 "Error: 4POLAR analysis requires a valid --registration (.pyreg) file.",
                 file=sys.stderr,
             )
             return 2
-        registration = load_registration(Path(preset.registration_path))
+        try:
+            registration = load_registration(reg_path)
+        except Exception as exc:
+            print(f"Error: Could not load registration file '{reg_path}': {exc}", file=sys.stderr)
+            return 2
         order_map = build_4polar_order_map()
         order_key = preset.polar_order or next(iter(order_map.keys()))
         if order_key not in order_map:
@@ -290,10 +312,16 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
 
     roi_folder = Path(args.roi_folder).expanduser() if args.roi_folder else None
     mask_folder = Path(args.mask_folder).expanduser() if args.mask_folder else None
-    if roi_folder is None and preset.analysis_option == "ROI":
-        roi_folder = files[0].parent
-    if mask_folder is None and preset.analysis_option == "Mask":
-        mask_folder = files[0].parent
+    if roi_folder is not None and not roi_folder.exists():
+        print(f"Error: ROI path not found: {roi_folder}", file=sys.stderr)
+        return 2
+    if mask_folder is not None and not mask_folder.exists():
+        print(f"Error: Mask path not found: {mask_folder}", file=sys.stderr)
+        return 2
+    use_stack_parent_sidecars = (
+        (roi_folder is None and preset.analysis_option == "ROI")
+        or (mask_folder is None and preset.analysis_option == "Mask")
+    )
 
     params = preset.to_analysis_params(
         calibration_name=calibration.name if calibration is not None else "",
@@ -306,12 +334,17 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         analysis_option=preset.analysis_option,
         manual_dark=preset.manual_dark,
         auto_threshold_method=preset.auto_threshold_method or None,
+        override_roi_ilow=bool(args.ilow is not None or preset.auto_threshold_method),
         per_roi=preset.per_roi,
         calibration=calibration,
         registration=registration,
         polar_order_indices=polar_indices,
-        mask_folder=mask_folder,
-        roi_folder=roi_folder,
+        mask_folder=mask_folder if (mask_folder is not None and mask_folder.is_dir()) else None,
+        mask_file=mask_folder if (mask_folder is not None and mask_folder.is_file()) else None,
+        roi_folder=roi_folder if (roi_folder is not None and roi_folder.is_dir()) else None,
+        roi_file=roi_folder if (roi_folder is not None and roi_folder.is_file()) else None,
+        use_stack_parent_sidecars=use_stack_parent_sidecars,
+        enforce_sidecar_match=bool(args.roi_folder or args.mask_folder),
         edge_method="compute" if preset.edge_detection else None,
         canny_low=preset.canny_low,
         canny_high=preset.canny_high,
@@ -344,15 +377,23 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
                 f"({len(rows)} row(s), ILow={eff_params.ilow:.1f}, dark={eff_params.dark:.1f})"
             )
 
-    completed, _cancelled = run_batch_sequence(files, config, on_result=_on_result)
+    try:
+        completed, _cancelled = run_batch_sequence(files, config, on_result=_on_result)
+    except Exception as exc:
+        print(f"Error: Batch analysis failed: {exc}", file=sys.stderr)
+        return 1
 
     if args.summary_csv and summary_headers:
         out_csv = Path(args.summary_csv).expanduser()
-        out_csv.parent.mkdir(parents=True, exist_ok=True)
-        with out_csv.open("w", encoding="utf-8", newline="") as fh:
-            writer = csv.writer(fh)
-            writer.writerow(summary_headers)
-            writer.writerows(summary_rows)
+        try:
+            out_csv.parent.mkdir(parents=True, exist_ok=True)
+            with out_csv.open("w", encoding="utf-8", newline="") as fh:
+                writer = csv.writer(fh)
+                writer.writerow(summary_headers)
+                writer.writerows(summary_rows)
+        except Exception as exc:
+            print(f"Error: Could not write summary CSV '{out_csv}': {exc}", file=sys.stderr)
+            return 1
         if not args.quiet:
             print(f"Saved summary statistics ({len(summary_rows)} rows) to {out_csv}")
 

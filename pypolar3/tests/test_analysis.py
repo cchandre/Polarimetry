@@ -247,6 +247,79 @@ class TestAnalysis(unittest.TestCase):
         self.assertTrue(np.isfinite(float(col_map["MeanS_SHG_contour"])))
         self.assertAlmostEqual(float(col_map["MeanS2_contour"]), 0.6, delta=0.05)
 
+    def test_audit_regressions_roi_map_masking_4polar_a0_and_validation(self) -> None:
+        from pypolar.core.calibration import Calibration
+        from pypolar.core.math_utils import adjust, enlarge_roi
+        from pypolar.core.models import Variable
+
+        # 1. compute_roi_map must zero out pixels below ilow even in non-per-ROI mode
+        field, ds = self._make_harmonic_stack(rho_true_deg=30.0, s2_true=0.5, shape=(12, 12))
+        ds.intensity = np.full((12, 12), 5.0, dtype=float)
+        ds.intensity[2:5, 2:5] = 100.0
+        ds.rois = [
+            {
+                "indx": 1,
+                "label": (4.0, 4.0),
+                "vertices": np.array([[1.0, 9.0, 9.0, 1.0], [1.0, 1.0, 9.0, 9.0]]),
+                "ILow": "50",
+                "select": True,
+            }
+        ]
+        roi_map, mask = compute_roi_map(ds, np.ones((12, 12)), 0.0, False)
+        self.assertEqual(roi_map[0, 3, 3], 1)
+        self.assertEqual(roi_map[0, 7, 7], 0)
+        self.assertFalse(bool(mask[0, 7, 7]))
+
+        # override_roi_ilow=True enforces the global ilow over stored ROI ILow
+        roi_map_ov, _ = compute_roi_map(
+            ds, np.ones((12, 12)), 200.0, False, override_roi_ilow=True
+        )
+        self.assertEqual(int(np.count_nonzero(roi_map_ov)), 0)
+
+        # 2. smooth_contours coerces even / small window_length safely
+        contour = np.column_stack((np.arange(12, dtype=float), np.zeros(12)))
+        smoothed = smooth_contours([contour], min_length=5, window_length=6)
+        self.assertEqual(len(smoothed), 1)
+
+        # 3. Validation errors in compute_fields
+        with self.assertRaisesRegex(ValueError, "Calibration"):
+            compute_fields(field, ds, np.ones((12, 12), dtype=bool), method="1PF", calibration=None)
+        with self.assertRaisesRegex(ValueError, "4-channel"):
+            compute_fields(
+                field[:3],
+                ds,
+                np.ones((12, 12), dtype=bool),
+                method="4POLAR 2D",
+                calibration=Calibration("4POLAR 2D", interactive=False),
+            )
+        with self.assertRaisesRegex(ValueError, "polarization angles"):
+            compute_fields(field[:2], ds, np.ones((12, 12), dtype=bool), method="SHG")
+
+        # 4. Variable.histo guards degenerate bounds, polar3, and nbins < 1
+        import matplotlib.pyplot as plt
+
+        v = Variable(name="Rho", values=np.full((4, 4), 45.0))
+        fig = plt.figure()
+        try:
+            v.histo(np.ones((4, 4), dtype=bool), htype="polar3", vmin=10.0, vmax=10.0, nbins=0, fig=fig)
+            self.assertGreaterEqual(len(fig.axes), 1)
+            self.assertGreaterEqual(len(fig.axes[0].patches), 1)
+        finally:
+            plt.close(fig)
+
+        # 5. adjust() preserves float64 dynamic range on uint16 inputs
+        u16 = np.array([[1000, 60000]], dtype=np.uint16)
+        adj = adjust(u16, 0.5, 0.0, 65535.0)
+        self.assertTrue(np.isfinite(adj).all())
+        self.assertGreater(float(adj[0, 1]), float(adj[0, 0]))
+
+        # 6. enlarge_roi stays bounded on collinear/sharp vertices without corner spikes
+        sq = np.array([[0.0, 10.0, 10.0, 0.0], [0.0, 0.0, 10.0, 10.0]])
+        enlarged_roi = enlarge_roi({"vertices": sq, "label": (5.0, 5.0)}, 2.0)
+        enlarged = np.asarray(enlarged_roi["vertices"], dtype=float)
+        self.assertEqual(enlarged.shape, sq.shape)
+        self.assertLess(float(np.max(np.abs(enlarged))), 20.0)
+
 
 if __name__ == "__main__":
     unittest.main()

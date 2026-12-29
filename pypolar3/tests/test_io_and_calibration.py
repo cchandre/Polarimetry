@@ -680,6 +680,124 @@ class TestIOAndCalibration(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "valid PNG"):
                 load_and_validate_mask_file(bad_png, (8, 10))
 
+    def test_audit_regressions_io_readers_writers_and_calibration(self) -> None:
+        import matplotlib.pyplot as plt
+        import openpyxl
+        from PIL import Image
+        from scipy.io import loadmat
+
+        from pypolar.core.analysis import AnalysisParams
+        from pypolar.core.calibration import Calibration, save_4polar_matrix
+        from pypolar.core.models import DataStack, Stack, Variable
+        from pypolar.core.presets import AnalysisPreset, save_preset
+        from pypolar.io.readers import (
+            load_and_validate_mask_file,
+            resolve_mask_for_stack,
+            resolve_rois_for_stack,
+        )
+        from pypolar.io.writers import (
+            append_stats_excel,
+            save_figure,
+            save_stack_gif,
+            save_stack_mat,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Palette (P) and Grayscale+Alpha (LA) binary PNG masks load cleanly
+            arr = np.zeros((8, 10), dtype=np.uint8)
+            arr[2:6, 3:7] = 255
+            p_png = root / "palette_mask.png"
+            Image.fromarray(arr, mode="L").convert("P").save(p_png)
+            loaded_p = load_and_validate_mask_file(p_png, (8, 10))
+            self.assertEqual(set(np.unique(loaded_p).tolist()), {0.0, 1.0})
+
+            la_png = root / "la_mask.png"
+            Image.fromarray(arr, mode="L").convert("LA").save(la_png)
+            loaded_la = load_and_validate_mask_file(la_png, (8, 10))
+            self.assertEqual(set(np.unique(loaded_la).tolist()), {0.0, 1.0})
+
+            # 2. Case-insensitive sidecar stem/extension matching
+            case_dir = root / "case_dir"
+            case_dir.mkdir()
+            (case_dir / "SampleA.PNG").write_bytes(p_png.read_bytes())
+            (case_dir / "SampleB.PNG").write_bytes(p_png.read_bytes())
+            self.assertIsNotNone(
+                resolve_mask_for_stack(case_dir, "samplea.tif", enforce_match=True)
+            )
+            (case_dir / "SampleA.PYROI").write_bytes(b"roi-placeholder")
+            (case_dir / "SampleB.PYROI").write_bytes(b"roi-placeholder")
+            self.assertIsNotNone(
+                resolve_rois_for_stack(case_dir, "samplea.tif", enforce_match=True)
+            )
+
+            # 3. Dotted stems preserved by save_4polar_matrix and save_preset
+            mat_path = save_4polar_matrix(np.eye(4), root / "calib.v2")
+            self.assertEqual(mat_path.name, "calib.v2.txt")
+            cal_check = Calibration("4POLAR 3D", interactive=False)
+            cal_check.load_4polar_matrix(mat_path, dim=3)
+            assert cal_check.Kmat is not None
+            np.testing.assert_allclose(cal_check.Kmat, np.eye(4))
+
+            preset_path = save_preset(AnalysisPreset(name="p"), root / "preset.v1")
+            self.assertEqual(preset_path.name, "preset.v1.json")
+
+            # 4. save_stack_mat with edge contours aligns non-contour variable lengths to X/Y
+            stack = Stack(root / "cell.tif")
+            stack.nangle, stack.height, stack.width = 4, 4, 4
+            stack.values = np.linspace(100.0, 200.0, 4 * 4 * 4).reshape(4, 4, 4)
+            stack.intensity = stack.values.sum(axis=0)
+            ds = DataStack(stack)
+            ds.method = "SHG"
+            rho_vals = np.full((4, 4), np.nan)
+            rho_vals[1:3, 1:3] = 45.0
+            s2_vals = np.full((4, 4), 0.5)  # finite everywhere, unlike Rho
+            ds.vars = [
+                Variable(name="Rho", values=rho_vals),
+                Variable(name="S2", values=s2_vals),
+            ]
+            ds.xmap, ds.ymap = np.meshgrid(np.arange(4), np.arange(4))
+            ds.intmap = ds.intensity.copy()
+            ds.xct = np.full((4, 4), np.nan)
+            ds.yct = np.full((4, 4), np.nan)
+            mat_out = save_stack_mat(
+                ds, np.ones((1, 4, 4), dtype=np.int32), "SHG", has_edge_contours=True
+            )
+            loaded_mat = loadmat(str(mat_out))
+            self.assertEqual(loaded_mat["X"].size, loaded_mat["S2"].size)
+            self.assertEqual(loaded_mat["X"].size, 4)
+
+            # 5. append_stats_excel creates a new sheet when column headers change
+            xlsx = root / "stats.xlsx"
+            append_stats_excel(
+                xlsx, "run", ds, np.ones((1, 4, 4), dtype=np.int32), AnalysisParams(method="SHG")
+            )
+            ds_1pf = DataStack(stack)
+            ds_1pf.method = "1PF"
+            ds_1pf.intmap = ds_1pf.intensity.copy()
+            ds_1pf.vars = [
+                Variable(name="Rho", values=rho_vals),
+                Variable(name="Psi", values=np.full((4, 4), 90.0)),
+            ]
+            append_stats_excel(
+                xlsx, "run", ds_1pf, np.ones((1, 4, 4), dtype=np.int32), AnalysisParams(method="1PF")
+            )
+            wb = openpyxl.load_workbook(xlsx)
+            self.assertEqual(len(wb.sheetnames), 2)
+
+            # 6. save_figure rejects unsupported extensions and save_stack_gif normalizes non-zero min
+            fig, _ax = plt.subplots()
+            try:
+                with self.assertRaises(ValueError):
+                    save_figure(fig, root / "bad", ".bmp")
+            finally:
+                plt.close(fig)
+
+            gif_out = save_stack_gif(stack, contrast=1.0)
+            self.assertTrue(gif_out.exists())
+            self.assertGreater(gif_out.stat().st_size, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

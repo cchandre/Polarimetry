@@ -38,15 +38,22 @@ def resolve_colormap(cmap_spec: Any) -> Any:
 
 def roi_imagej_to_pypolar(roi: Any, indx: int) -> Dict[str, Any]:
     """Convert an ImageJ ROI object (from ``roifile``) to a PyPOLAR ROI dict."""
-    coords = roi.coordinates()
-    vertices = np.asarray([coords.T[0], coords.T[1]])
-    label = (coords[0, 0], coords[0, 1])
+    raw_coords = roi.coordinates()
+    if raw_coords is None:
+        raise ValueError(f"ImageJ ROI '{getattr(roi, 'name', '')}' has no coordinates.")
+    coords = np.asarray(raw_coords, dtype=float)
+    if coords.ndim != 2 or coords.shape[0] == 0 or coords.shape[1] < 2:
+        raise ValueError(
+            f"ImageJ ROI '{getattr(roi, 'name', '')}' has invalid coordinates shape {coords.shape}."
+        )
+    vertices = np.asarray([coords[:, 0], coords[:, 1]])
+    label = (float(coords[0, 0]), float(coords[0, 1]))
     return {
         "indx": indx,
         "label": label,
         "vertices": vertices,
         "ILow": 0,
-        "label 1": roi.name,
+        "label 1": getattr(roi, "name", "") or "",
         "label 2": "",
         "label 3": "",
         "select": True,
@@ -349,10 +356,14 @@ class Variable:
             if fig is not None
             else plt.subplot(111, projection=proj)
         )
-        vmax_plot = 90.0 if htype == "polar3" else vmax
-        bins = np.linspace(vmin, vmax_plot, nbins + 1)
+        nbins = max(1, int(nbins))
+        vmin_plot = 0.0 if htype == "polar3" else float(vmin)
+        vmax_plot = 90.0 if htype == "polar3" else float(vmax)
+        if vmax_plot <= vmin_plot:
+            vmax_plot = vmin_plot + 1.0
+        bins = np.linspace(vmin_plot, vmax_plot, nbins + 1)
         distribution, bin_edges = np.histogram(
-            data_vals, bins=bins, range=(vmin, vmax_plot)
+            data_vals, bins=bins, range=(vmin_plot, vmax_plot)
         )
         bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
         plot_centers = np.deg2rad(bin_centers) if is_polar else bin_centers

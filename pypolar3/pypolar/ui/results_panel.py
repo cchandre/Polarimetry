@@ -425,6 +425,11 @@ class UndockedFigureWindow(QMainWindow):
         except Exception:
             pass
         self.closed.emit(self)
+        if not self.was_redocked:
+            try:
+                self.figure.clear()
+            except Exception:
+                pass
         super().closeEvent(event)
 
 
@@ -752,6 +757,10 @@ class DockedFiguresWidget(QWidget):
             self._figures.remove(fig)
         if self._on_figure_removed is not None:
             self._on_figure_removed(fig)
+        try:
+            fig.clear()
+        except Exception:
+            pass
         card.setParent(None)
         card.deleteLater()
         self._relayout()
@@ -762,6 +771,10 @@ class DockedFiguresWidget(QWidget):
         for fig in list(self._figures):
             if self._on_figure_removed is not None:
                 self._on_figure_removed(fig)
+            try:
+                fig.clear()
+            except Exception:
+                pass
         for win in list(self._standalone_windows):
             try:
                 if self._on_figure_removed is not None:

@@ -105,11 +105,16 @@ def save_registration(registration: Dict[str, Any], file: Path) -> None:
 def save_figure(fig: Any, file: Path, extension: str) -> None:
     """Save a Matplotlib figure as an image/PDF or a ``.pyfig`` pickle."""
     file = Path(file)
-    if extension in (".pdf", ".png", ".jpeg", ".tif"):
+    ext = extension.strip().lower()
+    if ext and not ext.startswith("."):
+        ext = f".{ext}"
+    if ext in (".pdf", ".png", ".jpeg", ".jpg", ".tif", ".tiff", ".svg"):
         fig.savefig(file, bbox_inches="tight")
-    elif extension == ".pyfig":
+    elif ext == ".pyfig":
         with file.open("wb") as fh:
             pickle.dump(fig, fh)
+    else:
+        raise ValueError(f"Unsupported figure export extension: {extension!r}")
 
 
 def save_imagej_composite_tif(
@@ -157,11 +162,15 @@ def save_stack_csv(
         f"date: {date.today().strftime('%B %d %Y')}"
     )
 
-    std_filter = mask & np.isfinite(datastack.vars[0].values)
+    std_filter = (
+        mask & np.isfinite(datastack.vars[0].values)
+        if datastack.vars
+        else mask
+    )
     list_vars: List[str] = ["X", "Y"]
     data_vars: List[List[Any]] = [
-        format_excel_results(datastack.xmap[std_filter].astype(np.uint16)),
-        format_excel_results(datastack.ymap[std_filter].astype(np.int16)),
+        format_excel_results(datastack.xmap[std_filter].astype(np.uint32)),
+        format_excel_results(datastack.ymap[std_filter].astype(np.uint32)),
     ]
 
     ct_filter: Optional[np.ndarray] = None
@@ -172,8 +181,8 @@ def save_stack_csv(
         if rho_ct is not None:
             ct_filter = mask & np.isfinite(rho_ct.values)
             data_ct_vars = [
-                format_excel_results(datastack.xct[ct_filter].astype(np.uint16)),
-                format_excel_results(datastack.yct[ct_filter].astype(np.int16)),
+                format_excel_results(datastack.xct[ct_filter].astype(np.uint32)),
+                format_excel_results(datastack.yct[ct_filter].astype(np.uint32)),
             ]
 
     for var in datastack.vars:
@@ -245,9 +254,7 @@ def save_stack_mat(
             if ct_filter is not None:
                 payload[var.name] = var.values[ct_filter].astype(np.float32)
         else:
-            payload[var.name] = var.values[
-                std_filter & np.isfinite(var.values)
-            ].astype(np.float32)
+            payload[var.name] = var.values[std_filter].astype(np.float32)
 
     suffix = f"_ROI{roi['indx']}" if roi else ""
     out_file = datastack.file.with_name(f"{datastack.stem}{suffix}.mat")
@@ -279,26 +286,37 @@ def append_stats_excel(
 
     file = Path(file)
     safe_title = _sanitize_excel_sheet_title(title)
+    expected_header = [
+        "File",
+        "ROI",
+        "label 1",
+        "label 2",
+        "label 3",
+        "MeanRho",
+        "StdRho",
+        "MeanDeltaRho",
+    ] + compute_statistics_row(datastack, roi_map, params)[1]
     if file.exists():
         workbook = openpyxl.load_workbook(file)
         worksheet = workbook.active
-        worksheet.title = safe_title
+        existing_header = [cell.value for cell in worksheet[1]] if worksheet.max_row >= 1 else []
+        if existing_header and existing_header != expected_header:
+            new_title = _sanitize_excel_sheet_title(f"{safe_title}_{params.method}")
+            suffix_idx = 2
+            while new_title in workbook.sheetnames:
+                new_title = _sanitize_excel_sheet_title(f"{safe_title}_{suffix_idx}")
+                suffix_idx += 1
+            worksheet = workbook.create_sheet(title=new_title)
+            worksheet.append(expected_header)
+        else:
+            worksheet.title = safe_title
+            if not existing_header:
+                worksheet.append(expected_header)
     else:
         workbook = openpyxl.Workbook()
         worksheet = workbook.active
         worksheet.title = safe_title
-        header = [
-            "File",
-            "ROI",
-            "label 1",
-            "label 2",
-            "label 3",
-            "MeanRho",
-            "StdRho",
-            "MeanDeltaRho",
-        ]
-        header += compute_statistics_row(datastack, roi_map, params)[1]
-        worksheet.append(header)
+        worksheet.append(expected_header)
 
     if per_roi:
         for roi in datastack.rois:
@@ -326,10 +344,14 @@ def save_stack_gif(
     xylim: Optional[Tuple[int, int, int, int]] = None,
 ) -> Path:
     """Export the raw stack frames as an animated ``.gif`` movie."""
+    out_file = stack.file.with_suffix(".gif")
+    if stack.nangle <= 0 or stack.values.size == 0:
+        return out_file
+
     images: List[Image.Image] = []
     vmin = float(np.amin(stack.values))
     vmax = float(np.amax(stack.values))
-    denom = vmax if vmax != 0 else 1.0
+    span = vmax - vmin
 
     for idx in range(stack.nangle):
         frame = stack.values[idx]
@@ -341,10 +363,12 @@ def save_stack_gif(
                 xylim[0], xylim[1], xylim[2], xylim[3], im.shape[1], im.shape[0]
             )
             im = im[y0:y1, x0:x1]
-        im_u8 = np.clip(255.0 * im / denom, 0, 255).astype(np.uint8)
+        if span > 0:
+            im_u8 = np.clip(255.0 * (im - vmin) / span, 0, 255).astype(np.uint8)
+        else:
+            im_u8 = np.zeros_like(im, dtype=np.uint8)
         images.append(Image.fromarray(im_u8, mode="L"))
 
-    out_file = stack.file.with_suffix(".gif")
     if images:
         images[0].save(
             out_file,

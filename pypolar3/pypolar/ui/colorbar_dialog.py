@@ -60,6 +60,25 @@ def _default_axis_text_color() -> str:
     return "black" if get_palette().mode == "light" else "white"
 
 
+def _contrasting_preview_bg(axis_color: str) -> str:
+    """Return ``figure_bg`` when it contrasts with ``axis_color``, else the opposite theme's bg."""
+    from matplotlib.colors import to_rgb
+    from pypolar.theme import DARK_PALETTE, LIGHT_PALETTE
+
+    p = get_palette()
+    bg = p.figure_bg
+    try:
+        tr, tg, tb = to_rgb(axis_color)
+        br, bg_g, bb = to_rgb(bg)
+        lum_text = 0.299 * tr + 0.587 * tg + 0.114 * tb
+        lum_bg = 0.299 * br + 0.587 * bg_g + 0.114 * bb
+        if abs(lum_text - lum_bg) < 0.25:
+            return DARK_PALETTE.figure_bg if lum_text >= 0.5 else LIGHT_PALETTE.figure_bg
+    except ValueError:
+        pass
+    return bg
+
+
 def _save_dialog_filter(extension: str) -> str:
     ext = extension.lower()
     mapping = {
@@ -746,9 +765,9 @@ class ColorbarDialog(QDialog):
         self._last_theme_default_color = new_default
 
         self.refresh_preview()
-        bg = get_palette().figure_bg
         for win in list(self._open_windows):
             try:
+                bg = _contrasting_preview_bg(win.spec.color)
                 win.figure.set_facecolor(bg)
                 win.figure.patch.set_facecolor(bg)
                 for ax in win.figure.axes:
@@ -761,7 +780,9 @@ class ColorbarDialog(QDialog):
         """Build the colorbar figure and display it in a new figure window."""
         try:
             spec = self.current_spec()
-            fig = build_colorbar_figure(spec, preview_bg=get_palette().figure_bg)
+            fig = build_colorbar_figure(
+                spec, preview_bg=_contrasting_preview_bg(spec.color)
+            )
         except Exception as exc:
             QMessageBox.warning(
                 self,

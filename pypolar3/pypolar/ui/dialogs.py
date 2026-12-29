@@ -540,6 +540,9 @@ class CalibrationWorker(QThread):
             )
 
             for stack_path, stack_type in valid_stacks:
+                if self._cancelled:
+                    self.failed.emit("Calibration cancelled by user.")
+                    return
                 stack = load_tiff_stack(stack_path, default_dark=params.dark)
                 stack.intensity = stack.get_intensity(
                     dark=params.dark, bin_size=(params.bin_width, params.bin_height)
@@ -740,8 +743,18 @@ class CalibrationDialog(QDialog):
             target_edit.setText(selected)
             self.app.last_opened_dir = Path(selected)
 
+    def _worker_is_running(self) -> bool:
+        if self._worker is None:
+            return False
+        try:
+            return bool(self._worker.isRunning())
+        except RuntimeError:
+            self._worker = None
+            return False
+
     def _on_start_or_cancel(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
+        if self._worker_is_running():
+            assert self._worker is not None
             self._worker.cancel()
             self.status_label.setText("Cancelling...")
             return
@@ -768,12 +781,21 @@ class CalibrationDialog(QDialog):
         self.btn_start.setIcon(self._cancel_icon)
         self.btn_load.setEnabled(False)
 
-        self._worker = CalibrationWorker(disk_dir, stack_dir, base_params, self)
-        self._worker.progress.connect(self._on_progress)
-        self._worker.finished_ok.connect(self._on_finished)
-        self._worker.failed.connect(self._on_failed)
-        self._worker.finished.connect(self._worker.deleteLater)
-        self._worker.start()
+        worker = CalibrationWorker(disk_dir, stack_dir, base_params, self)
+        self._worker = worker
+        worker.progress.connect(self._on_progress)
+        worker.finished_ok.connect(self._on_finished)
+        worker.failed.connect(self._on_failed)
+        worker.finished.connect(lambda w=worker: self._on_worker_cleanup(w))
+        worker.start()
+
+    def _on_worker_cleanup(self, worker: CalibrationWorker) -> None:
+        if self._worker is worker:
+            self._worker = None
+        try:
+            worker.deleteLater()
+        except RuntimeError:
+            pass
 
     def _on_progress(self, current: int, total: int, message: str) -> None:
         self.progress_bar.setRange(0, max(1, total))
@@ -783,6 +805,7 @@ class CalibrationDialog(QDialog):
     def _on_finished(
         self, csv_path: Path, rows: List[List[Any]], header: List[str]
     ) -> None:
+        self._worker = None
         self.btn_start.setText("Start")
         self.btn_start.setIcon(self._play_icon)
         self.btn_load.setEnabled(True)
@@ -791,6 +814,7 @@ class CalibrationDialog(QDialog):
         self._enable_results_controls()
 
     def _on_failed(self, error_msg: str) -> None:
+        self._worker = None
         self.btn_start.setText("Start")
         self.btn_start.setIcon(self._play_icon)
         self.btn_load.setEnabled(True)
@@ -858,9 +882,12 @@ class CalibrationDialog(QDialog):
         plot_calibration_results(disks, show_detailed=not show_all)
 
     def closeEvent(self, event: Any) -> None:
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.cancel()
-            self._worker.wait(2000)
+        if self._worker_is_running():
+            worker = self._worker
+            assert worker is not None
+            worker.cancel()
+            worker.wait()
+        self._worker = None
         super().closeEvent(event)
 
 
@@ -1288,9 +1315,12 @@ class CalibrationMatrixDialog(QDialog):
             )
 
     def _update_diagnostics(self, matrix: Optional[np.ndarray]) -> None:
+        danger_color = get_palette().danger_text
         if matrix is None:
             self._condition_number = float("nan")
-            self.diag_label.setStyleSheet("color: #E3786C; font-weight: 600;")
+            self.diag_label.setStyleSheet(
+                f"color: {danger_color}; font-weight: 600;"
+            )
             self.diag_label.setText(
                 "Condition number \u03BA(K): invalid cell entry \u2014 enter finite numbers."
             )
@@ -1301,7 +1331,9 @@ class CalibrationMatrixDialog(QDialog):
             cond = float("inf")
         self._condition_number = cond
         if not np.isfinite(cond) or cond > 1e12:
-            self.diag_label.setStyleSheet("color: #E3786C; font-weight: 600;")
+            self.diag_label.setStyleSheet(
+                f"color: {danger_color}; font-weight: 600;"
+            )
             self.diag_label.setText(
                 "Condition number \u03BA(K) = \u221E  \u2014  singular matrix (cannot invert reliably)."
             )

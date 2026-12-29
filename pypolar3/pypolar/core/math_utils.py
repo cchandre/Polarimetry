@@ -38,15 +38,16 @@ def adjust(
     sharpen:
         Whether to apply Gaussian unsharp masking prior to gamma adjustment.
     """
+    field_f = np.asarray(field, dtype=np.float64)
     if sharpen:
         import cv2
 
         amount = 0.8
-        blurred = cv2.GaussianBlur(field, (5, 5), sigmaX=1)
-        sharpened = cv2.addWeighted(field, 1 + amount, blurred, -amount, 0)
+        blurred = cv2.GaussianBlur(field_f, (5, 5), sigmaX=1)
+        sharpened = cv2.addWeighted(field_f, 1 + amount, blurred, -amount, 0)
         sharpened = np.maximum(sharpened, vmin)
     else:
-        sharpened = field.copy()
+        sharpened = field_f.copy()
 
     scale = vmax - vmin if vmax != vmin else 1.0
     normalized = np.clip((sharpened - vmin) / scale, 0.0, 1.0)
@@ -319,7 +320,8 @@ def enlarge_roi(roi: Dict[str, Any], pixels: float) -> Dict[str, Any]:
         b_norm = float(np.linalg.norm(bisector))
         if b_norm > 1e-6:
             bisector /= b_norm
-            cos_half = max(0.35, float(np.dot(bisector, n2)))
+            ref_n = n2 if valid[i] else n1
+            cos_half = max(0.35, float(np.dot(bisector, ref_n)))
             offset = (delta / cos_half) * bisector
         else:
             radial = pts[i] - center

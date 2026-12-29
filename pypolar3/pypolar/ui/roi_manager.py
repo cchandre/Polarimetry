@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import numpy as np
 from PySide6.QtCore import QEvent, QModelIndex, QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -422,19 +423,55 @@ class ROIManager(QDialog):
         return [roi for roi in self._rois if roi.get("select", True)]
 
     def _action_specify(self) -> None:
-        dlg = SpecifyROIDialog(
-            self._image_size[0], self._image_size[1], parent=self
-        )
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        self._record_undo()
-        verts, label_pos, angle = dlg.build_roi_geometry()
         indx = self._rois[-1]["indx"] + 1 if self._rois else 1
         ilow_val = (
             self._default_ilow_provider()
             if self._default_ilow_provider is not None
             else "0"
         )
+        preview_roi: Dict[str, Any] = {
+            "indx": indx,
+            "label": (0.0, 0.0),
+            "vertices": np.zeros((2, 4), dtype=float),
+            "angle": 0.0,
+            "shape": "Rectangle",
+            "ILow": ilow_val,
+            "label 1": "",
+            "label 2": "",
+            "label 3": "",
+            "select": True,
+        }
+
+        def _on_preview(
+            geom: Optional[Tuple[np.ndarray, Tuple[float, float], float, str]]
+        ) -> None:
+            if geom is None:
+                if preview_roi in self._rois:
+                    self._rois.remove(preview_roi)
+            else:
+                verts, label_pos, angle, shape = geom
+                preview_roi["vertices"] = verts
+                preview_roi["label"] = label_pos
+                preview_roi["angle"] = angle
+                preview_roi["shape"] = shape
+                if preview_roi not in self._rois:
+                    self._rois.append(preview_roi)
+            self.rois_changed.emit()
+
+        dlg = SpecifyROIDialog(
+            self._image_size[0],
+            self._image_size[1],
+            on_preview=_on_preview,
+            parent=self,
+        )
+        res = dlg.exec()
+        if preview_roi in self._rois:
+            self._rois.remove(preview_roi)
+        if res != QDialog.DialogCode.Accepted:
+            self.rois_changed.emit()
+            return
+        self._record_undo()
+        verts, label_pos, angle = dlg.build_roi_geometry()
         new_roi = {
             "indx": indx,
             "label": label_pos,

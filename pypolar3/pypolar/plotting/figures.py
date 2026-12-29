@@ -1231,14 +1231,18 @@ def update_histogram_bins_on_figures(
     figures: Optional[Sequence[Any]] = None,
 ) -> None:
     """Re-bin all open histogram figures (floating or docked) belonging to ``datastack``."""
+    from matplotlib import _pylab_helpers
+
     fig_list = (
         list(figures)
         if figures is not None
-        else [plt.figure(num) for num in plt.get_fignums()]
+        else [mgr.canvas.figure for mgr in _pylab_helpers.Gcf.get_all_fig_managers()]
     )
     for fig in fig_list:
         title = _get_fig_title(fig)
         if getattr(fig, "type", None) != "Histogram" or datastack.stem not in title:
+            continue
+        if not getattr(fig, "axes", None):
             continue
         var = datastack.get_var(getattr(fig, "var", ""))
         if var is None:

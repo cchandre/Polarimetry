@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple
@@ -30,9 +31,10 @@ def _to_bool(val: Any, default: bool) -> bool:
 
 def _to_float(val: Any, default: float) -> float:
     try:
-        return float(val)
+        parsed = float(val)
     except (TypeError, ValueError):
         return default
+    return parsed if math.isfinite(parsed) else default
 
 
 def _to_int(
@@ -43,8 +45,11 @@ def _to_int(
     max_val: Optional[int] = None,
 ) -> int:
     try:
-        parsed = int(val)
-    except (TypeError, ValueError):
+        fval = float(val)
+        if not math.isfinite(fval):
+            return default
+        parsed = int(fval)
+    except (TypeError, ValueError, OverflowError):
         return default
     if min_val is not None:
         parsed = max(min_val, parsed)
@@ -246,7 +251,7 @@ def save_preset(preset: AnalysisPreset, file: Path) -> Path:
     """Write ``preset`` to a formatted ``.json`` file."""
     out_path = Path(file)
     if out_path.suffix.lower() != ".json":
-        out_path = out_path.with_suffix(".json")
+        out_path = out_path.with_name(out_path.name + ".json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(
         json.dumps(preset.to_dict(), indent=2, sort_keys=False) + "\n",

@@ -1929,6 +1929,30 @@ class TestTheme(unittest.TestCase):
                 )
                 QToolTip.hideText()
 
+            # Tooltip width never exceeds half the main window width (wraps cleanly)
+            for win_w in (1000, 640):
+                win.resize(win_w, 600)
+                app.processEvents()
+                max_tip_w = win.width() // 2
+                for target_w, tip_text in (
+                    (win.canny_high_spin, win.canny_high_spin.toolTip()),
+                    (win.add_roi_button, win.add_roi_button.toolTip()),
+                ):
+                    QToolTip.showText(_QPoint(40, 40), tip_text, target_w)
+                    app.processEvents()
+                    tip = next(
+                        (
+                            tw
+                            for tw in app.topLevelWidgets()
+                            if tw.objectName() == "qtooltip_label" and tw.isVisible()
+                        ),
+                        None,
+                    )
+                    self.assertIsNotNone(tip)
+                    assert tip is not None
+                    self.assertLessEqual(tip.width(), max_tip_w)
+                    QToolTip.hideText()
+
             # Modify a parameter before undocking to verify live state persists
             win.canny_low_spin.setValue(77)
 
@@ -2038,6 +2062,214 @@ class TestTheme(unittest.TestCase):
             finally:
                 dlg.close()
                 plt.close(fig)
+        finally:
+            win.close()
+
+    def test_audit_regressions_ui_edge_close_4polar_guard_colorbar_and_cli(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import matplotlib.pyplot as plt
+        from PySide6.QtWidgets import QApplication
+
+        from pypolar import cli as pypolar_cli
+        from pypolar.theme import DARK_PALETTE, LIGHT_PALETTE
+        from pypolar.ui.app import Polarimetry
+        from pypolar.ui.colorbar_dialog import _contrasting_preview_bg
+
+        # 1. CLI validation rejects non-finite ilow, mutually exclusive roi/mask folders, and missing dirs
+        self.assertEqual(
+            pypolar_cli.run_cli(["--batch", "/tmp/missing.tif", "--ilow", "nan"]), 2
+        )
+        self.assertEqual(
+            pypolar_cli.run_cli(
+                [
+                    "--batch",
+                    "/tmp/missing.tif",
+                    "--roi-folder",
+                    "/tmp",
+                    "--mask-folder",
+                    "/tmp",
+                ]
+            ),
+            2,
+        )
+
+        app = QApplication.instance() or QApplication([])
+        win = Polarimetry()
+        try:
+            # 2. Closing an undocked Edge Detection window directly cleans up without crash
+            win._insert_edge_detection_tab()
+            win.edge_method = "compute"
+            undocked = win.undock_edge_detection()
+            self.assertIsNotNone(undocked)
+            assert undocked is not None
+            undocked.close()
+            app.processEvents()
+            self.assertIsNone(win._edge_undocked_window)
+            self.assertIsNone(win._edge_tab_widget)
+            self.assertFalse(hasattr(win, "canny_high_spin"))
+
+            # 3. Variable table helpers guard out-of-range indices safely
+            self.assertEqual(win._clamp_variable_bounds(99), (0.0, 1.0))
+            self.assertEqual(win.get_variable(99), (False, 0.0, 1.0))
+
+            # 4. _require_4polar_registration returns True if prompt populates registration
+            win.method_combo.blockSignals(True)
+            win.method_combo.setCurrentText("4POLAR 2D")
+            win.method_combo.blockSignals(False)
+            win.registration = {}
+            with patch.object(win, "open_4polar_registration_prompt"):
+                self.assertFalse(win._require_4polar_registration("need reg"))
+
+            def _populate_reg(*_a, **_kw):
+                win.registration = {"radius": 16}
+
+            with patch.object(
+                win, "open_4polar_registration_prompt", side_effect=_populate_reg
+            ):
+                self.assertTrue(win._require_4polar_registration("need reg"))
+
+            # 5. _all_output_figures does not mutate plt.gcf()
+            f1 = plt.figure()
+            f2 = plt.figure()
+            try:
+                plt.figure(f1.number)
+                self.assertIs(plt.gcf(), f1)
+                _ = win._all_output_figures()
+                self.assertIs(plt.gcf(), f1)
+            finally:
+                plt.close(f1)
+                plt.close(f2)
+
+            # 6. Colorbar preview background contrasts with axis color in both themes
+            self.assertEqual(_contrasting_preview_bg("white"), DARK_PALETTE.figure_bg)
+            self.assertEqual(_contrasting_preview_bg("black"), LIGHT_PALETTE.figure_bg)
+        finally:
+            win.close()
+
+    def test_specify_roi_preview_checkbox_and_context_menu_entry(self) -> None:
+        import os
+        from pathlib import Path
+        from unittest.mock import patch
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import numpy as np
+        from PySide6.QtWidgets import QApplication, QDialog, QMenu
+
+        from pypolar.core.math_utils import make_rectangle_vertices
+        from pypolar.core.models import Stack
+        from pypolar.ui.app import Polarimetry
+        from pypolar.ui.roi_dialogs import SpecifyROIDialog
+
+        app = QApplication.instance() or QApplication([])
+
+        # 1. SpecifyROIDialog create mode has Preview checked, emits live geometry, and clears on uncheck/reject
+        previews: list[object] = []
+        dlg_create = SpecifyROIDialog(
+            100, 80, on_preview=lambda g: previews.append(g)
+        )
+        try:
+            self.assertTrue(hasattr(dlg_create, "preview_check"))
+            self.assertEqual(dlg_create.preview_check.text(), "Preview")
+            self.assertTrue(dlg_create.preview_check.isChecked())
+            self.assertGreaterEqual(len(previews), 1)
+            self.assertIsNotNone(previews[-1])
+
+            dlg_create.width_spin.setValue(30.0)
+            self.assertIsNotNone(previews[-1])
+
+            dlg_create.preview_check.setChecked(False)
+            self.assertIsNone(previews[-1])
+
+            dlg_create.preview_check.setChecked(True)
+            self.assertIsNotNone(previews[-1])
+            dlg_create.reject()
+            self.assertIsNone(previews[-1])
+        finally:
+            dlg_create.close()
+
+        # 2. SpecifyROIDialog edit mode pre-populates from target_roi, live-previews, and restores on cancel
+        orig_verts = make_rectangle_vertices((20.0, 30.0), (50.0, 50.0))
+        target_roi = {
+            "indx": 1,
+            "label": (20.0, 30.0),
+            "vertices": orig_verts.copy(),
+            "shape": "Rectangle",
+            "angle": 0.0,
+            "ILow": "0",
+            "select": True,
+        }
+        dlg_edit = SpecifyROIDialog(100, 80, target_roi=target_roi)
+        try:
+            self.assertAlmostEqual(dlg_edit.width_spin.value(), 30.0, places=1)
+            self.assertAlmostEqual(dlg_edit.height_spin.value(), 20.0, places=1)
+            self.assertAlmostEqual(dlg_edit.x_spin.value(), 35.0, places=1)
+            self.assertAlmostEqual(dlg_edit.y_spin.value(), 40.0, places=1)
+            self.assertFalse(dlg_edit.oval_check.isChecked())
+
+            # Changing width updates target_roi live while Preview is checked
+            dlg_edit.width_spin.setValue(44.0)
+            self.assertAlmostEqual(
+                float(np.ptp(target_roi["vertices"][0])), 44.0, places=1
+            )
+
+            # Unchecking Preview restores original vertices
+            dlg_edit.preview_check.setChecked(False)
+            np.testing.assert_allclose(target_roi["vertices"], orig_verts, atol=1e-6)
+
+            # Re-enabling Preview applies edit again; Cancel restores original
+            dlg_edit.preview_check.setChecked(True)
+            self.assertAlmostEqual(
+                float(np.ptp(target_roi["vertices"][0])), 44.0, places=1
+            )
+            dlg_edit.reject()
+            np.testing.assert_allclose(target_roi["vertices"], orig_verts, atol=1e-6)
+        finally:
+            dlg_edit.close()
+
+        # 3. Right-click "ROI # Options" menu contains "Specify..." and reshapes that ROI
+        win = Polarimetry()
+        try:
+            stack = Stack(Path("/tmp/specify_roi_ctx_test.tif"))
+            stack.nangle, stack.height, stack.width = 4, 80, 100
+            stack.values = np.full((4, 80, 100), 100.0, dtype=float)
+            stack.intensity = stack.get_intensity(dark=0.0)
+            win.stack = stack
+            win.datastack = win.define_datastack(stack)
+            win.datastack.rois = [target_roi]
+
+            captured_actions: list[tuple[str, object]] = []
+
+            class _FakeMenu(QMenu):
+                def exec(self, *_a, **_kw):  # type: ignore[override]
+                    for act in self.actions():
+                        if act.text():
+                            captured_actions.append((act.text(), act))
+                    return None
+
+            with patch("pypolar.ui.app.QMenu", _FakeMenu):
+                win._show_roi_context_menu(35.0, 40.0)
+
+            action_texts = [t for t, _ in captured_actions]
+            self.assertIn("ROI #1 Options", action_texts)
+            self.assertIn("Specify...", action_texts)
+
+            # Triggering roi_specify_callback(roi) updates target_roi in place on accept
+            def _accept_with_new_size(dlg_self):
+                dlg_self.width_spin.setValue(40.0)
+                dlg_self.oval_check.setChecked(True)
+                dlg_self.accept()
+                return QDialog.DialogCode.Accepted
+
+            with patch.object(SpecifyROIDialog, "exec", _accept_with_new_size):
+                win.roi_specify_callback(target_roi)
+            self.assertEqual(target_roi["shape"], "Ellipse")
+            self.assertAlmostEqual(
+                float(np.ptp(target_roi["vertices"][0])), 40.0, places=1
+            )
+            self.assertEqual(len(win.datastack.rois), 1)
         finally:
             win.close()
 
