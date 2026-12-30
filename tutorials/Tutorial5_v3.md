@@ -16,8 +16,8 @@ This tutorial walks through interactive figure exploration, live **Preferences f
 | `00:31` | **2. Navigation Toolbar, Sync Zoom / Pan & HUD** | Point to the orange navigation toolbar, zoom and pan synchronously across **Rho Sticks** & **Psi Sticks**, and hover pixels and histogram columns for live HUD readouts |
 | `00:51` | **3. Live Preferences & Calibrated Scale Bars** | Undock **Rho Sticks** & **Psi Histogram** beside **Options** to toggle Axes, Colorbars, Colorblind colormaps, Scale Bar length (`2 µm`), Stick spacing, and Histogram bins live |
 | `01:13` | **4. Crop Manager (Live Crop, Create ROI & Reset)** | Open **Crop Manager** from the left sidebar, apply exact `xlim`/`ylim` (`400–470`, `355–425`), click **Create ROI**, and click **Reset** |
-| `01:34` | **4b. Inspect Crop ROI & Crop Manager Resize** | Confirm rectangular `ROI 3` on **Intensity**, then undock **Rho Sticks** & **Psi Sticks**, resize the reference figure, and click **Resize** to match both window dimensions |
-| `01:52` | **5. Built-In Colorbar Generator** | Open **Options → Tools → Colorbars**, switch `horizontal → vertical → polar180`, toggle colorblind palettes, set `top` labels, `5` ticks, `.pdf`, `300 DPI`, display standalone window, and export |
+| `01:35` | **4b. Inspect Crop ROI & Crop Manager Resize** | Confirm rectangular `ROI 3` on **Intensity**, then undock **Rho Sticks** & **Psi Sticks**, resize the reference figure, and click **Resize** to match both window dimensions |
+| `01:53` | **5. Built-In Colorbar Generator** | Open **Options → Tools → Colorbars**, switch `horizontal → vertical → polar180`, toggle colorblind palettes, set `top` labels, `5` ticks, `.pdf`, `300 DPI`, display standalone window, and export |
 | `02:17` | Outro | Summary and links |
 
 ---
@@ -50,7 +50,7 @@ All controls inside **Options → Preferences for Figures** apply **interactivel
 
 ---
 
-### 4. Synchronized Cropping, ROI Creation & Window Resizing with Crop Manager (`01:13` – `01:52`)
+### 4. Synchronized Cropping, ROI Creation & Window Resizing with Crop Manager (`01:13` – `01:53`)
 1. **Open Crop Manager:** Click **Crop Manager** in the left sidebar under **Figures** (always accessible without leaving the **Figures** tab).
 2. **Live Numeric Cropping:** Enter or step **`xlim`** (`400`–`470`) and **`ylim`** (`355`–`425`). In v3.0.0, all **Composite**, **Sticks**, and **Intensity** figures for the active stack update **live** (check **Apply to all figures** to include figures from other stacks too), and calibrated scale bars adapt automatically to the cropped field of view.
 3. **Create ROI from Crop:** Click **Create ROI** to convert the exact crop rectangle (`x = [400, 470]`, `y = [355, 425]`) into a new rectangular ROI (`ROI 3`) on the stack—immediately visible when switching back to **Intensity** or **Thresholding / Mask**.
@@ -59,7 +59,7 @@ All controls inside **Options → Preferences for Figures** apply **interactivel
 
 ---
 
-### 5. Built-In Native Colorbar Generator (`01:52` – `02:17`)
+### 5. Built-In Native Colorbar Generator (`01:53` – `02:17`)
 In v3.0.0, colorbar customization is built directly into PyPOLAR—no browser or external Google Colab notebook is required:
 
 1. Switch to **Options** and click **Colorbars** under **Tools** to launch the **PyPOLAR Colorbar Generator**.
