@@ -13,8 +13,18 @@ permissions:
 
 jobs:
   build-macos:
-    name: Build macOS (.dmg)
-    runs-on: macos-latest
+    name: Build macOS (${{ matrix.arch }} .dmg)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: Silicon
+            runner: macos-latest
+            artifact_suffix: silicon
+          - arch: Intel
+            runner: macos-15-intel
+            artifact_suffix: intel
+    runs-on: ${{ matrix.runner }}
     defaults:
       run:
         working-directory: pypolar3
@@ -40,7 +50,7 @@ jobs:
       - name: Upload macOS DMG artifact
         uses: actions/upload-artifact@v6
         with:
-          name: installer-macos
+          name: installer-macos-${{ matrix.artifact_suffix }}
           path: pypolar3/dist/PyPOLAR-*-macOS-*.dmg
           if-no-files-found: error
 

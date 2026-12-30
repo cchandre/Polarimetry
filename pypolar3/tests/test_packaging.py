@@ -168,6 +168,7 @@ class TestPackaging(unittest.TestCase):
         wf_text = wf.read_text(encoding="utf-8")
         for token in (
             "macos-latest",
+            "macos-15-intel",
             "windows-latest",
             "ubuntu-latest",
             "--dmg",
@@ -637,15 +638,28 @@ class TestPackaging(unittest.TestCase):
             self.assertIn(b"\\picwgoal760\\pichgoal760", committed_bytes)
             self.assertIn(__version_date__.encode("ascii"), committed_bytes)
 
-            # Linux AppDir and DEB staging bundle the license file
+            # Linux AppDir and DEB staging bundle the license file and AppStream metadata
+            import xml.etree.ElementTree as ET
+
             fake_bundle = tmp_path / "PyPOLAR"
             fake_bundle.mkdir()
             (fake_bundle / "PyPOLAR").write_bytes(b"bin")
-            appdir = stage_linux_appdir(fake_bundle, tmp_path / "AppDir")
+            appdir = stage_linux_appdir(fake_bundle, tmp_path / "AppDir", version="3.0.0")
             self.assertTrue((appdir / "usr" / "share" / "doc" / "pypolar" / "LICENSE").is_file())
+            appdir_meta = appdir / "usr" / "share" / "metainfo" / "pypolar.appdata.xml"
+            self.assertTrue(appdir_meta.is_file())
+            meta_xml = appdir_meta.read_text(encoding="utf-8")
+            ET.fromstring(meta_xml)
+            self.assertIn("<launchable type=\"desktop-id\">pypolar.desktop</launchable>", meta_xml)
+            self.assertIn("<project_license>BSD-2-Clause</project_license>", meta_xml)
+            self.assertIn('version="3.0.0"', meta_xml)
+
             deb_root = stage_linux_deb_dir(fake_bundle, tmp_path / "deb", "3.0.0")
             self.assertTrue((deb_root / "usr" / "share" / "doc" / "pypolar" / "copyright").is_file())
             self.assertTrue((deb_root / "opt" / "pypolar" / "LICENSE").is_file())
+            deb_meta = deb_root / "usr" / "share" / "metainfo" / "pypolar.appdata.xml"
+            self.assertTrue(deb_meta.is_file())
+            ET.fromstring(deb_meta.read_text(encoding="utf-8"))
 
     def test_bug_report_urls_include_version_and_system_info(self) -> None:
         from urllib.parse import quote

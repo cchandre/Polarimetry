@@ -1484,6 +1484,50 @@ def _linux_mime_xml(ext: str, mime: str, comment: str) -> str:
     )
 
 
+def _linux_appstream_xml(version: str = "") -> str:
+    """Return freedesktop AppStream metadata XML (``pypolar.appdata.xml``)."""
+    media_lines = "\n".join(
+        f"    <mediatype>{mime}</mediatype>" for _, mime, _, _ in LINUX_MIME_SPECS
+    )
+    release_block = ""
+    if version:
+        from datetime import date
+
+        release_block = (
+            "  <releases>\n"
+            f'    <release version="{version}" date="{date.today().isoformat()}"/>\n'
+            "  </releases>\n"
+        )
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<component type="desktop-application">\n'
+        "  <id>pypolar</id>\n"
+        "  <metadata_license>CC0-1.0</metadata_license>\n"
+        "  <project_license>BSD-2-Clause</project_license>\n"
+        "  <name>PyPOLAR</name>\n"
+        "  <summary>Analysis of polarization-resolved microscopy data</summary>\n"
+        "  <description>\n"
+        "    <p>\n"
+        "      PyPOLAR is a desktop and CLI application for analyzing 1PF, CARS, SRS,\n"
+        "      SHG, 2PF, 4POLAR 2D, and 4POLAR 3D polarization-resolved microscopy\n"
+        "      datasets.\n"
+        "    </p>\n"
+        "  </description>\n"
+        '  <launchable type="desktop-id">pypolar.desktop</launchable>\n'
+        '  <url type="homepage">https://www.fresnel.fr/polarimetry</url>\n'
+        '  <url type="bugtracker">https://github.com/cchandre/Polarimetry/issues</url>\n'
+        '  <url type="vcs-browser">https://github.com/cchandre/Polarimetry</url>\n'
+        "  <developer_name>Cristel Chandre</developer_name>\n"
+        "  <provides>\n"
+        "    <binary>PyPOLAR</binary>\n"
+        f"{media_lines}\n"
+        "  </provides>\n"
+        '  <content_rating type="oars-1.1"/>\n'
+        f"{release_block}"
+        "</component>\n"
+    )
+
+
 def _linux_arch_tags(machine: Optional[str] = None) -> Tuple[str, str]:
     """Return ``(appimage_arch, deb_arch)`` for the given or current host machine."""
     raw = (machine if machine is not None else platform.machine()).strip().lower()
@@ -1528,6 +1572,7 @@ def stage_linux_appdir(
     bundle_dir: Path,
     appdir: Path,
     *,
+    version: str = "",
     pkg_dir: Path = PKG_DIR,
 ) -> Path:
     """Populate a standard ``PyPOLAR.AppDir`` directory ready for ``appimagetool``."""
@@ -1556,6 +1601,12 @@ def stage_linux_appdir(
     apps_dir = appdir / "usr" / "share" / "applications"
     apps_dir.mkdir(parents=True, exist_ok=True)
     (apps_dir / "pypolar.desktop").write_text(desktop_text, encoding="utf-8")
+
+    metainfo_dir = appdir / "usr" / "share" / "metainfo"
+    metainfo_dir.mkdir(parents=True, exist_ok=True)
+    (metainfo_dir / "pypolar.appdata.xml").write_text(
+        _linux_appstream_xml(version=version), encoding="utf-8"
+    )
 
     icon_png = _render_app_png_icon(appdir / "pypolar.png", pkg_dir=pkg_dir, size=256)
     hicolor_apps = appdir / "usr" / "share" / "icons" / "hicolor" / "256x256" / "apps"
@@ -1609,7 +1660,10 @@ def create_linux_appimage(
 
     with tempfile.TemporaryDirectory(prefix="pypolar_appimage_") as tmp_dir:
         appdir = stage_linux_appdir(
-            bundle_dir, Path(tmp_dir) / "PyPOLAR.AppDir", pkg_dir=pkg_dir
+            bundle_dir,
+            Path(tmp_dir) / "PyPOLAR.AppDir",
+            version=version,
+            pkg_dir=pkg_dir,
         )
         env = dict(os.environ)
         env["ARCH"] = appimage_arch
@@ -1654,6 +1708,11 @@ def stage_linux_deb_dir(
     apps_dir.mkdir(parents=True, exist_ok=True)
     (apps_dir / "pypolar.desktop").write_text(
         _linux_desktop_entry(exec_cmd="/usr/bin/pypolar %F"), encoding="utf-8"
+    )
+    metainfo_dir = deb_root / "usr" / "share" / "metainfo"
+    metainfo_dir.mkdir(parents=True, exist_ok=True)
+    (metainfo_dir / "pypolar.appdata.xml").write_text(
+        _linux_appstream_xml(version=version), encoding="utf-8"
     )
     hicolor_apps = deb_root / "usr" / "share" / "icons" / "hicolor" / "256x256" / "apps"
     _render_app_png_icon(hicolor_apps / "pypolar.png", pkg_dir=pkg_dir, size=256)
