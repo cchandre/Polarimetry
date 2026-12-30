@@ -1,8 +1,8 @@
 # Tutorial 3: Batch Analysis for Multiple Files (PyPOLAR v3.0.0)
 
-This tutorial demonstrates automated batch analysis across a folder of multiple polarization-resolved microscopy stacks (`Image1_muscle.tif`, `Image2_Celegans.tif`, and `Image3_SF_AF488.tif`) paired with matching `.pyroi` ROI files in **PyPOLAR v3.0.0**, including reusable `.json` parameters, background execution with live progress, aggregated **Results**, side-by-side docked **Figures**, and the headless CLI equivalent.
+This tutorial demonstrates automated batch analysis across a folder of multiple polarization-resolved microscopy stacks (`Image1_muscle.tif`, `Image2_Celegans.tif`, and `Image3_SF_AF488.tif`) paired with matching `.pyroi` ROI files in **PyPOLAR v3.0.0**, including reusable `.json` parameters, background execution with a live progress bar and **Cancel** button, aggregated **Results**, side-by-side docked **Figures**, and the headless CLI equivalent.
 
-- **Companion video:** [Tutorial3_v3.mp4](./Tutorial3_v3.mp4) (`1920×1080`, `30 fps`, narrated, `01:44`)
+- **Companion video:** [Tutorial3_v3.mp4](./Tutorial3_v3.mp4) (`1920×1080`, `30 fps`, narrated, `01:40`)
 - **Documentation & Wiki:** [github.com/cchandre/Polarimetry/wiki](https://github.com/cchandre/Polarimetry/wiki) · [fresnel.fr/polarimetry](https://www.fresnel.fr/polarimetry)
 
 ---
@@ -15,10 +15,10 @@ This tutorial demonstrates automated batch analysis across a folder of multiple 
 | `00:12` | **1. Load Batch Folder** | Drag & drop `batch_images/` (3 TIFF stacks) or choose **Open Data → Open Folder...** |
 | `00:25` | **2. Pair Matching ROIs** | Choose **Analysis Mode → ROI** and select `batch_pyROI/` for automatic filename pairing |
 | `00:37` | **3. Output Options & Saved Parameters** | Configure Show/Save **Sticks** (`.pdf`), `.csv`, `.xlsx`, dock **Results** & **Figures**, and save a `.json` preset |
-| `00:54` | **4. Experimental Settings & Background Batch Run** | Set `Dark = 480` in **Advanced** and run all 3 stacks asynchronously with live progress & **Cancel** |
+| `00:53` | **4. Experimental Settings & Background Batch Run** | Verify dark value and calibration data in **Advanced** and run all 3 stacks asynchronously with live status-bar progress & **Cancel** |
 | `01:08` | **5. Aggregated Batch Results & Exports** | Inspect all 3 stacks in the **Results** tab; `.pdf`, `.csv`, and `.xlsx` are saved inside `batch_images/` |
-| `01:19` | **6. Compare Batch Figures Side by Side** | Switch **Figures** to `3` columns to inspect and zoom into muscle, *C. elegans*, and stress-fiber maps |
-| `01:32` | **7. Reset Workspace & Outro** | Click the **Reset** icon in the **Figures** card header on **Options** to clear selections for the next batch |
+| `01:18` | **6. Compare Batch Figures Side by Side** | Switch **Figures** to `3` columns to inspect and zoom into muscle, *C. elegans*, and stress-fiber maps |
+| `01:29` | **7. Reset Workspace & Outro** | Click the **Reset** icon in the **Figures** card header on **Options** to clear selections for the next batch |
 
 ---
 
@@ -44,7 +44,7 @@ This tutorial demonstrates automated batch analysis across a folder of multiple 
 
 ---
 
-### 3. Configure Batch Outputs & Save Parameters (`.json`) (`00:37` – `00:54`)
+### 3. Configure Batch Outputs & Save Parameters (`.json`) (`00:37` – `00:53`)
 1. Switch to the **Options** tab.
 2. **Figures & Variables:** Check **Show** and **Save** for **Sticks** (default figure format `.pdf`), and check variable **$\rho$** (plus $\psi$ if desired).
 3. **Export:** Check **Data (`.csv`)** and **Mean values (`.xlsx`)** for per-pixel and summary exports (check **Per ROI** in the card header if you want separate rows and histograms per ROI).
@@ -56,32 +56,32 @@ This tutorial demonstrates automated batch analysis across a folder of multiple 
 
 ---
 
-### 4. Set Experimental Parameters & Run Background Batch (`00:54` – `01:08`)
-1. Switch to **Advanced**, toggle **Dark Signal** override **ON**, and set `Used dark value = 480` (these settings apply to every stack in the batch).
+### 4. Set Experimental Parameters & Run Background Batch (`00:53` – `01:08`)
+1. Switch to **Advanced** and verify your experimental parameters (such as dark value and disk-cone / calibration data—these settings apply to every stack in the batch).
 2. Click **Run Analysis** (`Ctrl+R` / `Cmd+R`).
-   - In v3.0.0, batch processing runs on a **non-blocking background thread** with a live progress bar and **Cancel** button in the status bar.
+   - In v3.0.0, batch processing runs on a **non-blocking background thread** with a live progress bar and **Cancel** button displayed directly in the status bar.
 
 ---
 
-### 5. Review Aggregated Results & Saved Files (`01:08` – `01:19`)
+### 5. Review Aggregated Results & Saved Files (`01:08` – `01:18`)
 1. All exported figures (`.pdf`), per-pixel tables (`.csv`), and the combined Excel workbook (`Polarimetry.xlsx`) are written automatically into the batch folder (`batch_images/`).
 2. Open the **Results** tab to inspect every processed stack side by side (`Image1_muscle`, `Image2_Celegans`, `Image3_SF_AF488`) with `MeanRho`, `StdRho`, `MeanPsi`, `StdPsi`, `TotalInt`, `N`, and calibration metadata—ready to **Copy Table** or **Export CSV...**.
 
 ---
 
-### 6. Compare All Batch Maps Side by Side (`01:19` – `01:32`)
+### 6. Compare All Batch Maps Side by Side (`01:18` – `01:29`)
 1. Open the **Figures** tab and set **Columns = 3**.
-2. Inspect all three **Rho Sticks** maps (`Image1_muscle`, `Image2_Celegans`, `Image3_SF_AF488`) side by side, and zoom into individual structures (sarcomere bands, pharyngeal radial bundles, and actin stress fibers) directly inside the docked cards.
+2. Inspect all three **Rho Sticks** maps (`Image1_muscle`, `Image2_Celegans`, `Image3_SF_AF488`) side by side, and zoom into individual structures (muscle striations, *C. elegans* pharynx, and actin stress fibers) directly inside the docked cards.
 
 ---
 
-### 7. Reset Workspace for the Next Batch (`01:32` – `01:44`)
+### 7. Reset Workspace for the Next Batch (`01:29` – `01:40`)
 1. Return to the **Options** tab and click the orange **Reset** button at the top-right corner of the **Figures** card header to clear all **Figures**, **Variables**, and **Export** selections cleanly before starting a new dataset.
 
 ---
 
 ## Key Enhancements Over v2 Tutorial 3
 - **Drag-and-Drop Folder Loading & Flexible Pairing:** Drop a folder of TIFF stacks onto the window and pair either a matching folder of ROIs/masks or a single shared file.
-- **Non-Blocking Background Batch Engine:** Live progress bar and **Cancel** button keep the desktop interface responsive throughout long batches.
+- **Non-Blocking Background Batch Engine:** Live progress bar and **Cancel** button in the status bar keep the desktop interface responsive throughout long batches.
 - **In-App Aggregated Results & 3-Column Figures Tab:** Inspect all batch metrics and compare all maps side by side without opening Excel or dragging separate windows.
 - **Reusable `.json` Parameters & Qt-Free Headless CLI:** Share exact batch configurations across lab members or automate server-side processing with `pypolar --batch`.
