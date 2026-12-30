@@ -746,6 +746,7 @@ class TestPackaging(unittest.TestCase):
         import struct
 
         from installer.build_app import (
+            PKG_DIR,
             _UDIF_KOLY_SIZE,
             _UDIF_XML_LENGTH_POS,
             _UDIF_XML_OFFSET_POS,
@@ -782,6 +783,21 @@ class TestPackaging(unittest.TestCase):
 
         # 3. validate_assets(all_platforms=True) checks both macOS and Windows icons
         self.assertEqual(validate_assets(all_platforms=True), [])
+
+        # 4. Windows .ico files stay well under Inno Setup's Setup.e32 resource limit
+        for rel in (
+            "main_icon.ico",
+            "icons/pyroi.ico",
+            "icons/pyreg.ico",
+            "icons/pyfig.ico",
+        ):
+            ico_file = PKG_DIR / rel
+            self.assertTrue(ico_file.is_file(), f"Missing {ico_file}")
+            self.assertLess(
+                ico_file.stat().st_size,
+                256 * 1024,
+                f"{ico_file.name} exceeds Inno Setup's safe icon resource size",
+            )
 
 
 if __name__ == "__main__":
