@@ -14,7 +14,7 @@ pypolar3/
 │   ├── windows_installer.iss    # Inno Setup 6 script for Windows Setup.exe
 │   └── publish_pypi.py          # PyPI validation, build, and upload helper
 ├── docs/
-│   ├── PyPOLAR_documentation.md # Editable Markdown documentation (v3.0.0)
+│   ├── PyPOLAR_documentation.md # Editable Markdown documentation (v3.0.1)
 │   └── build_docs_pdf.py        # Generates pypolar/PyPOLAR_documentation.pdf
 ├── pypolar/
 │   ├── __init__.py
@@ -59,22 +59,22 @@ All asset paths are resolved centrally via `pypolar.config`.
 
 Download the installer for your OS from the [GitHub Releases](https://github.com/cchandre/Polarimetry/releases) page:
 
-- **macOS (`PyPOLAR-3.0.0-macOS-Silicon.dmg` for Apple Silicon or `PyPOLAR-3.0.0-macOS-Intel.dmg` for Intel):**
+- **macOS (`PyPOLAR-3.0.1-macOS-Silicon.dmg` for Apple Silicon or `PyPOLAR-3.0.1-macOS-Intel.dmg` for Intel):**
   1. Double-click the `.dmg` file to mount `PyPOLAR_installer`.
   2. Drag `PyPOLAR.app` onto the **Applications** folder shortcut and eject `PyPOLAR_installer`.
   3. `.pyroi`, `.pyreg`, and `.pyfig` files automatically use `pyroi.icns`, `pyreg.icns`, and `pyfig.icns` via macOS LaunchServices.
-- **Windows (`PyPOLAR-3.0.0-Windows-Setup.exe` or portable `PyPOLAR-3.0.0-Windows.zip`):**
-  - **Installer:** Run `PyPOLAR-3.0.0-Windows-Setup.exe` (installs Start Menu/Desktop shortcuts and associates `.pyroi`, `.pyreg`, and `.pyfig` with `pyroi.ico`, `pyreg.ico`, and `pyfig.ico`).
-  - **Portable ZIP:** Extract `PyPOLAR-3.0.0-Windows.zip` and run `PyPOLAR\PyPOLAR.exe` (registers file icons for the current user automatically on first launch).
-- **Linux (`PyPOLAR-3.0.0-Linux-x86_64.AppImage` or `PyPOLAR-3.0.0-Linux-amd64.deb`):**
+- **Windows (`PyPOLAR-3.0.1-Windows-Setup.exe` or portable `PyPOLAR-3.0.1-Windows.zip`):**
+  - **Installer:** Run `PyPOLAR-3.0.1-Windows-Setup.exe` (installs Start Menu/Desktop shortcuts and associates `.pyroi`, `.pyreg`, and `.pyfig` with `pyroi.ico`, `pyreg.ico`, and `pyfig.ico`).
+  - **Portable ZIP:** Extract `PyPOLAR-3.0.1-Windows.zip` and run `PyPOLAR\PyPOLAR.exe` (registers file icons for the current user automatically on first launch).
+- **Linux (`PyPOLAR-3.0.1-Linux-x86_64.AppImage` or `PyPOLAR-3.0.1-Linux-amd64.deb`):**
   - **Universal AppImage (any distro, no sudo):**
     ```bash
-    chmod +x PyPOLAR-3.0.0-Linux-x86_64.AppImage
-    ./PyPOLAR-3.0.0-Linux-x86_64.AppImage
+    chmod +x PyPOLAR-3.0.1-Linux-x86_64.AppImage
+    ./PyPOLAR-3.0.1-Linux-x86_64.AppImage
     ```
   - **Debian / Ubuntu / Mint (`.deb` installer):**
     ```bash
-    sudo apt install ./PyPOLAR-3.0.0-Linux-amd64.deb
+    sudo apt install ./PyPOLAR-3.0.1-Linux-amd64.deb
     pypolar
     ```
 
@@ -131,7 +131,7 @@ The workflow in `.github/workflows/publish-pypi.yml` uses **PyPI Trusted Publish
 
 1. In PyPI (`https://pypi.org/manage/project/Polarimetry/settings/publishing/`), add a GitHub Actions Trusted Publisher for repository `cchandre/Polarimetry`, workflow `publish-pypi.yml`, environment `pypi` (and optionally repeat on TestPyPI with environment `testpypi`).
 2. Bump the version in both `pyproject.toml` and `pypolar/config.py`.
-3. Create and publish a GitHub Release tagged `vX.Y.Z` (e.g. `v3.0.0`)—or trigger **Publish to PyPI** manually from the GitHub Actions tab to test on **TestPyPI** first.
+3. Create and publish a GitHub Release tagged `vX.Y.Z` (e.g. `v3.0.1`)—or trigger **Publish to PyPI** manually from the GitHub Actions tab to test on **TestPyPI** first.
 
 ### Manual Upload from Laptop
 
@@ -165,7 +165,7 @@ pip install -e ".[build]"
 # Validate assets (icons, fonts, diskcones, calibration, document .icns)
 python installer/build_app.py --check
 
-# Build dist/PyPOLAR.app + styled dist/PyPOLAR-3.0.0-macOS-Silicon.dmg (or -Intel.dmg)
+# Build dist/PyPOLAR.app + styled dist/PyPOLAR-3.0.1-macOS-Silicon.dmg (or -Intel.dmg)
 python installer/build_app.py --dmg
 
 # Repackage only the .dmg if dist/PyPOLAR.app is already built
@@ -186,7 +186,7 @@ python installer\build_app.py --zip
 & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\windows_installer.iss
 ```
 
-Outputs: `dist\PyPOLAR\PyPOLAR.exe`, `dist\PyPOLAR-3.0.0-Windows.zip`, and `dist\PyPOLAR-3.0.0-Windows-Setup.exe`.
+Outputs: `dist\PyPOLAR\PyPOLAR.exe`, `dist\PyPOLAR-3.0.1-Windows.zip`, and `dist\PyPOLAR-3.0.1-Windows-Setup.exe`.
 
 ### Linux (`.deb`, `.AppImage`, & `.zip`)
 

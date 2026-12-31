@@ -533,7 +533,7 @@ def save_canvas_figure(
     default_filename: Optional[str] = None,
     savefig_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Optional[Path]:
-    """Prompt for a destination path and save ``canvas.figure`` using Matplotlib's supported formats."""
+    """Prompt for a destination path and save ``canvas.figure`` as an image/PDF or ``.pyfig``."""
     filetypes = canvas.get_supported_filetypes_grouped()
     default_ext = canvas.get_default_filetype()
     filters = []
@@ -545,10 +545,15 @@ def save_canvas_figure(
         if default_ext in exts:
             selected_filter = entry
 
+    pyfig_filter = "PyPOLAR Interactive Figure (*.pyfig)"
+    has_pyfig_spec = getattr(canvas.figure, "_pypolar_spec", None) is not None
+    if has_pyfig_spec:
+        filters.append(pyfig_filter)
+
     start_dir = Path(mpl.rcParams["savefig.directory"]).expanduser()
     filename = default_filename or canvas.get_default_filename()
     start_path = str(start_dir / filename)
-    fname, _ = QFileDialog.getSaveFileName(
+    fname, chosen_filter = QFileDialog.getSaveFileName(
         parent,
         title,
         start_path,
@@ -557,14 +562,22 @@ def save_canvas_figure(
     )
     if not fname:
         return None
+    out_path = Path(fname)
+    if chosen_filter == pyfig_filter and out_path.suffix.lower() != ".pyfig":
+        out_path = out_path.with_suffix(".pyfig")
     if str(start_dir) != "":
-        mpl.rcParams["savefig.directory"] = str(Path(fname).parent)
+        mpl.rcParams["savefig.directory"] = str(out_path.parent)
     try:
-        canvas.figure.savefig(fname, **(savefig_kwargs or {}))
+        if out_path.suffix.lower() == ".pyfig":
+            from pypolar.io.writers import save_figure
+
+            save_figure(canvas.figure, out_path, ".pyfig")
+        else:
+            canvas.figure.savefig(str(out_path), **(savefig_kwargs or {}))
     except Exception as exc:
         QMessageBox.critical(parent, "Error Saving File", str(exc))
         return None
-    return Path(fname)
+    return out_path
 
 
 class PyPOLARToolbar(NavigationToolbar2QT):

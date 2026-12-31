@@ -329,10 +329,22 @@ def has_mask_or_roi(stack_path: Path) -> bool:
     )
 
 
-def load_pyfig(file: Path) -> Any:
-    """Deserialize a saved PyPOLAR ``.pyfig`` Matplotlib figure."""
-    with Path(file).open("rb") as fh:
-        return pickle.load(fh)
+def load_pyfig(
+    file: Path,
+    *,
+    docked: bool = False,
+    link_manager: Optional[Any] = None,
+    theme_mode: Optional[str] = None,
+) -> Any:
+    """Load a saved PyPOLAR ``.pyfig`` figure (v3 ZIP container or legacy pickle)."""
+    from pypolar.io.pyfig import load_pyfig as _load_pyfig
+
+    return _load_pyfig(
+        Path(file),
+        docked=docked,
+        link_manager=link_manager,
+        theme_mode=theme_mode,
+    )
 
 
 def load_registration(file: Path) -> Dict[str, Any]:
@@ -384,7 +396,7 @@ def classify_dropped_paths(paths: Sequence[Path]) -> DropPayload:
     - A single directory containing TIFF stacks -> ``'tiff_folder'`` (or ``'empty_folder'``)
     - One TIFF file -> ``'tiff_file'``
     - Multiple TIFF files -> ``'tiff_files'``
-    - A ``.pyfig`` file -> ``'pyfig'``
+    - One or more ``.pyfig`` files -> ``'pyfig'``
     - A ``.pyroi``, ``.roi``, or ``.zip`` file -> ``'roi_file'``
     - A ``.png`` segmentation mask -> ``'mask_file'``
     - A ``.pyreg`` file -> ``'pyreg'``
@@ -410,10 +422,16 @@ def classify_dropped_paths(paths: Sequence[Path]) -> DropPayload:
     if len(tiffs) > 1:
         return DropPayload(kind="tiff_files", paths=tiffs, source=tiffs[0].parent)
 
+    # Saved PyPOLAR figure(s)
+    pyfigs = sorted(
+        (p for p in existing if p.suffix.lower() == ".pyfig"),
+        key=lambda p: p.name.lower(),
+    )
+    if pyfigs:
+        return DropPayload(kind="pyfig", paths=pyfigs, source=pyfigs[0])
+
     first = existing[0]
     suffix = first.suffix.lower()
-    if suffix == ".pyfig":
-        return DropPayload(kind="pyfig", paths=[first], source=first)
     if suffix in ROI_SUFFIXES:
         return DropPayload(kind="roi_file", paths=[first], source=first)
     if suffix == ".png":

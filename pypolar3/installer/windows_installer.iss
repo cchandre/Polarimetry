@@ -4,7 +4,7 @@
 
 #define MyAppName "PyPOLAR"
 #ifndef MyAppVersion
-  #define MyAppVersion "3.0.0"
+  #define MyAppVersion "3.0.1"
 #endif
 #define MyAppPublisher "Institut Fresnel / CNRS"
 #define MyAppURL "https://www.fresnel.fr/polarimetry"

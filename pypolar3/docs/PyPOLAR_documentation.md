@@ -1,6 +1,6 @@
 # PyPOLAR Documentation
 
-**Version 3.0.0 (December 29, 2026)**  
+**Version 3.0.1 (December 31, 2026)**  
 **Platform:** macOS | Windows | Linux · **License:** BSD-2-Clause · **PyPI:** `Polarimetry`
 
 PyPOLAR is a Python-based desktop and command-line application designed to analyze polarization-resolved microscopy data, enabling the measurement of molecular orientation and order in biological samples.
@@ -8,14 +8,18 @@ PyPOLAR is a Python-based desktop and command-line application designed to analy
 ## Getting Started
 
 - **Desktop Installers (no Python required):** Download the standalone installer for your OS from the [Latest Release](https://github.com/cchandre/Polarimetry/releases):
-  - **macOS:** `PyPOLAR-3.0.0-macOS-Silicon.dmg` (Apple Silicon) or `PyPOLAR-3.0.0-macOS-Intel.dmg` (Intel) — double-click, accept the BSD 2-Clause License to mount `PyPOLAR_installer`, drag `PyPOLAR.app` onto **Applications**, and eject the disk. Document icons (`.pyroi`, `.pyreg`, `.pyfig`) are registered automatically via `pyroi.icns`, `pyreg.icns`, and `pyfig.icns`.
-  - **Windows:** `PyPOLAR-3.0.0-Windows-Setup.exe` (or portable `PyPOLAR-3.0.0-Windows.zip`) — accepts the BSD 2-Clause License, registers Start Menu/Desktop shortcuts, and associates `.pyroi`, `.pyreg`, and `.pyfig` with `pyroi.ico`, `pyreg.ico`, and `pyfig.ico`.
-  - **Linux:** `PyPOLAR-3.0.0-Linux-x86_64.AppImage` (universal single-file app: `chmod +x` and run, no sudo) or `PyPOLAR-3.0.0-Linux-amd64.deb` (Debian/Ubuntu/Mint native installer: `sudo apt install ./PyPOLAR-3.0.0-Linux-amd64.deb`).
+  - **macOS:** `PyPOLAR-3.0.1-macOS-Silicon.dmg` (Apple Silicon) or `PyPOLAR-3.0.1-macOS-Intel.dmg` (Intel) — double-click, accept the BSD 2-Clause License to mount `PyPOLAR_installer`, drag `PyPOLAR.app` onto **Applications**, and eject the disk. Document icons (`.pyroi`, `.pyreg`, `.pyfig`) are registered automatically via `pyroi.icns`, `pyreg.icns`, and `pyfig.icns`.
+  - **Windows:** `PyPOLAR-3.0.1-Windows-Setup.exe` (or portable `PyPOLAR-3.0.1-Windows.zip`) — accepts the BSD 2-Clause License, registers Start Menu/Desktop shortcuts, and associates `.pyroi`, `.pyreg`, and `.pyfig` with `pyroi.ico`, `pyreg.ico`, and `pyfig.ico`.
+  - **Linux:** `PyPOLAR-3.0.1-Linux-x86_64.AppImage` (universal single-file app: `chmod +x` and run, no sudo) or `PyPOLAR-3.0.1-Linux-amd64.deb` (Debian/Ubuntu/Mint native installer: `sudo apt install ./PyPOLAR-3.0.1-Linux-amd64.deb`).
 - **Via PyPI:** Install on any OS (Windows, macOS, Linux) with `pip install Polarimetry`. See [Install and Run PyPOLAR with PyPI](#install-and-run-pypolar-with-pypi) for details.
 - **Website:** [fresnel.fr/polarimetry](https://www.fresnel.fr/polarimetry)
 - **Source Code:** [github.com/cchandre/Polarimetry](https://github.com/cchandre/Polarimetry)
 
 PyPOLAR is based on a code originally developed by **Sophie Brasselet** (Institut Fresnel, CNRS).
+
+## What's New in Version 3.0.1
+
+- **Portable, Interactive `.pyfig` Figure Format:** Saved `.pyfig` files now use a compact, safe, versioned ZIP container (`manifest.json` + compressed NumPy arrays) instead of raw Matplotlib pickles—shrinking file sizes dramatically, surviving Matplotlib/Python upgrades, preserving zoomed/cropped bounds, supporting toolbar **Save → `.pyfig`**, multi-file drag-and-drop, and restoring full v3 interactivity (docked **Figures** tab, Light/Dark mode, live preferences, scale bars, stick spacing, histogram re-binning, Crop Manager, and synchronized zoom/pan) with automatic fallback for legacy `.pyfig` files.
 
 ## What's New in Version 3.0.0
 
@@ -36,7 +40,7 @@ If you encounter any issues, please reach out to the development team or open an
 
 ## Built With & Distribution
 
-PyPOLAR v3.0.0 targets **Python 3.9+** (tested on Python 3.10–3.12) and uses:
+PyPOLAR v3 targets **Python 3.9+** (tested on Python 3.10–3.12) and uses:
 
 - **GUI:** [PySide6 (Qt 6)](https://doc.qt.io/qtforpython-6/) and Matplotlib `QtAgg`
 - **Scientific:** NumPy, SciPy, OpenCV, scikit-image, tifffile, roifile, openpyxl, Pillow

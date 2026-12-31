@@ -103,7 +103,9 @@ def save_registration(registration: Dict[str, Any], file: Path) -> None:
 
 
 def save_figure(fig: Any, file: Path, extension: str) -> None:
-    """Save a Matplotlib figure as an image/PDF or a ``.pyfig`` pickle."""
+    """Save a Matplotlib figure as an image/PDF or a portable ``.pyfig`` archive."""
+    from pypolar.io.pyfig import save_pyfig
+
     file = Path(file)
     ext = extension.strip().lower()
     if ext and not ext.startswith("."):
@@ -111,8 +113,7 @@ def save_figure(fig: Any, file: Path, extension: str) -> None:
     if ext in (".pdf", ".png", ".jpeg", ".jpg", ".tif", ".tiff", ".svg"):
         fig.savefig(file, bbox_inches="tight")
     elif ext == ".pyfig":
-        with file.open("wb") as fh:
-            pickle.dump(fig, fh)
+        save_pyfig(fig, file)
     else:
         raise ValueError(f"Unsupported figure export extension: {extension!r}")
 

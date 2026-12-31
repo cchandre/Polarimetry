@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "Polarimetry"
-version = "3.0.0"
+version = "3.0.1"
 description = "PyPOLAR: Analysis of polarization-resolved microscopy data"
 readme = "README.md"
 license = "BSD-2-Clause"

@@ -133,13 +133,13 @@ from pypolar.core.registration import (
     slice_4polar_stack,
 )
 from pypolar.core.thresholding import compute_auto_threshold
+from pypolar.io.pyfig import build_figure_from_pyfig_spec, load_pyfig_payload
 from pypolar.io.readers import (
     classify_dropped_paths,
     list_tiff_files,
     load_and_validate_mask_file,
     load_mask_file,
     load_mask_from_file,
-    load_pyfig,
     load_registration,
     load_rois_for_stack,
     load_rois_from_file,
@@ -4713,6 +4713,9 @@ class Polarimetry(QMainWindow):
                     labelcolor=p.text_primary if show_axes else p.figure_bg,
                 )
                 fig.canvas.draw_idle()
+            spec = getattr(fig, "_pypolar_spec", None)
+            if spec is not None:
+                spec.options["show_axes"] = show_axes
 
     def colorbar_on_all_figures(self) -> None:
         show_cb = self.colorbar_checkbox.isChecked()
@@ -4724,9 +4727,12 @@ class Polarimetry(QMainWindow):
                 continue
             if not self._is_target_figure(fig):
                 continue
+            spec = getattr(fig, "_pypolar_spec", None)
             if show_cb:
                 if len(fig.axes) < 2:
-                    has_contours = hasattr(self, "edge_contours")
+                    has_contours = hasattr(self, "edge_contours") or bool(
+                        getattr(spec, "edge_contours", None)
+                    )
                     if fig_type == "Composite" and len(fig.axes[0].images) >= 2:
                         cax = make_axes_locatable(fig.axes[0]).append_axes(
                             "right", size="7%", pad="2%"
@@ -4743,6 +4749,8 @@ class Polarimetry(QMainWindow):
                     apply_figure_theme(fig, self.theme_mode)
             elif len(fig.axes) >= 2:
                 fig.axes[1].remove()
+            if spec is not None:
+                spec.options["show_colorbar"] = show_cb
             fig.canvas.draw_idle()
 
     def _on_scale_bar_toggled(self, checked: bool) -> None:
@@ -4782,14 +4790,24 @@ class Polarimetry(QMainWindow):
                 continue
             if not self._is_target_figure(fig):
                 continue
+            spec = getattr(fig, "_pypolar_spec", None)
+            px_nm = opts.pixel_size_nm
+            if px_nm <= 0 and spec is not None:
+                px_nm = float(spec.options.get("pixel_size_nm", 0.0) or 0.0)
             apply_scale_bar(
                 fig.axes[0],
                 show=opts.show_scale_bar,
-                pixel_size_nm=opts.pixel_size_nm,
+                pixel_size_nm=px_nm,
                 length_um=opts.scale_bar_length_um,
                 location=opts.scale_bar_location,
                 color=opts.scale_bar_color,
             )
+            if spec is not None:
+                spec.options["show_scale_bar"] = bool(opts.show_scale_bar)
+                spec.options["pixel_size_nm"] = float(px_nm)
+                spec.options["scale_bar_length_um"] = float(opts.scale_bar_length_um)
+                spec.options["scale_bar_location"] = str(opts.scale_bar_location)
+                spec.options["scale_bar_color"] = str(opts.scale_bar_color)
             fig.canvas.draw_idle()
 
     def _refresh_variable_swatches(self) -> None:
@@ -4805,9 +4823,20 @@ class Polarimetry(QMainWindow):
                 continue
             title = self._figure_title(fig)
             fig_type = getattr(fig, "type", None)
-            if hasattr(self, "datastack") and self.datastack.stem in title:
-                var = self.datastack.get_var(getattr(fig, "var", "") or "")
+            spec = getattr(fig, "_pypolar_spec", None)
+            if self._is_target_figure(fig):
+                var_name = getattr(fig, "var", "") or ""
+                var = (
+                    self.datastack.get_var(var_name)
+                    if hasattr(self, "datastack") and self.datastack.stem in title
+                    else None
+                )
+                if var is None and var_name:
+                    var = Variable(var_name)
                 cmap = var.get_colormap(cb_flag) if var is not None else None
+                has_contours = hasattr(self, "edge_contours") or bool(
+                    getattr(spec, "edge_contours", None)
+                )
                 if (
                     fig_type == "Composite"
                     and cmap is not None
@@ -4816,7 +4845,7 @@ class Polarimetry(QMainWindow):
                     fig.axes[0].images[1].set_cmap(cmap)
                 elif (
                     fig_type == "Sticks"
-                    or (fig_type == "Intensity" and hasattr(self, "edge_contours"))
+                    or (fig_type == "Intensity" and has_contours)
                 ) and fig.axes[0].collections:
                     target_cmap = (
                         cmap
@@ -4847,6 +4876,8 @@ class Polarimetry(QMainWindow):
                     centers = (bins[:-1] + bins[1:]) / 2
                     for color, patch in zip(cmap(norm(centers)), patches):
                         patch.set_facecolor(color)
+                if spec is not None:
+                    spec.options["colorblind"] = bool(cb_flag)
             if title.startswith("Disk Cone") and len(fig.axes) >= 2:
                 fig.axes[0].images[0].set_cmap(
                     resolve_colormap(COLORWHEEL_TOKEN) if cb_flag else "hsv"
@@ -4855,44 +4886,59 @@ class Polarimetry(QMainWindow):
             fig.canvas.draw_idle()
 
     def update_histogram_bins(self) -> None:
-        if hasattr(self, "datastack"):
+        ds = getattr(self, "datastack", None)
+        if ds is not None or self.open_mode == "Open figure":
             update_histogram_bins_on_figures(
-                self.datastack,
+                ds,
                 nbins=int(self.histo_nbins_spin.value()),
                 colorblind=self.colorblind_checkbox.isChecked(),
                 figures=self._all_output_figures(),
+                include_standalone=(self.open_mode == "Open figure"),
             )
 
     def pixelsperstick_spinbox_callback(self) -> None:
-        if not hasattr(self, "datastack"):
-            return
         opts = self._current_plot_options()
         for fig in self._all_output_figures():
             if not getattr(fig, "axes", None):
                 continue
-            title = self._figure_title(fig)
-            if (
-                getattr(fig, "type", None) != "Sticks"
-                or self.datastack.stem not in title
-            ):
+            if getattr(fig, "type", None) != "Sticks":
                 continue
-            var = self.datastack.get_var(getattr(fig, "var", "") or "")
-            if var is None or var.indx < 0 or var.indx >= len(self.variable_checks):
+            title = self._figure_title(fig)
+            spec = getattr(fig, "_pypolar_spec", None)
+            matches_live = hasattr(self, "datastack") and self.datastack.stem in title
+            if matches_live:
+                var = self.datastack.get_var(getattr(fig, "var", "") or "")
+                if var is None or var.indx < 0 or var.indx >= len(self.variable_checks):
+                    continue
+                ds_for_sticks = self.datastack
+                _, vmin, vmax = self.get_variable(var.indx)
+                rot = opts.figure_rotation
+            elif self.open_mode == "Open figure" and spec is not None and spec.var_values is not None:
+                ds_for_sticks = spec.make_datastack()
+                var = ds_for_sticks.get_var(spec.var_name or "")
+                if var is None or not ds_for_sticks.vars:
+                    continue
+                vmin, vmax = spec.vmin, spec.vmax
+                rot = float(spec.options.get("figure_rotation", 0.0))
+            else:
                 continue
             ax = fig.axes[0]
             for coll in list(ax.collections):
                 coll.remove()
             sticks = build_sticks_collection(
                 var,
-                self.datastack,
+                ds_for_sticks,
                 step_x=opts.step_x,
                 step_y=opts.step_y,
-                rotation=opts.figure_rotation,
+                rotation=rot,
                 colorblind=opts.colorblind,
             )
-            _, vmin, vmax = self.get_variable(var.indx)
             sticks.set_clim([vmin, vmax])
             ax.add_collection(sticks)
+            if spec is not None:
+                spec.options["step_x"] = int(opts.step_x)
+                spec.options["step_y"] = int(opts.step_y)
+                spec.options["colorblind"] = bool(opts.colorblind)
             fig.canvas.draw_idle()
 
     # ------------------------------------------------------------------
@@ -5106,7 +5152,7 @@ class Polarimetry(QMainWindow):
 
     def _open_pyfig_file(self, file: Path) -> None:
         try:
-            fig = load_pyfig(file)
+            spec, legacy_fig = load_pyfig_payload(file)
         except Exception as exc:
             logger.warning("Failed to open saved figure %s: %s", file, exc)
             prompt_action(
@@ -5117,19 +5163,71 @@ class Polarimetry(QMainWindow):
                 pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
             )
             return
+
         self.open_mode = "Open figure"
         self.last_opened_dir = file.parent
         self._set_open_combo_mode("Open figure")
-        mgr = getattr(getattr(fig, "canvas", None), "manager", None)
-        if mgr is not None:
-            mgr.set_window_title(
-                f"{getattr(fig, 'var', '')} {getattr(fig, 'type', '')}"
-            )
-        apply_figure_theme(fig, self.theme_mode)
-        fig.show()
+        docked = self.dock_figures_checkbox.isChecked()
+
+        if spec is not None:
+            try:
+                fig, title = build_figure_from_pyfig_spec(
+                    spec,
+                    docked=docked,
+                    link_manager=self.figure_links,
+                    theme_mode=self.theme_mode,
+                )
+            except Exception as exc:
+                logger.warning("Failed to reconstruct figure %s: %s", file, exc)
+                prompt_action(
+                    self,
+                    f"Could not reconstruct figure '{file.name}':\n\n{exc}",
+                    ("OK",),
+                    title="Open Figure Failed",
+                    pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
+                )
+                return
+
+            if docked:
+                self._sync_figures_tab(True)
+                if self.docked_figures_widget is not None:
+                    self.docked_figures_widget.add_figure(fig, title)
+                    self.tabs.setCurrentWidget(self.docked_figures_widget)
+            else:
+                fig.show()
+        else:
+            fig = legacy_fig
+            raw_title = getattr(fig, "docked_title", None)
+            if raw_title:
+                title = str(raw_title)
+            else:
+                parts = [
+                    str(p)
+                    for p in (getattr(fig, "var", None), getattr(fig, "type", None))
+                    if p
+                ]
+                title = " ".join(parts) or file.stem
+            fig.docked_title = title  # type: ignore[attr-defined]
+            apply_figure_theme(fig, self.theme_mode)
+            mgr = getattr(getattr(fig, "canvas", None), "manager", None)
+            if docked and mgr is None:
+                self._sync_figures_tab(True)
+                if self.docked_figures_widget is not None:
+                    self.docked_figures_widget.add_figure(fig, title)
+                    self.tabs.setCurrentWidget(self.docked_figures_widget)
+            elif mgr is not None:
+                mgr.set_window_title(title)
+                fig.show()
+            else:
+                canvas_widget = PyPOLARCanvasWidget(
+                    fig, tab_title=title, hud_position="bottom-right"
+                )
+                self._on_figure_undocked(fig, canvas_widget, title)
+
         if self.crop_window is not None:
             self.crop_window.sync_to_image_size(reset_values=True)
         self._record_recent_path(file)
+        self._update_status_bar(f"Opened figure: {file.name}")
 
     def open_file_action(self, mode: str) -> None:
         if mode == "Open file":
@@ -5170,15 +5268,14 @@ class Polarimetry(QMainWindow):
                 )
 
         elif mode == "Open figure":
-            selected, _ = QFileDialog.getOpenFileName(
+            selected_files, _ = QFileDialog.getOpenFileNames(
                 self,
-                "Open Saved PyPOLAR Figure",
+                "Open Saved PyPOLAR Figure(s)",
                 str(self.initial_dir()),
                 "PyPOLAR figure (*.pyfig)",
             )
-            if not selected:
-                return
-            self._open_pyfig_file(Path(selected))
+            for selected in selected_files:
+                self._open_pyfig_file(Path(selected))
 
     # ------------------------------------------------------------------
     # Drag-and-drop handling
@@ -5257,8 +5354,9 @@ class Polarimetry(QMainWindow):
                 ("OK",),
                 pixmap=self.icons.pixmap("download_folder", size=32),
             )
-        elif payload.kind == "pyfig" and payload.source is not None:
-            self._open_pyfig_file(payload.source)
+        elif payload.kind == "pyfig" and payload.paths:
+            for pyfig_path in payload.paths:
+                self._open_pyfig_file(pyfig_path)
         elif payload.kind == "roi_file" and payload.source is not None:
             if not hasattr(self, "datastack"):
                 prompt_action(

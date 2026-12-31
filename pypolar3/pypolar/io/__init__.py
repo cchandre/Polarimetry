@@ -1,5 +1,14 @@
 """File input/output readers and writers for PyPOLAR."""
 
+from pypolar.io.pyfig import (
+    PyfigSpec,
+    build_figure_from_pyfig_spec,
+    is_structured_pyfig,
+    load_pyfig_payload,
+    read_pyfig_spec,
+    save_pyfig,
+    snapshot_pyfig_spec,
+)
 from pypolar.io.readers import (
     DropPayload,
     classify_dropped_paths,
@@ -33,12 +42,16 @@ from pypolar.io.writers import (
 
 __all__ = [
     "DropPayload",
+    "PyfigSpec",
     "append_stats_excel",
+    "build_figure_from_pyfig_spec",
     "classify_dropped_paths",
     "has_mask_or_roi",
+    "is_structured_pyfig",
     "list_tiff_files",
     "load_mask_file",
     "load_pyfig",
+    "load_pyfig_payload",
     "load_registration",
     "load_rois_for_stack",
     "load_rois_from_file",
@@ -46,16 +59,19 @@ __all__ = [
     "merge_csv_files",
     "merge_mat_files",
     "read_csv",
+    "read_pyfig_spec",
     "roi_pypolar_to_imagej",
     "save_calibration_csv",
     "save_calibration_excel",
     "save_figure",
     "save_imagej_composite_tif",
     "save_mask_png",
+    "save_pyfig",
     "save_registration",
     "save_rois_imagej",
     "save_rois_pyroi",
     "save_stack_csv",
     "save_stack_gif",
     "save_stack_mat",
+    "snapshot_pyfig_spec",
 ]

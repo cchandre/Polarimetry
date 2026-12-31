@@ -8,7 +8,7 @@ from datetime import date
 from pathlib import Path
 from typing import Dict, Tuple
 
-__version__ = "3.0.0"
+__version__ = "3.0.1"
 
 VERSION_DATES: Dict[str, str] = {
     "2.1": "December 5, 2022",
@@ -36,6 +36,7 @@ VERSION_DATES: Dict[str, str] = {
     "2.9.3": "June 22, 2026",
     "2.9.4": "August 24, 2026",
     "3.0.0": "December 29, 2026",
+    "3.0.1": "December 31, 2026",
 }
 
 __version_date__ = VERSION_DATES.get(

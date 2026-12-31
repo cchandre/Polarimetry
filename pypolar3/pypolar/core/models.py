@@ -172,6 +172,32 @@ class DataStack:
         return handle
 
 
+def _format_degree_tick(x: float, _pos: Any = None) -> str:
+    return f"{x:.0f}\u00B0"
+
+
+class _PolarHistCoord:
+    """Picklable polar histogram cursor formatter."""
+
+    def __init__(self, symbol: str) -> None:
+        self.symbol = symbol
+
+    def __call__(self, t: float, r: float) -> str:
+        return f"{self.symbol}={np.degrees(t):.0f}\u00B0, count={r:.0f}"
+
+
+class _LinearHistCoord:
+    """Picklable linear histogram cursor formatter."""
+
+    def __init__(self, symbol: str, precision: str, suffix: str) -> None:
+        self.symbol = symbol
+        self.precision = precision
+        self.suffix = suffix
+
+    def __call__(self, x: float, y: float) -> str:
+        return f"{self.symbol} = {x:{self.precision}}{self.suffix}, count = {y:.0f}"
+
+
 class Variable:
     """Polarimetry observable (e.g. ``Rho``, ``Psi``, ``Eta``, ``S2``, ``S4``)."""
 
@@ -406,21 +432,17 @@ class Variable:
                 ax.set_theta_direction(-1)
             elif htype == "polar3":
                 ax.set_theta_zero_location("E")
-            ax.format_coord = (
-                lambda t, r: f"{self.unicode}={np.degrees(t):.0f}\u00B0, count={r:.0f}"
-            )
+            ax.format_coord = _PolarHistCoord(self.unicode)
         else:
             ax.set_xlim((vmin_, vmax_))
             ax.set_xlabel(self.latex, fontsize=20, labelpad=6)
             is_psi = self.name in ("Psi", "Psi_contour")
             suffix = "\u00B0" if is_psi else ""
             precision = ".0f" if is_psi else ".2f"
-            ax.format_coord = (
-                lambda x, y: f"{self.unicode} = {x:{precision}}{suffix}, count = {y:.0f}"
-            )
+            ax.format_coord = _LinearHistCoord(self.unicode, precision, suffix)
             if is_psi:
                 ax.xaxis.set_major_formatter(
-                    mpl.ticker.FuncFormatter(lambda x, _pos: f"{x:.0f}\u00B0")
+                    mpl.ticker.FuncFormatter(_format_degree_tick)
                 )
             target_fig = ax.figure
             if target_fig is not None:

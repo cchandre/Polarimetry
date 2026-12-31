@@ -238,8 +238,17 @@ class CropManagerDialog(QDialog):
                 max(1, int(self.app.datastack.width)),
                 max(1, int(self.app.datastack.height)),
             )
-        if self.app.open_mode == "Open figure" and plt.get_fignums():
-            return self._figure_image_size(plt.gcf())
+        if self.app.open_mode == "Open figure":
+            if hasattr(self.app, "_all_output_figures"):
+                for fig in reversed(self.app._all_output_figures()):
+                    if getattr(fig, "type", None) in (
+                        "Composite",
+                        "Sticks",
+                        "Intensity",
+                    ):
+                        return self._figure_image_size(fig)
+            if plt.get_fignums():
+                return self._figure_image_size(plt.gcf())
         return (1, 1)
 
     def _set_spinbox_bounds_and_values(
@@ -276,10 +285,19 @@ class CropManagerDialog(QDialog):
         return [1, width, 1, height]
 
     def get_axes(self) -> None:
-        if not plt.get_fignums():
+        initial_num = plt.gcf().number if plt.get_fignums() else None
+        fig = plt.gcf() if plt.get_fignums() else None
+        if fig is None and hasattr(self.app, "_all_output_figures"):
+            for candidate in reversed(self.app._all_output_figures()):
+                if (
+                    getattr(candidate, "type", None)
+                    in ("Sticks", "Composite", "Intensity")
+                    and getattr(candidate, "axes", None)
+                ):
+                    fig = candidate
+                    break
+        if fig is None:
             return
-        fig = plt.gcf()
-        initial_num = fig.number
         if getattr(fig, "type", None) in ("Sticks", "Composite", "Intensity") and fig.axes:
             ax = fig.axes[0]
             fig_w, fig_h = self._figure_image_size(fig, fallback=self._image_size())
@@ -298,7 +316,8 @@ class CropManagerDialog(QDialog):
                 ("OK",),
                 pixmap=self.app.icons.pixmap("crop", size=32),
             )
-        plt.figure(initial_num)
+        if initial_num is not None:
+            plt.figure(initial_num)
 
     def _on_crop_spin_changed(self, *_args: Any) -> None:
         """Apply crop limits live as spinners change when bounds form a valid non-empty range."""

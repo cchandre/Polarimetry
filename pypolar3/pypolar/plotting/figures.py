@@ -21,6 +21,7 @@ from mpl_toolkits.axes_grid1.anchored_artists import AnchoredSizeBar
 from pypolar.core.analysis import get_slice_roi
 from pypolar.core.math_utils import angle_edge, image_axis_limits, rotate_points
 from pypolar.core.models import COLORWHEEL_TOKEN, DataStack, Variable, resolve_colormap
+from pypolar.io.pyfig import PyfigSpec, plot_options_to_dict
 from pypolar.io.writers import save_figure, save_imagej_composite_tif
 from pypolar.plotting.links import FigureLinkManager
 from pypolar.theme import DEFAULT_FONTSIZE, HEADER_FONTSIZE, ORANGE, get_palette
@@ -349,53 +350,126 @@ def add_roi_patches(
         canvas.draw_idle()
 
 
+class _EmptyCursorData:
+    """Picklable ``format_cursor_data`` stub returning an empty string."""
+
+    def __call__(self, _val: Any) -> str:
+        return ""
+
+
+class _PixelCoordFormatter:
+    """Picklable ``ax.format_coord`` callback for intensity, composite, and sticks maps."""
+
+    def __init__(
+        self,
+        intensity_data: np.ndarray,
+        display_fmt: str,
+        width: int,
+        height: int,
+        *,
+        figure_rotation: float = 0.0,
+        var_unicode: Optional[str] = None,
+        var_display_style: str = "{:.0f}",
+        var_unit_symbol: str = "",
+        var_values: Optional[np.ndarray] = None,
+        rotate_val: bool = False,
+    ) -> None:
+        self.intensity_data = intensity_data
+        self.display_fmt = display_fmt
+        self.width = int(width)
+        self.height = int(height)
+        self.rot = float(figure_rotation)
+        self.var_unicode = var_unicode
+        self.var_display_style = var_display_style
+        self.var_unit_symbol = var_unit_symbol
+        self.var_values = var_values
+        self.rotate_val = bool(rotate_val)
+
+    def __call__(self, x: float, y: float) -> str:
+        ix, iy = canvas_xy_to_pixel(
+            x, y, self.width, self.height, figure_rotation=self.rot
+        )
+        if not (0 <= ix < self.width and 0 <= iy < self.height):
+            return f"(x={ix}, y={iy})"
+        intensity = self.intensity_data[iy, ix]
+        int_str = self.display_fmt.format(intensity)
+        if self.var_values is None or self.var_unicode is None:
+            return f"(x={ix}, y={iy})\n I={int_str}"
+        val = self.var_values[iy, ix]
+        if np.isfinite(val):
+            if self.rotate_val:
+                val = float(np.mod(2.0 * (val + self.rot), 360.0) / 2.0)
+            val_str = self.var_display_style.format(val)
+            return (
+                f"(x={ix}, y={iy})\n  "
+                f"{self.var_unicode}={val_str}{self.var_unit_symbol}  |  I={int_str}"
+            )
+        return f"(x={ix}, y={iy})\n I={int_str}"
+
+
+class _HistCoordFormatter:
+    """Picklable ``ax.format_coord`` callback displaying histogram bin value and count."""
+
+    def __init__(
+        self,
+        target_ax: Any,
+        hist_type: str,
+        var_unicode: str,
+        var_display_style: str,
+        unit_symbol: str,
+    ) -> None:
+        self.target_ax = target_ax
+        self.hist_type = hist_type
+        self.var_unicode = var_unicode
+        self.var_display_style = var_display_style
+        self.unit_symbol = unit_symbol
+
+    def __call__(self, x: float, _y: float) -> str:
+        is_polar = self.hist_type.startswith("polar")
+        for rect in self.target_ax.patches:
+            if not isinstance(rect, plt.Rectangle):
+                continue
+            x0 = rect.get_x()
+            x1 = x0 + rect.get_width()
+            if x0 <= x <= x1:
+                raw = np.rad2deg(x0) if is_polar else x0
+                x_val = self.var_display_style.format(raw)
+                return (
+                    f"{self.var_unicode}={x_val}{self.unit_symbol}   |   "
+                    f"Count={int(rect.get_height())}"
+                )
+        raw_cursor = np.rad2deg(x) if is_polar else x
+        return f"{self.var_unicode}={self.var_display_style.format(raw_cursor)}{self.unit_symbol}"
+
+
 def _make_pixel_coord_formatter(
     datastack: DataStack,
     var: Optional[Variable] = None,
     *,
     figure_rotation: float = 0.0,
-):
-    """Build an ``ax.format_coord`` callback displaying pixel coordinates, intensity, and value."""
-    intensity_data = datastack.intensity
-    fmt_int = datastack.display.format
-    w_limit, h_limit = datastack.width, datastack.height
+) -> _PixelCoordFormatter:
+    """Build a picklable ``ax.format_coord`` callback displaying pixel coordinates, intensity, and value."""
     rot = float(figure_rotation)
-
     if var is None:
-        def _fmt_intensity(x: float, y: float) -> str:
-            ix, iy = canvas_xy_to_pixel(
-                x, y, w_limit, h_limit, figure_rotation=rot
-            )
-            if 0 <= ix < w_limit and 0 <= iy < h_limit:
-                return f"(x={ix}, y={iy})\n I={fmt_int(intensity_data[iy, ix])}"
-            return f"(x={ix}, y={iy})"
-
-        return _fmt_intensity
-
-    symbol = var.unit_symbol
-    fmt_var = var.display_style.format
-    var_name = var.unicode
-    vals = var.values
-    rotate_val = var.name == "Rho" and rot != 0.0
-
-    def _fmt_var(x: float, y: float) -> str:
-        ix, iy = canvas_xy_to_pixel(
-            x, y, w_limit, h_limit, figure_rotation=rot
+        return _PixelCoordFormatter(
+            datastack.intensity,
+            datastack.display,
+            datastack.width,
+            datastack.height,
+            figure_rotation=rot,
         )
-        if 0 <= ix < w_limit and 0 <= iy < h_limit:
-            intensity = intensity_data[iy, ix]
-            val = vals[iy, ix]
-            if np.isfinite(val):
-                if rotate_val:
-                    val = float(np.mod(2.0 * (val + rot), 360.0) / 2.0)
-                return (
-                    f"(x={ix}, y={iy})\n  "
-                    f"{var_name}={fmt_var(val)}{symbol}  |  I={fmt_int(intensity)}"
-                )
-            return f"(x={ix}, y={iy})\n I={fmt_int(intensity)}"
-        return f"(x={ix}, y={iy})"
-
-    return _fmt_var
+    return _PixelCoordFormatter(
+        datastack.intensity,
+        datastack.display,
+        datastack.width,
+        datastack.height,
+        figure_rotation=rot,
+        var_unicode=var.unicode,
+        var_display_style=var.display_style,
+        var_unit_symbol=var.unit_symbol,
+        var_values=var.values,
+        rotate_val=(var.name == "Rho" and rot != 0.0),
+    )
 
 
 def build_sticks_collection(
@@ -580,6 +654,7 @@ def plot_composite(
         fig.var = var.name  # type: ignore[attr-defined]
         fig.width = datastack.width  # type: ignore[attr-defined]
         fig.height = datastack.height  # type: ignore[attr-defined]
+        fig.docked_title = title  # type: ignore[attr-defined]
         _set_window_title(fig, title, docked=use_docked)
         ax.set_axis_on() if options.show_axes else ax.set_axis_off()
         datastack.plot_intensity(
@@ -594,7 +669,7 @@ def plot_composite(
         )
         fit_axes_to_image(ax, datastack.width, datastack.height)
         _apply_scale_bar_from_options(ax, options)
-        handle.format_cursor_data = lambda _val: ""
+        handle.format_cursor_data = _EmptyCursorData()
         handle.set_picker(False)
         ax.format_coord = _make_pixel_coord_formatter(
             datastack, var, figure_rotation=options.figure_rotation
@@ -604,6 +679,22 @@ def plot_composite(
             cax = make_axes_locatable(ax).append_axes("right", size="7%", pad="2%")
             fig.colorbar(handle, cax=cax)
         apply_figure_theme(fig)
+        fig._pypolar_spec = PyfigSpec(  # type: ignore[attr-defined]
+            fig_type="Composite",
+            title=title,
+            stem=datastack.stem,
+            width=datastack.width,
+            height=datastack.height,
+            display=datastack.display,
+            var_name=var.name,
+            vmin=float(vmin),
+            vmax=float(vmax),
+            options=plot_options_to_dict(options),
+            xlim=tuple(float(v) for v in ax.get_xlim()),
+            ylim=tuple(float(v) for v in ax.get_ylim()),
+            intensity=datastack.intensity,
+            var_values=var.values,
+        )
 
         if save_to_disk:
             if options.figure_extension == ".tif (ImageJ)":
@@ -649,6 +740,7 @@ def plot_sticks(
         fig.var = var.name  # type: ignore[attr-defined]
         fig.width = datastack.width  # type: ignore[attr-defined]
         fig.height = datastack.height  # type: ignore[attr-defined]
+        fig.docked_title = title  # type: ignore[attr-defined]
         _set_window_title(fig, title, docked=use_docked)
         ax.set_axis_on() if options.show_axes else ax.set_axis_off()
         handle = datastack.plot_intensity(
@@ -666,7 +758,7 @@ def plot_sticks(
         ax.add_collection(sticks)
         fit_axes_to_image(ax, datastack.width, datastack.height)
         _apply_scale_bar_from_options(ax, options)
-        handle.format_cursor_data = lambda _val: ""
+        handle.format_cursor_data = _EmptyCursorData()
         handle.set_picker(False)
         ax.format_coord = _make_pixel_coord_formatter(
             datastack, var, figure_rotation=options.figure_rotation
@@ -676,6 +768,28 @@ def plot_sticks(
             cax = make_axes_locatable(ax).append_axes("right", size="7%", pad="2%")
             fig.colorbar(sticks, cax=cax)
         apply_figure_theme(fig)
+        rho_vals = (
+            datastack.vars[0].values
+            if datastack.vars and datastack.vars[0].name != var.name
+            else None
+        )
+        fig._pypolar_spec = PyfigSpec(  # type: ignore[attr-defined]
+            fig_type="Sticks",
+            title=title,
+            stem=datastack.stem,
+            width=datastack.width,
+            height=datastack.height,
+            display=datastack.display,
+            var_name=var.name,
+            vmin=float(vmin),
+            vmax=float(vmax),
+            options=plot_options_to_dict(options),
+            xlim=tuple(float(v) for v in ax.get_xlim()),
+            ylim=tuple(float(v) for v in ax.get_ylim()),
+            intensity=datastack.intensity,
+            var_values=var.values,
+            rho_values=rho_vals,
+        )
 
         if save_to_disk:
             out_file = datastack.file.with_name(
@@ -721,6 +835,7 @@ def plot_histogram(
             fig.var = var.name  # type: ignore[attr-defined]
             title_suffix = f"for ROI {roi['indx']} " if roi is not None else ""
             title = f"{var.name} Histogram  {title_suffix}{datastack.stem}"
+            fig.docked_title = title  # type: ignore[attr-defined]
             _set_window_title(fig, title, docked=use_docked)
             var.histo(
                 mask,
@@ -735,27 +850,24 @@ def plot_histogram(
             ax = fig.axes[0]
             ax._pypolar_show_axes = options.show_axes  # type: ignore[attr-defined]
             apply_figure_theme(fig)
-
-            def _make_hist_formatter(target_ax: Any, hist_type: str):
-                def _format(x: float, _y: float) -> str:
-                    for rect in target_ax.patches:
-                        if not isinstance(rect, plt.Rectangle):
-                            continue
-                        x0 = rect.get_x()
-                        x1 = x0 + rect.get_width()
-                        if x0 <= x <= x1:
-                            raw = np.rad2deg(x0) if hist_type.startswith("polar") else x0
-                            x_val = var.display_style.format(raw)
-                            return (
-                                f"{var.unicode}={x_val}{symbol}   |   "
-                                f"Count={int(rect.get_height())}"
-                            )
-                    raw_cursor = np.rad2deg(x) if hist_type.startswith("polar") else x
-                    return f"{var.unicode}={var.display_style.format(raw_cursor)}{symbol}"
-
-                return _format
-
-            ax.format_coord = _make_hist_formatter(ax, htype)
+            ax.format_coord = _HistCoordFormatter(
+                ax, htype, var.unicode, var.display_style, symbol
+            )
+            fig._pypolar_spec = PyfigSpec(  # type: ignore[attr-defined]
+                fig_type="Histogram",
+                title=title,
+                stem=datastack.stem,
+                width=datastack.width,
+                height=datastack.height,
+                display=datastack.display,
+                var_name=var.name,
+                vmin=float(vmin),
+                vmax=float(vmax),
+                htype=htype,
+                roi_indx=int(roi["indx"]) if roi is not None else None,
+                options=plot_options_to_dict(options),
+                hist_values=np.asarray(getattr(ax, "values", np.array([])), dtype=float),
+            )
 
             if save_to_disk:
                 roi_suffix = f"_perROI_{roi['indx']}" if roi is not None else ""
@@ -795,6 +907,7 @@ def plot_intensity(
         fig.var = None  # type: ignore[attr-defined]
         fig.width = datastack.width  # type: ignore[attr-defined]
         fig.height = datastack.height  # type: ignore[attr-defined]
+        fig.docked_title = title  # type: ignore[attr-defined]
         _set_window_title(fig, title, docked=use_docked)
         ax.axis("on" if options.show_axes else "off")
 
@@ -807,7 +920,7 @@ def plot_intensity(
             None if use_docked else fig.canvas,
             rotation_deg=options.figure_rotation,
         )
-        handle.format_cursor_data = lambda _val: ""
+        handle.format_cursor_data = _EmptyCursorData()
         ax.format_coord = _make_pixel_coord_formatter(
             datastack, figure_rotation=options.figure_rotation
         )
@@ -834,6 +947,24 @@ def plot_intensity(
             cax = make_axes_locatable(ax).append_axes("right", size="7%", pad="2%")
             fig.colorbar(scatter_handle, cax=cax)
         apply_figure_theme(fig)
+        fig._pypolar_spec = PyfigSpec(  # type: ignore[attr-defined]
+            fig_type="Intensity",
+            title=title,
+            stem=datastack.stem,
+            width=datastack.width,
+            height=datastack.height,
+            display=datastack.display,
+            options=plot_options_to_dict(options),
+            xlim=tuple(float(v) for v in ax.get_xlim()),
+            ylim=tuple(float(v) for v in ax.get_ylim()),
+            rois=list(datastack.rois),
+            intensity=datastack.intensity,
+            edge_contours=(
+                [np.asarray(c, dtype=float) for c in edge_contours]
+                if edge_contours
+                else None
+            ),
+        )
 
         if save_to_disk:
             out_file = datastack.file.with_name(
@@ -1225,12 +1356,14 @@ def _get_fig_title(fig: Any) -> str:
 
 
 def update_histogram_bins_on_figures(
-    datastack: DataStack,
+    datastack: Optional[DataStack],
     nbins: int,
     colorblind: bool,
     figures: Optional[Sequence[Any]] = None,
+    *,
+    include_standalone: bool = False,
 ) -> None:
-    """Re-bin all open histogram figures (floating or docked) belonging to ``datastack``."""
+    """Re-bin open histogram figures (floating or docked) matching ``datastack`` or reopened ``.pyfig``s."""
     from matplotlib import _pylab_helpers
 
     fig_list = (
@@ -1239,12 +1372,16 @@ def update_histogram_bins_on_figures(
         else [mgr.canvas.figure for mgr in _pylab_helpers.Gcf.get_all_fig_managers()]
     )
     for fig in fig_list:
+        if getattr(fig, "type", None) != "Histogram" or not getattr(fig, "axes", None):
+            continue
         title = _get_fig_title(fig)
-        if getattr(fig, "type", None) != "Histogram" or datastack.stem not in title:
+        matches_stack = datastack is not None and datastack.stem in title
+        if not matches_stack and not include_standalone:
             continue
-        if not getattr(fig, "axes", None):
-            continue
-        var = datastack.get_var(getattr(fig, "var", ""))
+        var_name = getattr(fig, "var", "") or ""
+        var = datastack.get_var(var_name) if (datastack is not None and matches_stack) else None
+        if var is None and var_name:
+            var = Variable(var_name)
         if var is None:
             continue
         cmap = var.get_colormap(colorblind)
@@ -1257,7 +1394,8 @@ def update_histogram_bins_on_figures(
 
         for patch in list(ax.patches):
             patch.remove()
-        bins = np.linspace(vmin, vmax, nbins + 1)
+        nbins_safe = max(1, int(nbins))
+        bins = np.linspace(vmin, vmax, nbins_safe + 1)
         distribution, bin_edges = np.histogram(
             data_vals, bins=bins, range=(vmin, vmax)
         )
@@ -1278,4 +1416,8 @@ def update_histogram_bins_on_figures(
         if is_polar and max_count > 0:
             num = 10 ** max(0, len(str(max_count)) - 2)
             ax.set_rticks(np.floor(np.linspace(0, max_count, 3) / num) * num)
+        spec = getattr(fig, "_pypolar_spec", None)
+        if spec is not None:
+            spec.options["nbins"] = nbins_safe
+            spec.options["colorblind"] = bool(colorblind)
         fig.canvas.draw_idle()
