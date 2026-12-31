@@ -45,7 +45,6 @@ pypolar                                # launch GUI (or pass --batch for headles
 * **Wiki & Tutorials:** [PyPOLAR Wiki](https://github.com/cchandre/Polarimetry/wiki)
 * **How to cite PyPOLAR:** [Citation Guide](https://github.com/cchandre/Polarimetry/wiki/cite-pypolar)
 * **Official Website:** [fresnel.fr/polarimetry](https://www.fresnel.fr/polarimetry)
-* **Post-processing:** [Data Post-processing Guide](https://github.com/cchandre/Polarimetry/blob/master/AdditionalFiles/README.md)
 * **Research:** [Publications using PyPOLAR](https://github.com/cchandre/Polarimetry/wiki/Publications)
 
 ---
