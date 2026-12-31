@@ -14,8 +14,7 @@ pypolar3/
 │   ├── windows_installer.iss    # Inno Setup 6 script for Windows Setup.exe
 │   └── publish_pypi.py          # PyPI validation, build, and upload helper
 ├── docs/
-│   ├── PyPOLAR_documentation.md # Editable Markdown documentation (v3.0.1)
-│   └── build_docs_pdf.py        # Generates pypolar/PyPOLAR_documentation.pdf
+│   └── build_docs_pdf.py        # Generates pypolar/PyPOLAR_documentation.pdf from Polarimetry.wiki
 ├── pypolar/
 │   ├── __init__.py
 │   ├── __main__.py

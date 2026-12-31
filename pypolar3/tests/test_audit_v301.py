@@ -1457,6 +1457,79 @@ class TestButtonActionsAudit(unittest.TestCase):
         finally:
             win.close()
 
+    def test_docs_pdf_builder_compiles_from_polarimetry_wiki(self) -> None:
+        import importlib.util
+        import sys
+
+        script_path = Path(__file__).resolve().parent.parent / "docs" / "build_docs_pdf.py"
+        spec = importlib.util.spec_from_file_location("build_docs_pdf", script_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["build_docs_pdf"] = mod
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wiki = Path(tmp) / "Polarimetry.wiki"
+            wiki.mkdir()
+            (wiki / "_Sidebar.md").write_text(
+                "[PyPOLAR Wiki Home](./Home)\n"
+                "[Tab: Thresholding / Mask](./Thresholding-%E2%80%90-Mask)\n"
+                "[Navigation Toolbar](./Navigation-toolbar)\n"
+                "[Region of Interest (ROI)](./Region-of-interest-(ROI))\n"
+                "[ROI Manager](./ROI-Manager)\n"
+                "[[Tutorials]]\n"
+                "* [[Tutorial 1]]\n",
+                encoding="utf-8",
+            )
+            (wiki / "Home.md").write_text(
+                "![Version](https://img.shields.io/badge/version-v3.0.1-orange)\n\n"
+                "See [Thresholding](./Thresholding-%E2%80%90-Mask) and [[Tutorial 1]].\n",
+                encoding="utf-8",
+            )
+            (wiki / "Thresholding-\u2010-Mask.md").write_text(
+                "# Thresholding / Mask\n\n"
+                "Spans $`[0^\\circ, 180^\\circ)`$ and $S_{\\rm SHG}({\\bf x})$.\n\n"
+                ">[!NOTE]\n"
+                ">Alert body text.\n\n"
+                "</ol>\n",
+                encoding="utf-8",
+            )
+            (wiki / "Navigation-toolbar.md").write_text("# Navigation Toolbar\n", encoding="utf-8")
+            (wiki / "Region-of-interest-(ROI).md").write_text("# Region of Interest (ROI)\n", encoding="utf-8")
+            (wiki / "ROI-Manager.md").write_text("# ROI Manager\n", encoding="utf-8")
+            (wiki / "all_files.md").write_text("# Duplicate dump\n", encoding="utf-8")
+            (wiki / "Tutorials.md").write_text(
+                "- [Tutorial 1](./tutorial-1)\n",
+                encoding="utf-8",
+            )
+            (wiki / "Tutorial-1.md").write_text(
+                "# Tutorial 1\n\n"
+                "| Step | Action |\n"
+                "|---|---|\n"
+                "| 1 | Load stack |\n",
+                encoding="utf-8",
+            )
+
+            html_doc, pages = mod.build_html_from_wiki(wiki)
+            self.assertEqual([p.path.name for p in pages], [
+                "Home.md",
+                "Thresholding-\u2010-Mask.md",
+                "Navigation-toolbar.md",
+                "Region-of-interest-(ROI).md",
+                "ROI-Manager.md",
+                "Tutorials.md",
+                "Tutorial-1.md",
+            ])
+            self.assertNotIn("Duplicate dump", html_doc)
+            self.assertIn("Polarimetry.wiki", html_doc)
+            self.assertIn('class="badge"', html_doc)
+            self.assertIn('class="callout callout-note"', html_doc)
+            self.assertIn('class="math-inline"', html_doc)
+            self.assertNotIn("math-fallback", html_doc)
+            self.assertIn('<h1 class="wiki-page-title">Tutorials</h1>', html_doc)
+            self.assertIn('href="#page-tutorial-1"', html_doc)
+            self.assertEqual(html_doc.count("<ol"), html_doc.count("</ol>"))
+
 
 if __name__ == "__main__":
     unittest.main()

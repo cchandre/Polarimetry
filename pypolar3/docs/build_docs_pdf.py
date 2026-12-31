@@ -1,30 +1,41 @@
 #!/usr/bin/env python3
-"""Generate ``pypolar/PyPOLAR_documentation.pdf`` for PyPOLAR v3.0.0.
+"""Generate ``pypolar/PyPOLAR_documentation.pdf`` directly from ``Polarimetry.wiki``.
 
-Uses Matplotlib + colorcet + Pillow to render crisp equations, colorbar strips,
-and diagrams, then prints a self-contained styled HTML document to PDF via
-PySide6 ``QWebEnginePage.printToPdf``.
+Reads the GitHub Wiki Markdown pages in the order defined by ``_Sidebar.md``,
+converts Markdown + GitHub Alerts + tables + LaTeX math + local repo/wiki images
+into a self-contained styled HTML document (no extra third-party Markdown
+packages required), and prints it to PDF via PySide6 ``QWebEnginePage.printToPdf``
+(with a ``QTextDocument`` / ``QPrinter`` fallback if QtWebEngine is unavailable).
+
+Usage:
+    python docs/build_docs_pdf.py
+    python docs/build_docs_pdf.py --wiki-dir /path/to/Polarimetry.wiki
+    python docs/build_docs_pdf.py --output pypolar/PyPOLAR_documentation.pdf --html-out /tmp/docs.html
 """
 
 from __future__ import annotations
 
+import argparse
 import base64
+import html
 import io
+import mimetypes
 import os
+import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict
+from typing import Dict, List, Optional, Sequence, Tuple
+from urllib.parse import unquote
 
 os.environ.setdefault("MPLBACKEND", "Agg")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import colorcet as cc
-import matplotlib as mpl
 import matplotlib.pyplot as plt
-import numpy as np
 from PIL import Image
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = ROOT_DIR.parent
 PKG_DIR = ROOT_DIR / "pypolar"
 OUTPUT_PDF = PKG_DIR / "PyPOLAR_documentation.pdf"
 
@@ -33,184 +44,1056 @@ if str(ROOT_DIR) not in sys.path:
 
 from pypolar.config import __version__, __version_date__
 
+_WIKI_RAW_PREFIXES = (
+    "https://raw.githubusercontent.com/cchandre/Polarimetry/master/",
+    "https://raw.githubusercontent.com/cchandre/Polarimetry/main/",
+)
+_WIKI_WEB_PREFIX = "https://github.com/cchandre/Polarimetry/wiki/"
+_TUTORIAL_VIDEO_BASE = (
+    "https://raw.githubusercontent.com/cchandre/Polarimetry/master/tutorials/"
+)
 
-def _png_data_uri(raw_png: bytes) -> str:
-    return "data:image/png;base64," + base64.b64encode(raw_png).decode("ascii")
+_SHIELD_COLOR_MAP: Dict[str, str] = {
+    "orange": "#FF7F4F",
+    "blue": "#1E75C9",
+    "brightgreen": "#2EA44F",
+    "green": "#2E8B57",
+    "yellowgreen": "#97CA00",
+    "yellow": "#DFB317",
+    "red": "#D94A38",
+    "lightgrey": "#6C757D",
+    "lightgray": "#6C757D",
+    "grey": "#6C757D",
+    "gray": "#6C757D",
+    "purple": "#7B52AB",
+}
 
 
-def _render_logo_uri() -> str:
-    for cand in (PKG_DIR / "main_icon.icns", PKG_DIR / "icons" / "blur_circular-512.png"):
-        if cand.exists():
-            with Image.open(cand) as im:
-                rgba = im.convert("RGBA").resize((256, 256), Image.Resampling.LANCZOS)
+@dataclass(frozen=True)
+class WikiPage:
+    """Single Markdown page loaded from ``Polarimetry.wiki``."""
+
+    path: Path
+    slug: str
+    sidebar_title: str
+    heading_title: str
+    markdown: str
+
+
+def _normalize_key(name: str) -> str:
+    """Normalize a wiki page name/stem for case- and dash-insensitive lookup."""
+    text = unquote(name).strip()
+    if text.lower().endswith(".md"):
+        text = text[:-3]
+    # Normalize Unicode hyphens/dashes and spaces/underscores to ASCII '-'
+    text = re.sub(r"[\u2010\u2011\u2012\u2013\u2014\u2212_\s]+", "-", text)
+    text = re.sub(r"-+", "-", text).strip("-")
+    return text.lower()
+
+
+def _slugify(text: str) -> str:
+    """Create a GitHub-style anchor slug from heading or page text."""
+    # Strip HTML tags, LaTeX math delimiters, backticks, and markdown emphasis
+    cleaned = re.sub(r"<[^>]+>", "", text)
+    cleaned = re.sub(r"\$`([^`]+)`\$", r"\1", cleaned)
+    cleaned = re.sub(r"\$([^$]+)\$", r"\1", cleaned)
+    cleaned = cleaned.replace("`", "")
+    cleaned = re.sub(r"[*_~]", "", cleaned)
+    cleaned = unquote(cleaned).strip().lower()
+    cleaned = re.sub(r"[^\w\s-]", "", cleaned, flags=re.UNICODE)
+    cleaned = re.sub(r"[\s-]+", "-", cleaned).strip("-")
+    return cleaned or "section"
+
+
+def resolve_wiki_dir(wiki_dir: Optional[Path] = None) -> Path:
+    """Locate the local ``Polarimetry.wiki`` directory."""
+    candidates: List[Path] = []
+    if wiki_dir is not None:
+        candidates.append(Path(wiki_dir).expanduser())
+    env_dir = os.environ.get("PYPOLAR_WIKI_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir).expanduser())
+    candidates.extend(
+        [
+            REPO_ROOT.parent / "Polarimetry.wiki",
+            REPO_ROOT / "Polarimetry.wiki",
+            ROOT_DIR / "Polarimetry.wiki",
+        ]
+    )
+    for cand in candidates:
+        resolved = cand.resolve()
+        if resolved.is_dir() and (
+            (resolved / "Home.md").is_file() or (resolved / "_Sidebar.md").is_file()
+        ):
+            return resolved
+    searched = "\n  - ".join(str(c) for c in candidates)
+    raise FileNotFoundError(
+        "Could not locate Polarimetry.wiki. Searched:\n"
+        f"  - {searched}\n"
+        "Pass --wiki-dir /path/to/Polarimetry.wiki or clone "
+        "https://github.com/cchandre/Polarimetry.wiki.git next to Polarimetry."
+    )
+
+
+def _extract_first_heading(markdown: str, fallback: str) -> str:
+    for line in markdown.splitlines():
+        m = re.match(r"^\s*#\s+(.+?)\s*$", line)
+        if m:
+            raw = m.group(1)
+            # Strip HTML tags like <picture>...</picture> and markdown formatting
+            plain = re.sub(r"<[^>]+>", "", raw)
+            plain = re.sub(r"\$`([^`]+)`\$", r"\1", plain)
+            plain = re.sub(r"\$([^$]+)\$", r"\1", plain)
+            plain = plain.replace("`", "").replace("**", "").replace("*", "").strip()
+            if plain:
+                return plain
+    return fallback
+
+
+def _parse_sidebar_entries(sidebar_text: str) -> List[Tuple[str, str]]:
+    """Return ordered ``(label, target)`` pairs extracted from ``_Sidebar.md``."""
+    entries: List[Tuple[str, str]] = []
+    # Match either Markdown links [Label](./Target) (allowing balanced parens) or [[Target]]
+    pattern = re.compile(
+        r"(?<!\!)\[([^\]]+)\]\(([^()\s]+(?:\([^()\s]*\)[^()\s]*)*)\)|\[\[([^\]]+)\]\]"
+    )
+    for m in pattern.finditer(sidebar_text):
+        if m.group(1) is not None and m.group(2) is not None:
+            label = re.sub(r"<[^>]+>", "", m.group(1)).strip()
+            target = m.group(2).strip()
+            if target.startswith(("http://", "https://", "mailto:")):
+                if target.startswith(_WIKI_WEB_PREFIX):
+                    target = target[len(_WIKI_WEB_PREFIX) :]
+                else:
+                    continue
+            target = target.lstrip("./").split("#", 1)[0]
+            if target:
+                entries.append((label or target, target))
+        elif m.group(3) is not None:
+            inner = m.group(3).strip()
+            if "|" in inner:
+                label, target = (part.strip() for part in inner.split("|", 1))
+            else:
+                label, target = inner, inner
+            if target:
+                entries.append((label, target))
+    return entries
+
+
+def discover_wiki_pages(
+    wiki_dir: Path, *, include_tutorials: bool = True
+) -> Tuple[List[WikiPage], Dict[str, str]]:
+    """Load wiki pages in ``_Sidebar.md`` order and build a normalized target → slug map."""
+    wiki_dir = Path(wiki_dir).resolve()
+    all_md = sorted(
+        p
+        for p in wiki_dir.glob("*.md")
+        if p.is_file() and not p.name.startswith("_")
+    )
+    lookup: Dict[str, Path] = {}
+    for p in all_md:
+        lookup[p.stem] = p
+        lookup[p.stem.lower()] = p
+        lookup[_normalize_key(p.stem)] = p
+        lookup.setdefault(_slugify(p.stem), p)
+
+    ordered_specs: List[Tuple[Path, str]] = []
+    seen_paths: set[Path] = set()
+
+    sidebar_file = wiki_dir / "_Sidebar.md"
+    if sidebar_file.is_file():
+        sidebar_text = sidebar_file.read_text(encoding="utf-8")
+        for label, target in _parse_sidebar_entries(sidebar_text):
+            key = _normalize_key(target)
+            matched = (
+                lookup.get(target)
+                or lookup.get(target.lower())
+                or lookup.get(key)
+                or lookup.get(_slugify(target))
+            )
+            if matched is None or matched in seen_paths:
+                continue
+            if not include_tutorials and key.startswith("tutorial"):
+                continue
+            seen_paths.add(matched)
+            ordered_specs.append((matched, label))
+
+    # Ensure Home.md is first if present and not already added
+    home_file = lookup.get("home")
+    if home_file is not None and home_file not in seen_paths:
+        seen_paths.add(home_file)
+        ordered_specs.insert(0, (home_file, "Home"))
+
+    # Only fall back to scanning all *.md files when no _Sidebar.md manifest exists
+    if not sidebar_file.is_file():
+        for p in all_md:
+            if p in seen_paths or p.stem.lower() == "all_files":
+                continue
+            if not include_tutorials and _normalize_key(p.stem).startswith("tutorial"):
+                continue
+            seen_paths.add(p)
+            ordered_specs.append((p, p.stem.replace("-", " ")))
+
+    pages: List[WikiPage] = []
+    target_to_slug: Dict[str, str] = {}
+    for path, sidebar_label in ordered_specs:
+        md_text = path.read_text(encoding="utf-8")
+        slug = _slugify(path.stem)
+        heading_title = _extract_first_heading(md_text, sidebar_label)
+        page = WikiPage(
+            path=path,
+            slug=slug,
+            sidebar_title=sidebar_label,
+            heading_title=heading_title,
+            markdown=md_text,
+        )
+        pages.append(page)
+        target_to_slug[_normalize_key(path.stem)] = slug
+        target_to_slug[_normalize_key(sidebar_label)] = slug
+        target_to_slug[_normalize_key(heading_title)] = slug
+
+    return pages, target_to_slug
+
+
+class _WikiConverter:
+    """Self-contained Markdown + LaTeX + local asset renderer for ``Polarimetry.wiki``."""
+
+    def __init__(
+        self,
+        wiki_dir: Path,
+        repo_root: Path,
+        target_to_slug: Dict[str, str],
+    ) -> None:
+        self.wiki_dir = wiki_dir
+        self.repo_root = repo_root
+        self.target_to_slug = target_to_slug
+        self._math_cache: Dict[Tuple[str, bool], str] = {}
+        self._image_cache: Dict[str, Optional[str]] = {}
+
+    # ------------------------------------------------------------------
+    # Images, badges & math rendering
+    # ------------------------------------------------------------------
+
+    def _encode_local_image(self, path: Path, *, max_width: int = 1400) -> Optional[str]:
+        if not path.is_file():
+            return None
+        suffix = path.suffix.lower()
+        if suffix == ".svg":
+            raw = path.read_bytes()
+            return "data:image/svg+xml;base64," + base64.b64encode(raw).decode("ascii")
+        try:
+            with Image.open(path) as im:
+                if im.width > max_width:
+                    new_h = max(1, int(round(im.height * (max_width / im.width))))
+                    im = im.resize((max_width, new_h), Image.Resampling.LANCZOS)
                 buf = io.BytesIO()
-                rgba.save(buf, format="PNG")
-                return _png_data_uri(buf.getvalue())
-    return ""
+                if suffix in (".jpg", ".jpeg") and im.mode in ("RGB", "L"):
+                    im.save(buf, format="JPEG", quality=90, optimize=True)
+                    mime = "image/jpeg"
+                else:
+                    im.convert("RGBA").save(buf, format="PNG", optimize=True)
+                    mime = "image/png"
+                return f"data:{mime};base64," + base64.b64encode(buf.getvalue()).decode(
+                    "ascii"
+                )
+        except Exception:
+            mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            return f"data:{mime};base64," + base64.b64encode(path.read_bytes()).decode(
+                "ascii"
+            )
+
+    def resolve_image_uri(self, src: str) -> Optional[str]:
+        key = src.strip()
+        if key in self._image_cache:
+            return self._image_cache[key]
+
+        result: Optional[str] = None
+        if key.startswith("data:"):
+            result = key
+        else:
+            rel_path: Optional[str] = None
+            for prefix in _WIKI_RAW_PREFIXES:
+                if key.startswith(prefix):
+                    rel_path = unquote(key[len(prefix) :]).lstrip("/")
+                    break
+            if rel_path is not None:
+                for base in (self.repo_root, self.wiki_dir, ROOT_DIR):
+                    cand = base / rel_path
+                    if cand.is_file():
+                        result = self._encode_local_image(cand)
+                        break
+            elif not key.startswith(("http://", "https://")):
+                rel = unquote(key).lstrip("./")
+                for base in (self.wiki_dir, self.repo_root, ROOT_DIR):
+                    cand = base / rel
+                    if cand.is_file():
+                        result = self._encode_local_image(cand)
+                        break
+            else:
+                # Keep remote URL if not found locally
+                result = key
+
+        self._image_cache[key] = result
+        return result
+
+    @staticmethod
+    def _render_shield_badge(url: str, alt: str = "") -> Optional[str]:
+        """Render Shields.io or Software Heritage badges as crisp offline HTML pills."""
+        m_swh = re.match(r"^https://archive\.softwareheritage\.org/badge/", url)
+        if m_swh:
+            return (
+                '<span class="badge">'
+                '<span class="k">SWH</span>'
+                '<span class="v" style="background:#D94A38">archived</span>'
+                "</span>"
+            )
+        m = re.match(r"^https://img\.shields\.io/badge/(.+?)(?:\?.*)?$", url)
+        if not m:
+            return None
+        spec = m.group(1)
+        # Split on single '-' (keeping '--' as escaped literal hyphen)
+        parts = re.split(r"(?<!-)-(?!-)", spec)
+        if len(parts) >= 3:
+            color_tok = parts[-1]
+            val_tok = "-".join(parts[1:-1])
+            key_tok = parts[0]
+        elif len(parts) == 2:
+            key_tok, val_tok, color_tok = alt or "info", parts[0], parts[1]
+        else:
+            return None
+
+        def _unescape(tok: str) -> str:
+            t = unquote(tok).replace("--", "-").replace("__", "_").replace("_", " ")
+            return html.escape(t)
+
+        bg = _SHIELD_COLOR_MAP.get(color_tok.lower(), f"#{color_tok}" if re.fullmatch(r"[0-9a-fA-F]{6}", color_tok) else "#1E75C9")
+        return (
+            '<span class="badge">'
+            f'<span class="k">{_unescape(key_tok)}</span>'
+            f'<span class="v" style="background:{bg}">{_unescape(val_tok)}</span>'
+            "</span>"
+        )
+
+    @staticmethod
+    def _normalize_latex(expr: str) -> str:
+        s = expr.strip()
+        # Normalize common LaTeX constructs for Matplotlib mathtext (preserve outer braces)
+        s = re.sub(r"\{\\bf\s+([^{}]+)\}", r"{\\mathbf{\1}}", s)
+        s = re.sub(r"\{\\rm\s+([^{}]+)\}", r"{\\mathrm{\1}}", s)
+        s = re.sub(r"\\text\{([^{}]+)\}", r"\\mathrm{\1}", s)
+        s = re.sub(r"\\operatorname\{([^{}]+)\}", r"\\mathrm{\1}", s)
+        s = s.replace(r"\bf ", r"\mathbf ")
+        s = s.replace(r"\rm ", r"\mathrm ")
+        return s
+
+    def render_math_html(self, expr: str, *, display: bool = False) -> str:
+        cache_key = (expr.strip(), display)
+        if cache_key in self._math_cache:
+            return self._math_cache[cache_key]
+
+        norm = self._normalize_latex(expr)
+        dpi = 240
+        fontsize = 11.2 if display else 10.0
+        try:
+            fig = plt.figure(figsize=(0.1, 0.1), dpi=dpi)
+            fig.patch.set_alpha(0.0)
+            fig.text(
+                0.0,
+                0.0,
+                f"${norm}$",
+                fontsize=fontsize,
+                color="#1F242D",
+                usetex=False,
+                math_fontfamily="cm",
+            )
+            buf = io.BytesIO()
+            fig.savefig(
+                buf,
+                format="png",
+                dpi=dpi,
+                bbox_inches="tight",
+                pad_inches=0.018,
+                transparent=True,
+            )
+            plt.close(fig)
+            raw = buf.getvalue()
+            with Image.open(io.BytesIO(raw)) as im:
+                h_pt = im.height * 72.0 / dpi
+            uri = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+            alt = html.escape(expr.strip())
+            if display:
+                out = (
+                    f'<div class="math-block">'
+                    f'<img src="{uri}" alt="{alt}" style="height:{h_pt:.2f}pt;"/>'
+                    f"</div>"
+                )
+            else:
+                # Taller inline formulas (fractions/roots) sit centered; short symbols align to baseline
+                valign = "-0.34em" if h_pt > 17.5 else "-0.16em"
+                out = (
+                    f'<img class="math-inline" src="{uri}" alt="{alt}" '
+                    f'style="height:{h_pt:.2f}pt;vertical-align:{valign};"/>'
+                )
+        except Exception:
+            out = f'<code class="math-fallback">{html.escape(expr.strip())}</code>'
+
+        self._math_cache[cache_key] = out
+        return out
+
+    # ------------------------------------------------------------------
+    # Link & raw HTML helpers
+    # ------------------------------------------------------------------
+
+    def rewrite_href(self, href: str) -> str:
+        raw = href.strip()
+        if not raw:
+            return "#"
+        if raw.startswith("#"):
+            return raw
+
+        # Rewrite relative mp4 tutorial links to GitHub raw URL
+        m_vid = re.match(r"^\./Tutorial(\d+)_v3\.mp4$", raw, flags=re.IGNORECASE)
+        if m_vid:
+            return f"{_TUTORIAL_VIDEO_BASE}Tutorial-{m_vid.group(1)}.mp4"
+
+        if raw.startswith(_WIKI_WEB_PREFIX):
+            rel = raw[len(_WIKI_WEB_PREFIX) :]
+            page_part, _, frag = rel.partition("#")
+            slug = self.target_to_slug.get(_normalize_key(page_part))
+            if slug:
+                return f"#page-{slug}--{_slugify(frag)}" if frag else f"#page-{slug}"
+            return raw
+
+        if raw.startswith(("http://", "https://", "mailto:")):
+            return raw
+
+        # Internal relative wiki link: ./Page-Name or ./Page-Name#section
+        page_part, _, frag = raw.lstrip("./").partition("#")
+        slug = self.target_to_slug.get(_normalize_key(page_part))
+        if slug:
+            return f"#page-{slug}--{_slugify(frag)}" if frag else f"#page-{slug}"
+        return raw
+
+    def _rewrite_html_images_and_links(self, raw_html: str) -> str:
+        # Unwrap <picture>...<img ...></picture> to its light-mode <img>
+        def _unwrap_picture(m: re.Match[str]) -> str:
+            inner = m.group(1)
+            img_m = re.search(r"<img\b[^>]*>", inner, flags=re.IGNORECASE)
+            return img_m.group(0) if img_m else ""
+
+        text = re.sub(
+            r"<picture\b[^>]*>(.*?)</picture>",
+            _unwrap_picture,
+            raw_html,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+
+        # Rewrite <img src="..."> to embedded data URI (or offline badge)
+        def _fix_img(m: re.Match[str]) -> str:
+            tag = m.group(0)
+            src_m = re.search(r'\bsrc=(["\'])(.*?)\1', tag, flags=re.IGNORECASE)
+            if not src_m:
+                return tag
+            orig_src = src_m.group(2)
+            alt_m = re.search(r'\balt=(["\'])(.*?)\1', tag, flags=re.IGNORECASE)
+            alt = alt_m.group(2) if alt_m else ""
+            badge = self._render_shield_badge(orig_src, alt=alt)
+            if badge is not None:
+                return badge
+            resolved = self.resolve_image_uri(orig_src)
+            if resolved is None:
+                return tag
+            return tag[: src_m.start(2)] + resolved + tag[src_m.end(2) :]
+
+        text = re.sub(r"<img\b[^>]*>", _fix_img, text, flags=re.IGNORECASE)
+
+        # Rewrite internal wiki <a href="...">
+        def _fix_a(m: re.Match[str]) -> str:
+            tag = m.group(0)
+            href_m = re.search(r'\bhref=(["\'])(.*?)\1', tag, flags=re.IGNORECASE)
+            if not href_m:
+                return tag
+            new_href = self.rewrite_href(href_m.group(2))
+            return tag[: href_m.start(2)] + new_href + tag[href_m.end(2) :]
+
+        text = re.sub(r"<a\b[^>]*>", _fix_a, text, flags=re.IGNORECASE)
+        return text
+
+    # ------------------------------------------------------------------
+    # Inline Markdown parser
+    # ------------------------------------------------------------------
+
+    def render_inline(self, text: str) -> str:
+        tokens: List[str] = []
+
+        def _stash(fragment: str) -> str:
+            idx = len(tokens)
+            tokens.append(fragment)
+            return f"\x00TOK{idx}\x00"
+
+        # 1. Pre-normalize <picture>...</picture>
+        text = self._rewrite_html_images_and_links(text)
+
+        # 2. Protect GitHub backtick math $`...`$ before inline code
+        def _sub_bt_math(m: re.Match[str]) -> str:
+            return _stash(self.render_math_html(m.group(1), display=False))
+
+        text = re.sub(r"\$`([^`]+)`\$", _sub_bt_math, text)
+
+        # 3. Protect inline code spans `...`
+        def _sub_code(m: re.Match[str]) -> str:
+            return _stash(f"<code>{html.escape(m.group(1))}</code>")
+
+        text = re.sub(r"`([^`]+)`", _sub_code, text)
+
+        # 4. Protect linked badges/images [![alt](img)](href)
+        def _sub_linked_img(m: re.Match[str]) -> str:
+            alt, img_url, href = m.group(1), m.group(2).strip(), m.group(3).strip()
+            badge = self._render_shield_badge(img_url, alt=alt)
+            if badge is not None:
+                return _stash(f'<a href="{html.escape(self.rewrite_href(href))}">{badge}</a>')
+            uri = self.resolve_image_uri(img_url) or img_url
+            return _stash(
+                f'<a href="{html.escape(self.rewrite_href(href))}">'
+                f'<img src="{uri}" alt="{html.escape(alt)}"/></a>'
+            )
+
+        text = re.sub(
+            r"\[!\[([^\]]*)\]\(([^)]+)\)\]\(([^)]+)\)", _sub_linked_img, text
+        )
+
+        # 5. Protect standalone images ![alt](img)
+        def _sub_img(m: re.Match[str]) -> str:
+            alt, img_url = m.group(1), m.group(2).strip()
+            badge = self._render_shield_badge(img_url, alt=alt)
+            if badge is not None:
+                return _stash(badge)
+            uri = self.resolve_image_uri(img_url) or img_url
+            return _stash(f'<img src="{uri}" alt="{html.escape(alt)}"/>')
+
+        text = re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", _sub_img, text)
+
+        # 6. Protect inline HTML tags & entities so escaping doesn't break them
+        text = re.sub(
+            r"</?(?:img|a|sub|sup|strong|em|b|i|code|br|span)\b[^>]*>",
+            lambda m: _stash(m.group(0)),
+            text,
+            flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"&(?:[a-zA-Z]+|#\d+|#x[0-9a-fA-F]+);",
+            lambda m: _stash(m.group(0)),
+            text,
+        )
+
+        # 7. Protect inline LaTeX math $...$ (single line, non-empty)
+        def _sub_math(m: re.Match[str]) -> str:
+            return _stash(self.render_math_html(m.group(1), display=False))
+
+        text = re.sub(
+            r"(?<!\\)\$(?!\$)(?!\s)([^$\n]+?)(?<!\s)(?<!\\)\$",
+            _sub_math,
+            text,
+        )
+
+        # 8. Protect wiki links [[Label|Target]] and [[Target]]
+        def _sub_wikilink(m: re.Match[str]) -> str:
+            inner = m.group(1).strip()
+            if "|" in inner:
+                label, target = (p.strip() for p in inner.split("|", 1))
+            else:
+                label, target = inner, inner
+            href = self.rewrite_href(f"./{target}")
+            return _stash(f'<a href="{html.escape(href)}">{html.escape(label)}</a>')
+
+        text = re.sub(r"\[\[([^\]]+)\]\]", _sub_wikilink, text)
+
+        # 9. Protect standard Markdown links [label](url) (allowing balanced parens in URL)
+        def _sub_mdlink(m: re.Match[str]) -> str:
+            raw_label, raw_url = m.group(1), m.group(2).strip()
+            href = self.rewrite_href(raw_url)
+            # Recursively format label (may contain bold/italic/code/math tokens)
+            formatted_label = self._format_emphasis(raw_label, tokens)
+            return _stash(f'<a href="{html.escape(href)}">{formatted_label}</a>')
+
+        text = re.sub(
+            r"\[([^\]]+)\]\(([^()\s]+(?:\([^()\s]*\)[^()\s]*)*)\)",
+            _sub_mdlink,
+            text,
+        )
+
+        # 10. Escape remaining raw text and apply emphasis + bare URL autolinks
+        result = self._format_emphasis(text, tokens)
+        return self._restore_tokens(result, tokens)
+
+    def _format_emphasis(self, text: str, tokens: List[str]) -> str:
+        # Escape &, <, > in plain text segments (placeholders use \x00TOK...\x00)
+        escaped = html.escape(text, quote=False)
+        # Bare URLs not already inside links
+        escaped = re.sub(
+            r"(?<!\x00)(https?://[^\s<>()]+[^\s<>().,;:])",
+            lambda m: f'<a href="{m.group(1)}">{m.group(1)}</a>',
+            escaped,
+        )
+        # Bold+italic ***...***
+        escaped = re.sub(r"\*\*\*([^\n*]+?)\*\*\*", r"<strong><em>\1</em></strong>", escaped)
+        # Bold **...**
+        escaped = re.sub(r"\*\*([^\n]+?)\*\*", r"<strong>\1</strong>", escaped)
+        # Italic *...* (not adjacent to spaces at edges)
+        escaped = re.sub(
+            r"(?<!\*)\*(?!\s)([^\n*]+?)(?<!\s)\*(?!\*)",
+            r"<em>\1</em>",
+            escaped,
+        )
+        # Strikethrough ~~...~~
+        escaped = re.sub(r"~~([^\n~]+?)~~", r"<del>\1</del>", escaped)
+        return escaped
+
+    @staticmethod
+    def _restore_tokens(text: str, tokens: List[str]) -> str:
+        # Restore iteratively in case a stashed link contained stashed math/code tokens
+        for _ in range(5):
+            if "\x00TOK" not in text:
+                break
+            text = re.sub(
+                r"\x00TOK(\d+)\x00",
+                lambda m: tokens[int(m.group(1))],
+                text,
+            )
+        return text
+
+    # ------------------------------------------------------------------
+    # Block-level Markdown parser
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_table_sep(line: str) -> bool:
+        stripped = line.strip()
+        if "|" not in stripped:
+            return False
+        cells = [c.strip() for c in stripped.strip("|").split("|")]
+        return bool(cells) and all(re.fullmatch(r":?-{3,}:?", c) for c in cells)
+
+    @staticmethod
+    def _split_table_row(line: str) -> List[str]:
+        s = line.strip()
+        if s.startswith("|"):
+            s = s[1:]
+        if s.endswith("|"):
+            s = s[:-1]
+        return [c.strip() for c in s.split("|")]
+
+    @staticmethod
+    def _list_marker(line: str) -> Optional[Tuple[int, str, str]]:
+        """Return ``(indent, 'ul'|'ol', content)`` if ``line`` starts a list item."""
+        m_ul = re.match(r"^(\s*)[-*+]\s+(.*)$", line)
+        if m_ul:
+            return (len(m_ul.group(1).expandtabs(4)), "ul", m_ul.group(2))
+        m_ol = re.match(r"^(\s*)\d+\.\s+(.*)$", line)
+        if m_ol:
+            return (len(m_ol.group(1).expandtabs(4)), "ol", m_ol.group(2))
+        return None
+
+    def convert_blocks(
+        self,
+        lines: Sequence[str],
+        *,
+        page_slug: str,
+        promote_first_h1: bool = False,
+    ) -> str:
+        out: List[str] = []
+        n = len(lines)
+        i = 0
+        saw_h1 = False
+
+        while i < n:
+            line = lines[i]
+            stripped = line.strip()
+
+            # Blank line or stray closing list tag in wiki source
+            if not stripped or stripped.lower() in ("</ol>", "</ul>"):
+                i += 1
+                continue
+
+            # Fenced code block
+            m_fence = re.match(r"^\s*(`{3,}|~{3,})\s*([^\s`]*)\s*$", line)
+            if m_fence:
+                fence_char = m_fence.group(1)[0]
+                fence_len = len(m_fence.group(1))
+                lang = m_fence.group(2).strip()
+                i += 1
+                code_lines: List[str] = []
+                while i < n:
+                    if re.match(
+                        rf"^\s*{re.escape(fence_char)}{{{fence_len},}}\s*$",
+                        lines[i],
+                    ):
+                        i += 1
+                        break
+                    code_lines.append(lines[i])
+                    i += 1
+                # Dedent common leading spaces if block was indented
+                non_empty = [ln for ln in code_lines if ln.strip()]
+                if non_empty:
+                    min_indent = min(len(ln) - len(ln.lstrip(" ")) for ln in non_empty)
+                    code_lines = [ln[min_indent:] if len(ln) >= min_indent else ln for ln in code_lines]
+                cls = f' class="lang-{html.escape(lang)}"' if lang else ""
+                out.append(f"<pre><code{cls}>{html.escape(chr(10).join(code_lines))}</code></pre>")
+                continue
+
+            # Display math block $$...$$
+            if stripped.startswith("$$"):
+                if stripped.endswith("$$") and len(stripped) > 4:
+                    out.append(self.render_math_html(stripped[2:-2], display=True))
+                    i += 1
+                    continue
+                math_lines = [stripped[2:]]
+                i += 1
+                while i < n:
+                    if lines[i].strip().endswith("$$"):
+                        math_lines.append(lines[i].strip()[:-2])
+                        i += 1
+                        break
+                    math_lines.append(lines[i])
+                    i += 1
+                out.append(self.render_math_html(" ".join(math_lines), display=True))
+                continue
+
+            # Horizontal rule
+            if re.fullmatch(r"(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,}", stripped):
+                out.append("<hr />")
+                i += 1
+                continue
+
+            # ATX Heading
+            m_h = re.match(r"^(#{1,6})\s+(.+?)\s*#*$", stripped)
+            if m_h:
+                level = len(m_h.group(1))
+                raw_title = m_h.group(2)
+                inner_html = self.render_inline(raw_title)
+                h_slug = _slugify(raw_title)
+                if level == 1 and promote_first_h1 and not saw_h1:
+                    saw_h1 = True
+                    out.append(f'<h1 class="wiki-page-title">{inner_html}</h1>')
+                else:
+                    # Shift headings down by 1 inside sections so H1 is reserved for page titles
+                    render_level = min(6, level + 1) if (promote_first_h1 and level == 1) else level
+                    anchor_id = f"page-{page_slug}--{h_slug}"
+                    out.append(
+                        f'<h{render_level} id="{anchor_id}">{inner_html}</h{render_level}>'
+                    )
+                i += 1
+                continue
+
+            # Standalone HTML anchor <a id="..."></a>
+            m_anchor = re.fullmatch(r'<a\s+id="([^"]+)">\s*</a>', stripped, flags=re.IGNORECASE)
+            if m_anchor:
+                anchor_id = f"page-{page_slug}--{_slugify(m_anchor.group(1))}"
+                out.append(f'<a id="{anchor_id}"></a>')
+                i += 1
+                continue
+
+            # Raw HTML block (<table ...>, <p align=...>, <div ...>, <details ...>)
+            m_html_block = re.match(
+                r"^<(table|p|div|details)\b[^>]*>", stripped, flags=re.IGNORECASE
+            )
+            if m_html_block:
+                tag = m_html_block.group(1).lower()
+                block_lines = [line]
+                i += 1
+                close_pat = re.compile(rf"</{tag}\s*>", flags=re.IGNORECASE)
+                if not close_pat.search(line):
+                    while i < n:
+                        block_lines.append(lines[i])
+                        if close_pat.search(lines[i]):
+                            i += 1
+                            break
+                        i += 1
+                raw_block = "\n".join(block_lines)
+                out.append(self._rewrite_html_images_and_links(raw_block))
+                continue
+
+            # Blockquote or GitHub Alert (> [!NOTE], > [!TIP], > [!IMPORTANT], > [!CAUTION], > [!WARNING])
+            if stripped.startswith(">"):
+                q_lines: List[str] = []
+                while i < n and lines[i].lstrip().startswith(">"):
+                    q_content = re.sub(r"^\s*>\s?", "", lines[i])
+                    q_lines.append(q_content)
+                    i += 1
+                alert_match = (
+                    re.match(
+                        r"^\s*\[!(NOTE|TIP|IMPORTANT|CAUTION|WARNING)\]\s*$",
+                        q_lines[0],
+                        flags=re.IGNORECASE,
+                    )
+                    if q_lines
+                    else None
+                )
+                if alert_match:
+                    kind = alert_match.group(1).upper()
+                    body_html = self.convert_blocks(
+                        q_lines[1:], page_slug=page_slug, promote_first_h1=False
+                    )
+                    out.append(
+                        f'<div class="callout callout-{kind.lower()}">'
+                        f'<div class="callout-title">{kind.title()}</div>'
+                        f"{body_html}</div>"
+                    )
+                else:
+                    body_html = self.convert_blocks(
+                        q_lines, page_slug=page_slug, promote_first_h1=False
+                    )
+                    out.append(f"<blockquote>{body_html}</blockquote>")
+                continue
+
+            # GFM Pipe Table
+            if "|" in line and i + 1 < n and self._is_table_sep(lines[i + 1]):
+                headers = self._split_table_row(line)
+                sep_cells = self._split_table_row(lines[i + 1])
+                aligns: List[str] = []
+                for sc in sep_cells:
+                    if sc.startswith(":") and sc.endswith(":"):
+                        aligns.append("center")
+                    elif sc.endswith(":"):
+                        aligns.append("right")
+                    else:
+                        aligns.append("left")
+                i += 2
+                rows: List[List[str]] = []
+                while i < n and lines[i].strip() and "|" in lines[i]:
+                    rows.append(self._split_table_row(lines[i]))
+                    i += 1
+                tbl_parts = ["<table><thead><tr>"]
+                for idx_c, h_cell in enumerate(headers):
+                    al = aligns[idx_c] if idx_c < len(aligns) else "left"
+                    tbl_parts.append(
+                        f'<th style="text-align:{al}">{self.render_inline(h_cell)}</th>'
+                    )
+                tbl_parts.append("</tr></thead><tbody>")
+                for row in rows:
+                    tbl_parts.append("<tr>")
+                    for idx_c in range(max(len(headers), len(row))):
+                        cell = row[idx_c] if idx_c < len(row) else ""
+                        al = aligns[idx_c] if idx_c < len(aligns) else "left"
+                        tbl_parts.append(
+                            f'<td style="text-align:{al}">{self.render_inline(cell)}</td>'
+                        )
+                    tbl_parts.append("</tr>")
+                tbl_parts.append("</tbody></table>")
+                out.append("".join(tbl_parts))
+                continue
+
+            # Ordered / Unordered Lists (with nesting, sub-blocks, code fences, blockquotes)
+            first_marker = self._list_marker(line)
+            if first_marker is not None:
+                base_indent, list_tag, _ = first_marker
+                items: List[List[str]] = []
+                while i < n:
+                    cur = lines[i]
+                    if not cur.strip():
+                        # Peek ahead: keep going if next non-blank line continues this list
+                        j = i + 1
+                        while j < n and not lines[j].strip():
+                            j += 1
+                        if j >= n:
+                            break
+                        nxt = lines[j]
+                        nxt_m = self._list_marker(nxt)
+                        nxt_indent = len(nxt.expandtabs(4)) - len(nxt.expandtabs(4).lstrip(" "))
+                        if (nxt_m is not None and nxt_m[0] == base_indent and nxt_m[1] == list_tag) or (
+                            nxt_indent > base_indent
+                        ):
+                            if items:
+                                items[-1].append("")
+                            i += 1
+                            continue
+                        break
+
+                    m_cur = self._list_marker(cur)
+                    cur_indent = len(cur.expandtabs(4)) - len(cur.expandtabs(4).lstrip(" "))
+                    if m_cur is not None and m_cur[0] == base_indent and m_cur[1] == list_tag:
+                        items.append([m_cur[2]])
+                        i += 1
+                        continue
+                    if cur_indent > base_indent and items:
+                        # Handle fenced code blocks inside list items verbatim
+                        stripped_item_line = cur.expandtabs(4)[min(cur_indent, base_indent + 2) :]
+                        items[-1].append(stripped_item_line)
+                        if re.match(r"^\s*(`{3,}|~{3,})", cur):
+                            fence_ch = re.match(r"^\s*(`{3,}|~{3,})", cur).group(1)  # type: ignore[union-attr]
+                            i += 1
+                            while i < n:
+                                ln_exp = lines[i].expandtabs(4)
+                                items[-1].append(
+                                    ln_exp[min(len(ln_exp) - len(ln_exp.lstrip(" ")), base_indent + 2) :]
+                                    if ln_exp.strip()
+                                    else ""
+                                )
+                                if re.match(
+                                    rf"^\s*{re.escape(fence_ch[0])}{{{len(fence_ch)},}}\s*$",
+                                    lines[i],
+                                ):
+                                    i += 1
+                                    break
+                                i += 1
+                            continue
+                        i += 1
+                        continue
+                    # Soft-wrapped continuation line for a tight list item (e.g. Publications.md)
+                    cur_stripped = cur.strip()
+                    if (
+                        m_cur is None
+                        and items
+                        and not cur_stripped.startswith(("#", ">", "|", "<", "---", "***"))
+                        and not self._list_marker(cur)
+                    ):
+                        # Only fold if directly following previous non-blank line in item
+                        if items[-1] and items[-1][-1].strip():
+                            items[-1][-1] = items[-1][-1] + " " + cur_stripped
+                            i += 1
+                            continue
+                    break
+
+                li_html: List[str] = []
+                for item_lines in items:
+                    # Single simple line -> inline; multi-line -> recursive blocks
+                    non_blank = [ln for ln in item_lines if ln.strip()]
+                    if len(non_blank) == 1 and not re.match(
+                        r"^\s*(?:[-*+]|\d+\.|>|`|~)", non_blank[0]
+                    ):
+                        li_html.append(f"<li>{self.render_inline(non_blank[0])}</li>")
+                    else:
+                        first_line = item_lines[0]
+                        rest = item_lines[1:]
+                        # Dedent rest lines relative to their minimum indentation
+                        rest_non_empty = [ln for ln in rest if ln.strip()]
+                        if rest_non_empty:
+                            min_sp = min(
+                                len(ln.expandtabs(4)) - len(ln.expandtabs(4).lstrip(" "))
+                                for ln in rest_non_empty
+                            )
+                            rest = [
+                                ln.expandtabs(4)[min_sp:] if ln.strip() else ""
+                                for ln in rest
+                            ]
+                        rest_html = self.convert_blocks(
+                            rest, page_slug=page_slug, promote_first_h1=False
+                        )
+                        li_html.append(
+                            f"<li>{self.render_inline(first_line)}{rest_html}</li>"
+                        )
+                out.append(f"<{list_tag}>{''.join(li_html)}</{list_tag}>")
+                continue
+
+            # Paragraph (collect consecutive plain lines)
+            para_lines: List[str] = []
+            while i < n:
+                cur = lines[i]
+                cur_s = cur.strip()
+                if not cur_s:
+                    break
+                if (
+                    re.match(r"^(#{1,6})\s+", cur_s)
+                    or re.match(r"^\s*(`{3,}|~{3,})", cur)
+                    or cur_s.startswith((">", "$$"))
+                    or re.fullmatch(r"(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,}", cur_s)
+                    or re.match(r"^<(table|p|div|details)\b[^>]*>", cur_s, flags=re.IGNORECASE)
+                    or self._list_marker(cur) is not None
+                    or ("|" in cur and i + 1 < n and self._is_table_sep(lines[i + 1]))
+                ):
+                    break
+                para_lines.append(cur)
+                i += 1
+
+            if para_lines:
+                # Preserve intentional Markdown hard line breaks (2+ trailing spaces)
+                pieces: List[str] = []
+                for idx_p, pl in enumerate(para_lines):
+                    hard_br = pl.endswith("  ") and idx_p < len(para_lines) - 1
+                    rendered_line = self.render_inline(pl.strip())
+                    pieces.append(rendered_line + ("<br />" if hard_br else " "))
+                joined = "".join(pieces).strip()
+                # Wrap badge-only paragraphs in a flex row so Shields align cleanly
+                if re.fullmatch(
+                    r'(?:\s*(?:<a\b[^>]*>)?<span class="badge">.*?</span>(?:</a>)?\s*)+',
+                    joined,
+                ):
+                    out.append(f'<div class="badges">{joined}</div>')
+                else:
+                    out.append(f"<p>{joined}</p>")
+            else:
+                i += 1
+
+        return "\n".join(out)
+
+    def render_page(self, page: WikiPage, *, is_home: bool = False) -> str:
+        lines = page.markdown.splitlines()
+        body = self.convert_blocks(
+            lines,
+            page_slug=page.slug,
+            promote_first_h1=not is_home,
+        )
+        if not is_home and '<h1 class="wiki-page-title">' not in body:
+            body = (
+                f'<h1 class="wiki-page-title">{html.escape(page.sidebar_title)}</h1>\n'
+                + body
+            )
+        section_cls = "wiki-page wiki-home" if is_home else "wiki-page"
+        back_top = "" if is_home else '<div class="back-top"><a href="#top">Back to Top &#8593;</a></div>'
+        return (
+            f'<section class="{section_cls}" id="page-{page.slug}">\n'
+            f"{body}\n"
+            f"{back_top}\n"
+            "</section>"
+        )
 
 
-def _render_formula_uri(latex: str, fontsize: int = 12) -> str:
-    """Render a LaTeX math expression to a crisp transparent PNG data URI."""
-    fig = plt.figure(figsize=(0.1, 0.1), dpi=240)
-    fig.patch.set_alpha(0.0)
-    fig.text(
-        0.0,
-        0.0,
-        f"${latex}$",
-        fontsize=fontsize,
-        color="#1B1E23",
-        usetex=False,
-        math_fontfamily="cm",
+def _render_toc(pages: Sequence[WikiPage]) -> str:
+    items: List[str] = []
+    for idx, page in enumerate(pages):
+        if page.slug == "home":
+            continue
+        items.append(
+            f'<li><a href="#page-{page.slug}">{html.escape(page.sidebar_title)}</a></li>'
+        )
+    return (
+        '<section class="toc-section">\n'
+        "  <h2>Table of Contents</h2>\n"
+        f'  <ol class="toc-grid">{"".join(items)}</ol>\n'
+        "</section>"
     )
-    buf = io.BytesIO()
-    fig.savefig(
-        buf,
-        format="png",
-        dpi=240,
-        bbox_inches="tight",
-        pad_inches=0.04,
-        transparent=True,
+
+
+def build_html_from_wiki(
+    wiki_dir: Optional[Path] = None,
+    *,
+    include_tutorials: bool = True,
+) -> Tuple[str, List[WikiPage]]:
+    """Compile ``Polarimetry.wiki`` pages into a self-contained HTML document."""
+    resolved_wiki = resolve_wiki_dir(wiki_dir)
+    pages, target_to_slug = discover_wiki_pages(
+        resolved_wiki, include_tutorials=include_tutorials
     )
-    plt.close(fig)
-    return _png_data_uri(buf.getvalue())
+    if not pages:
+        raise RuntimeError(f"No Markdown pages found in {resolved_wiki}")
 
-
-def _render_colorbar_uri(cmap_name: str) -> str:
-    """Render a crisp horizontal colorbar strip matching PyPOLAR's colormaps."""
-    cmap = cc.cm.colorwheel if cmap_name == "colorwheel" else mpl.colormaps[cmap_name]
-    grad = np.linspace(0.0, 1.0, 256)[np.newaxis, :]
-    fig, ax = plt.subplots(figsize=(2.2, 0.28), dpi=200)
-    ax.imshow(grad, aspect="auto", cmap=cmap)
-    ax.set_xticks([])
-    ax.set_yticks([])
-    for spine in ax.spines.values():
-        spine.set_edgecolor("#444A57")
-        spine.set_linewidth(0.8)
-    fig.subplots_adjust(left=0.01, right=0.99, top=0.95, bottom=0.05)
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=200)
-    plt.close(fig)
-    return _png_data_uri(buf.getvalue())
-
-
-def _render_angle_diagram_uri() -> str:
-    """Render the in-plane orientation convention diagram (X/Y numbering + CCW rho)."""
-    fig, ax = plt.subplots(figsize=(4.2, 3.6), dpi=220)
-    fig.patch.set_facecolor("white")
-
-    # Subtle dark microscopy-like backdrop with synthetic filament glow
-    yy, xx = np.mgrid[0:220, 0:220].astype(float)
-    bg = np.full((220, 220), 22.0)
-    cx, cy = 110.0, 118.0
-    dx, dy = xx - cx, yy - cy
-    r = np.hypot(dx, dy)
-    bg += 55.0 * np.exp(-((r - 58.0) ** 2) / (2.0 * 14.0**2)) * (dx > -45)
-    bg += 28.0 * np.exp(-(r**2) / (2.0 * 52.0**2))
-    ax.imshow(bg, cmap="gray", vmin=0, vmax=255, extent=(0, 220, 220, 0))
-
-    # Horizontal reference line & oriented dipole stick
-    ax.axhline(126, color="white", linewidth=1.4, alpha=0.9)
-    p0 = (78, 162)
-    p1 = (162, 74)
-    ax.plot([p0[0], p1[0]], [p0[1], p1[1]], color="#32D74B", linewidth=3.4, solid_capstyle="round")
-
-    # Counter-clockwise arc from +X to stick
-    from matplotlib.patches import Arc
-
-    arc = Arc((112, 126), 66, 66, angle=0, theta1=314, theta2=360, color="white", lw=1.8)
-    ax.add_patch(arc)
-    ax.annotate(
-        "",
-        xy=(136, 102),
-        xytext=(141, 109),
-        arrowprops=dict(arrowstyle="->", color="white", lw=1.6),
+    converter = _WikiConverter(
+        wiki_dir=resolved_wiki,
+        repo_root=REPO_ROOT,
+        target_to_slug=target_to_slug,
     )
-    ax.text(150, 114, r"$\rho$", color="white", fontsize=15, fontweight="bold")
-    ax.text(210, 18, "Field of view", color="white", fontsize=11, ha="right", va="top")
 
-    ax.set_xlim(-22, 226)
-    ax.set_ylim(242, -8)
-    ax.axis("off")
+    sections: List[str] = []
+    for idx, page in enumerate(pages):
+        is_home = page.slug == "home"
+        sections.append(converter.render_page(page, is_home=is_home))
+        if is_home and len(pages) > 1:
+            sections.append(_render_toc(pages))
 
-    # X and Y pixel numbering arrows outside FOV
-    ax.annotate(
-        "",
-        xy=(222, 232),
-        xytext=(0, 232),
-        arrowprops=dict(arrowstyle="->", color="#1B1E23", lw=1.8),
-    )
-    ax.text(110, 244, "X pixel numbering", color="#1B1E23", fontsize=10, ha="center", va="top")
-    ax.annotate(
-        "",
-        xy=(-10, 222),
-        xytext=(-10, 0),
-        arrowprops=dict(arrowstyle="->", color="#1B1E23", lw=1.8),
-    )
-    ax.text(-20, 110, "Y pixel numbering", color="#1B1E23", fontsize=10, ha="right", va="center", rotation=90)
+    if pages[0].slug != "home" and len(pages) > 1:
+        sections.insert(0, _render_toc(pages))
 
-    fig.subplots_adjust(left=0.05, right=0.98, top=0.98, bottom=0.06)
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=220, facecolor="white")
-    plt.close(fig)
-    return _png_data_uri(buf.getvalue())
-
-
-def _render_whitelight_mask_uri() -> str:
-    """Render an example 4-quadrant Fiji whitelight mask."""
-    fig, ax = plt.subplots(figsize=(2.0, 2.0), dpi=200)
-    ax.set_facecolor("black")
-    fig.patch.set_facecolor("black")
-    for cx, cy in ((0.27, 0.73), (0.73, 0.73), (0.27, 0.27), (0.73, 0.27)):
-        ax.add_patch(plt.Circle((cx, cy), 0.19, color="white"))
-    ax.set_xlim(0, 1)
-    ax.set_ylim(0, 1)
-    ax.set_aspect("equal")
-    ax.axis("off")
-    fig.subplots_adjust(left=0, right=1, top=1, bottom=0)
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=200, facecolor="black")
-    plt.close(fig)
-    return _png_data_uri(buf.getvalue())
-
-
-def _build_html() -> str:
-    logo_uri = _render_logo_uri()
-    angle_uri = _render_angle_diagram_uri()
-    wl_mask_uri = _render_whitelight_mask_uri()
-
-    cmaps: Dict[str, str] = {
-        name: _render_colorbar_uri(name)
-        for name in ("hsv", "colorwheel", "jet", "viridis", "plasma")
-    }
-
-    eq: Dict[str, str] = {
-        "1pf": _render_formula_uri(
-            r"I(\mathbf{x}, \alpha) = a_0(\mathbf{x}) + a_2(\mathbf{x})\cos 2\alpha + b_2(\mathbf{x})\sin 2\alpha",
-            fontsize=11,
-        ),
-        "cars_i": _render_formula_uri(
-            r"\sqrt{I(\mathbf{x}, \alpha)} = a_0(\mathbf{x}) + a_2(\mathbf{x})\cos 2\alpha + b_2(\mathbf{x})\sin 2\alpha + a_4(\mathbf{x})\cos 4\alpha + b_4(\mathbf{x})\sin 4\alpha",
-            fontsize=10,
-        ),
-        "srs_i": _render_formula_uri(
-            r"I(\mathbf{x}, \alpha) = a_0(\mathbf{x}) + a_2(\mathbf{x})\cos 2\alpha + b_2(\mathbf{x})\sin 2\alpha + a_4(\mathbf{x})\cos 4\alpha + b_4(\mathbf{x})\sin 4\alpha",
-            fontsize=10,
-        ),
-        "s2": _render_formula_uri(
-            r"S_2(\mathbf{x}) = 3\,\frac{\sqrt{a_2^2 + b_2^2}}{2 a_0}",
-            fontsize=11,
-        ),
-        "s4": _render_formula_uri(
-            r"S_4(\mathbf{x}) = 6\,\frac{\sqrt{a_4^2 + b_4^2}}{a_0}\cos 4(\phi - \rho), \quad \rho(\mathbf{x}) = \frac{1}{2}\operatorname{atan2}(b_2, a_2), \quad \phi(\mathbf{x}) = \frac{1}{4}\operatorname{atan2}(b_4, a_4)",
-            fontsize=10,
-        ),
-        "sshg": _render_formula_uri(
-            r"S_{\mathrm{SHG}}(\mathbf{x}) = -\frac{\sqrt{a_4^2 + b_4^2} - \sqrt{a_2^2 + b_2^2}}{2\left(\sqrt{a_4^2 + b_4^2} + \sqrt{a_2^2 + b_2^2}\right)} - 0.65",
-            fontsize=10,
-        ),
-    }
-
-    return f"""<!DOCTYPE html>
+    doc_html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -218,74 +1101,109 @@ def _build_html() -> str:
 <style>
   @page {{
     size: A4;
-    margin: 18mm 17mm 19mm 17mm;
+    margin: 16mm 16mm 17mm 16mm;
   }}
+  * {{ box-sizing: border-box; }}
   body {{
     font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", "Segoe UI", Arial, sans-serif;
-    font-size: 10.3pt;
+    font-size: 10pt;
     line-height: 1.52;
     color: #1F242D;
     margin: 0;
     padding: 0;
   }}
   a {{ color: #1A6EC7; text-decoration: none; }}
-  h1 {{
-    font-size: 24pt;
+  hr {{
+    border: none;
+    border-top: 1px solid #E5E9F0;
+    margin: 12px 0;
+  }}
+  .doc-meta-bar {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 8.6pt;
+    color: #5A6475;
+    border-bottom: 1.5px solid #FF7F4F;
+    padding-bottom: 6px;
+    margin-bottom: 14px;
+  }}
+  .wiki-page {{
+    page-break-before: always;
+  }}
+  .wiki-home {{
+    page-break-before: auto;
+  }}
+  h1, h1.wiki-page-title {{
+    font-size: 19pt;
     font-weight: 800;
     color: #15181C;
-    margin: 10px 0 8px 0;
-    letter-spacing: -0.3px;
+    margin: 4px 0 10px 0;
+    padding-bottom: 5px;
+    border-bottom: 2px solid #FF7F4F;
+    letter-spacing: -0.25px;
+    page-break-after: avoid;
   }}
   h2 {{
-    font-size: 16pt;
+    font-size: 13.5pt;
     font-weight: 700;
     color: #15181C;
-    margin: 22px 0 8px 0;
-    padding-bottom: 4px;
-    border-bottom: 1.5px solid #E5E9F0;
+    margin: 16px 0 6px 0;
+    padding-bottom: 3px;
+    border-bottom: 1px solid #E5E9F0;
     page-break-after: avoid;
   }}
   h3 {{
-    font-size: 11.8pt;
+    font-size: 11.2pt;
     font-weight: 700;
     color: #23272F;
-    margin: 14px 0 5px 0;
+    margin: 12px 0 4px 0;
     page-break-after: avoid;
   }}
-  p {{ margin: 6px 0 8px 0; }}
-  ul, ol {{ margin: 5px 0 10px 0; padding-left: 20px; }}
+  h4 {{
+    font-size: 10.3pt;
+    font-weight: 700;
+    color: #2E3440;
+    margin: 10px 0 4px 0;
+    page-break-after: avoid;
+  }}
+  p {{ margin: 5px 0 8px 0; }}
+  ul, ol {{ margin: 4px 0 9px 0; padding-left: 20px; }}
   li {{ margin-bottom: 4px; }}
+  li > ul, li > ol {{ margin-top: 3px; margin-bottom: 4px; }}
   code {{
     font-family: "SFMono-Regular", Menlo, Consolas, monospace;
-    font-size: 9pt;
+    font-size: 8.8pt;
     background: #F1F4F8;
     color: #1B1E23;
-    padding: 1px 5px;
+    padding: 1px 4px;
     border-radius: 4px;
   }}
   pre {{
     font-family: "SFMono-Regular", Menlo, Consolas, monospace;
-    font-size: 8.6pt;
+    font-size: 8.4pt;
     background: #F6F8FA;
     border: 1px solid #E1E6EE;
     border-radius: 6px;
-    padding: 10px 12px;
+    padding: 9px 11px;
+    margin: 7px 0 10px 0;
     white-space: pre-wrap;
     word-break: break-word;
-    line-height: 1.45;
+    line-height: 1.44;
     page-break-inside: avoid;
   }}
   pre code {{ background: transparent; padding: 0; font-size: inherit; }}
   table {{
     width: 100%;
     border-collapse: collapse;
-    margin: 10px 0 14px 0;
-    font-size: 9.6pt;
-    page-break-inside: avoid;
+    margin: 9px 0 12px 0;
+    font-size: 9.2pt;
+    page-break-inside: auto;
   }}
+  tr {{ page-break-inside: avoid; }}
   th, td {{
     border: 1px solid #D8DEE9;
-    padding: 7px 10px;
+    padding: 6px 9px;
     text-align: left;
     vertical-align: middle;
   }}
@@ -294,698 +1212,265 @@ def _build_html() -> str:
     font-weight: 700;
     color: #1B1E23;
   }}
-  .hero {{
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 16px;
-    margin-bottom: 12px;
+  table[border="0"] th,
+  table[border="0"] td {{
+    border: none;
+    background: transparent;
   }}
-  .hero-logo {{
-    width: 92px;
-    height: 92px;
-    border-radius: 18px;
-    flex-shrink: 0;
+  img {{
+    max-width: 100%;
+    height: auto;
+    border-radius: 4px;
   }}
+  h1 img, h2 img, h3 img {{
+    vertical-align: middle;
+    border-radius: 0;
+  }}
+  img.math-inline {{
+    display: inline;
+    max-width: none;
+    border-radius: 0;
+    margin: 0 1px;
+  }}
+  .math-block {{
+    text-align: center;
+    margin: 8px 0 10px 0;
+    page-break-inside: avoid;
+  }}
+  .math-block img {{
+    max-width: 100%;
+    border-radius: 0;
+  }}
+  blockquote {{
+    margin: 8px 0 10px 0;
+    padding: 8px 12px;
+    border-left: 3.5px solid #B8C2D1;
+    background: #F8FAFC;
+    border-radius: 0 6px 6px 0;
+    color: #2E3440;
+    page-break-inside: avoid;
+  }}
+  blockquote p:last-child {{ margin-bottom: 0; }}
+  .callout {{
+    background: #F8FAFC;
+    border-left: 3.5px solid #FF7F4F;
+    border-radius: 0 6px 6px 0;
+    padding: 8px 12px;
+    margin: 9px 0 11px 0;
+    page-break-inside: avoid;
+  }}
+  .callout-title {{
+    font-size: 9pt;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    margin-bottom: 3px;
+    color: #C85020;
+  }}
+  .callout p:last-child {{ margin-bottom: 0; }}
+  .callout-note {{ border-left-color: #2E6FD9; background: #F4F8FE; }}
+  .callout-note .callout-title {{ color: #1E56B0; }}
+  .callout-tip {{ border-left-color: #2E8B57; background: #F3FAF6; }}
+  .callout-tip .callout-title {{ color: #226B42; }}
+  .callout-important {{ border-left-color: #FF7F4F; background: #FFF8F5; }}
+  .callout-important .callout-title {{ color: #C85020; }}
+  .callout-caution, .callout-warning {{ border-left-color: #C94A38; background: #FDF6F5; }}
+  .callout-caution .callout-title, .callout-warning .callout-title {{ color: #A83525; }}
   .badges {{
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
-    margin-bottom: 8px;
+    margin: 6px 0 10px 0;
   }}
   .badge {{
     display: inline-flex;
     border-radius: 4px;
     overflow: hidden;
-    font-size: 8.3pt;
+    font-size: 8.2pt;
     font-weight: 600;
     line-height: 1;
+    vertical-align: middle;
   }}
   .badge .k {{ background: #4C566A; color: #FFF; padding: 4px 7px; }}
-  .badge .v-blue {{ background: #1E75C9; color: #FFF; padding: 4px 7px; }}
-  .badge .v-orange {{ background: #FF7F4F; color: #FFF; padding: 4px 7px; }}
-  .badge .v-gray {{ background: #6C757D; color: #FFF; padding: 4px 7px; }}
-  .badge .v-green {{ background: #2E8B57; color: #FFF; padding: 4px 7px; }}
-  .version-line {{
-    font-size: 10.5pt;
-    color: #4C566A;
-    font-weight: 600;
-    margin-bottom: 4px;
-  }}
-  .callout {{
+  .badge .v {{ color: #FFF; padding: 4px 7px; }}
+  .toc-section {{
+    margin-top: 14px;
+    padding: 12px 14px;
     background: #F8FAFC;
-    border-left: 3.5px solid #FF7F4F;
-    border-radius: 0 6px 6px 0;
-    padding: 9px 13px;
-    margin: 10px 0 12px 0;
+    border: 1px solid #E1E6EE;
+    border-radius: 8px;
     page-break-inside: avoid;
   }}
-  .callout-blue {{
-    border-left-color: #2E6FD9;
-    background: #F5F8FD;
+  .toc-section h2 {{
+    margin-top: 0;
+    font-size: 12.5pt;
+    border-bottom: 1px solid #DCE3EE;
   }}
-  .callout-warn {{
-    border-left-color: #C94A38;
-    background: #FDF6F5;
-  }}
-  .two-col {{
-    display: flex;
-    gap: 24px;
-    margin-top: 10px;
-  }}
-  .two-col > div {{ flex: 1; }}
   .toc-grid {{
     columns: 2;
     column-gap: 24px;
-    font-size: 9.8pt;
+    font-size: 9.4pt;
+    margin: 6px 0 0 0;
   }}
-  .toc-grid li {{ break-inside: avoid; margin-bottom: 5px; }}
-  .page-break {{ page-break-before: always; }}
-  .eq-block {{
-    margin: 6px 0 8px 16px;
-    page-break-inside: avoid;
-  }}
-  .eq-block img {{ height: 28px; vertical-align: middle; }}
-  .eq-tall img {{ height: 42px; vertical-align: middle; }}
-  .cbar-img {{ width: 150px; height: 20px; display: block; margin-top: 3px; }}
-  .diagram-center {{ text-align: center; margin: 12px 0; page-break-inside: avoid; }}
-  .back-top {{ text-align: right; font-size: 8.6pt; margin-top: 10px; }}
-  .pill-new {{
-    display: inline-block;
-    background: #FFF0E8;
-    color: #C85020;
-    border: 1px solid #FFC4A8;
-    border-radius: 99px;
-    font-size: 7.8pt;
-    font-weight: 700;
-    padding: 1px 7px;
-    margin-left: 6px;
-    vertical-align: middle;
+  .toc-grid li {{ break-inside: avoid; margin-bottom: 3.5px; }}
+  .back-top {{
+    text-align: right;
+    font-size: 8.4pt;
+    margin-top: 10px;
+    color: #5A6475;
   }}
 </style>
 </head>
 <body>
-
 <a id="top"></a>
-<div class="hero">
-  <div>
-    <div class="badges">
-      <span class="badge"><span class="k">version</span><span class="v-green">{__version__}</span></span>
-      <span class="badge"><span class="k">platform</span><span class="v-orange">macOS | Windows | Linux</span></span>
-      <span class="badge"><span class="k">PyPI</span><span class="v-blue">Polarimetry</span></span>
-      <span class="badge"><span class="k">license</span><span class="v-gray">BSD-2-Clause</span></span>
-    </div>
-    <div class="version-line">Version {__version__} ({__version_date__})</div>
-    <h1>PyPOLAR Documentation</h1>
-    <p>PyPOLAR is a Python-based desktop and command-line application designed to analyze polarization-resolved microscopy data, enabling the measurement of molecular orientation and order in biological samples.</p>
-  </div>
-  <img class="hero-logo" src="{logo_uri}" alt="PyPOLAR Logo" />
+<div class="doc-meta-bar">
+  <span><strong>PyPOLAR Documentation</strong> &middot; Generated from <code>Polarimetry.wiki</code></span>
+  <span>v{html.escape(__version__)} ({html.escape(__version_date__)})</span>
 </div>
-
-<h2>Getting Started</h2>
-<p><strong>Desktop Installers (no Python required):</strong> Download the standalone installer for your OS from the <a href="https://github.com/cchandre/Polarimetry/releases">Latest Release</a>:</p>
-<ul>
-  <li><strong>macOS:</strong> <code>PyPOLAR-{__version__}-macOS-Silicon.dmg</code> (Apple Silicon) or <code>PyPOLAR-{__version__}-macOS-Intel.dmg</code> (Intel) — accept the BSD 2-Clause License to mount <code>PyPOLAR_installer</code>, drag <code>PyPOLAR.app</code> onto <strong>Applications</strong>, and eject (includes custom <code>.pyroi</code> / <code>.pyreg</code> / <code>.pyfig</code> document icons)</li>
-  <li><strong>Windows:</strong> <code>PyPOLAR-{__version__}-Windows-Setup.exe</code> (native setup with license acceptance and file icon associations) or portable <code>PyPOLAR-{__version__}-Windows.zip</code></li>
-  <li><strong>Linux:</strong> <code>PyPOLAR-{__version__}-Linux-x86_64.AppImage</code> (universal single-file app) or <code>PyPOLAR-{__version__}-Linux-amd64.deb</code> (Debian/Ubuntu/Mint installer)</li>
-</ul>
-<p><strong>Via PyPI:</strong> Install on any OS (Windows, macOS, Linux) with <code>pip install Polarimetry</code>. See <a href="#pypi">Install and Run PyPOLAR with PyPI</a> for details.</p>
-
-<table>
-  <tr>
-    <td style="width: 72px; text-align: center;" rowspan="2"><img src="{logo_uri}" style="width: 54px; height: 54px; border-radius: 10px;" /></td>
-    <td><strong>Website:</strong> <a href="https://www.fresnel.fr/polarimetry">fresnel.fr/polarimetry</a></td>
-  </tr>
-  <tr>
-    <td><strong>Source Code:</strong> <a href="https://github.com/cchandre/Polarimetry">github.com/cchandre/Polarimetry</a></td>
-  </tr>
-</table>
-<p>PyPOLAR is based on a code originally developed by <strong>Sophie Brasselet</strong> (Institut Fresnel, CNRS).</p>
-
-<div class="callout">
-  <strong>Highlights in Version {__version__}:</strong>
-  <ul style="margin-bottom: 2px;">
-    <li><strong>Modern PySide6 (Qt 6) UI (Dark &amp; Light Themes):</strong> Complete refactor from CustomTkinter/tksheet to PySide6 + Matplotlib QtAgg matching your desktop theme on startup (toggle anytime via <code>Ctrl+Shift+T</code>), opening at 2/3 screen height (freely resizable with scrollbars), with a collapsible left sidebar (<code>Ctrl+B</code>), click-to-jump sliders, drag-and-drop loading (TIFFs, folders, <code>.pyfig</code>, ROIs, <code>.png</code> masks, <code>.pyreg</code>, <code>.json</code>), <strong>File → Open Recent</strong>, <strong>Check for Updates</strong>, and one-click desktop mail <strong>Report Bug</strong>.</li>
-    <li><strong>Streamlined Thresholding, Mask &amp; Synchronized Rotation:</strong> Interactive <code>Ilow</code> and <code>Transparency</code> controls with automatic <code>Ilow = 0</code> reset and Analysis Mode switching when loading or dropping ROIs/masks, synchronized figure rotation across <strong>Intensity</strong> and <strong>Thresholding / Mask</strong>, white ROI outlines, and a blue-accented <strong>Edge Detection</strong> tab.</li>
-    <li><strong>ImageJ-Style ROIs, Hover Handles &amp; Undo/Redo:</strong> Polygon/Freeform, Rectangle, and Ellipse ROIs via the <strong>Add ROI | ⚙</strong> split button (with scroll-wheel or <code>[</code>/<code>]</code>/<code>Q</code>/<code>E</code> rotation while drawing); hover handles for move, rotate, resize, and vertex editing; multi-step <strong>Undo / Redo ROI</strong> (<code>Ctrl+Z</code> / <code>Ctrl+Shift+Z</code>); ImageJ <strong>ROI Options</strong> &amp; <strong>Selection</strong> menu; and ImageJ <code>.zip</code> / <code>.roi</code> export.</li>
-    <li><strong>Upgraded 4POLAR Registration &amp; Calibration Matrix Editor:</strong> Case-insensitive <code>whitelight</code> matching, unified interactive <strong>Registration Quality</strong> window with synchronized 2×2 zoom/pan, two-stage <strong>Pearson &amp; Manders optimization</strong>, and an interactive <strong>4POLAR Calibration Matrix</strong> editor with live condition number κ(K) and K<sup>+</sup> pseudo-inverse inspection.</li>
-    <li><strong>Results Highlighting, Docked Figures, Colorbar Generator &amp; Headless CLI:</strong> Optional <strong>Results</strong> table (click any ROI row to highlight it on both canvases), docked <strong>Figures</strong> tab with drag-to-reorder cards, <strong>Undock / Redock</strong>, and synchronized zoom/pan, built-in <strong>Colorbar Generator</strong> with live preview and physical bounds, <code>.json</code> analysis parameters, and Qt-free CLI batch mode with <code>auto:*</code> thresholding.</li>
-  </ul>
-</div>
-
-<div class="page-break"></div>
-<h2>Developers, Architecture &amp; Distribution</h2>
-<p>If you encounter any issues, contact the development team or open an issue on <a href="https://github.com/cchandre/Polarimetry/issues">GitHub</a>:</p>
-<ul>
-  <li><strong>Cristel Chandre</strong> (Institut de Mathématiques de Marseille, CNRS): <code>cristel.chandre@cnrs.fr</code></li>
-  <li><strong>Manos Mavrakis</strong> (Institut Fresnel, CNRS): <code>manos.mavrakis@cnrs.fr</code></li>
-  <li><strong>Sophie Brasselet</strong> (Institut Fresnel, CNRS): <code>sophie.brasselet@fresnel.fr</code></li>
-</ul>
-
-<div class="two-col">
-  <div>
-    <h3>Built With</h3>
-    <p>Developed for <strong>Python 3.9+</strong> (tested on 3.10–3.12):</p>
-    <ul>
-      <li><strong>GUI:</strong> PySide6 (Qt 6) and Matplotlib QtAgg</li>
-      <li><strong>Scientific:</strong> NumPy, SciPy, OpenCV, scikit-image, tifffile, roifile, openpyxl, Pillow</li>
-      <li><strong>Visuals:</strong> Matplotlib, colorcet, Material Design icons, Nunito font</li>
-    </ul>
-    <p>Full dependencies are declared in <code>pyproject.toml</code>.</p>
-  </div>
-  <div>
-    <h3>License &amp; Distribution</h3>
-    <p><strong>BSD 2-Clause License</strong><br />Copyright © 2021–2026, Cristel Chandre. All rights reserved.</p>
-    <ul>
-      <li><strong>Standalone Builds:</strong> PyInstaller 6+ (<code>installer/build_app.py</code>) &amp; Inno Setup 6 (<code>windows_installer.iss</code>)</li>
-      <li><strong>Installers:</strong> macOS <code>.dmg</code>, Windows <code>Setup.exe</code> / <code>.zip</code>, Linux <code>.AppImage</code> / <code>.deb</code> (automated via GitHub Actions)</li>
-      <li><strong>PyPI Package:</strong> <code>Polarimetry</code> via GitHub Actions Trusted Publishing</li>
-    </ul>
-  </div>
-</div>
-
-<a id="toc"></a>
-<h2>Table of Contents</h2>
-<ol class="toc-grid">
-  <li><a href="#left-panel">Left Panel, Menu Bar &amp; Shortcuts</a></li>
-  <li><a href="#tab-intensity">Tab: Intensity</a></li>
-  <li><a href="#tab-thresholding">Tab: Thresholding / Mask</a></li>
-  <li><a href="#tab-results">Tab: Results (Summary Statistics)</a></li>
-  <li><a href="#tab-figures">Tab: Figures &amp; Synchronized Zoom / Pan</a></li>
-  <li><a href="#tab-options">Tab: Options</a></li>
-  <li><a href="#tab-advanced">Tab: Advanced</a></li>
-  <li><a href="#toolbar">Navigation Toolbar</a></li>
-  <li><a href="#roi">Region of Interest (ROI) &amp; ROI Options</a></li>
-  <li><a href="#roi-manager">ROI Manager</a></li>
-  <li><a href="#crop-manager">Crop Manager</a></li>
-  <li><a href="#methods">Polarimetry Methods</a></li>
-  <li><a href="#angles">Convention for Angle Origins</a></li>
-  <li><a href="#registration">Image Registration (4POLAR)</a></li>
-  <li><a href="#edge-detection">Edge Detection</a></li>
-  <li><a href="#dark">Dark Signal Subtraction</a></li>
-  <li><a href="#calibration">Disk Cone Calibration</a></li>
-  <li><a href="#colorbars">Colorbars &amp; ImageJ LUTs</a></li>
-  <li><a href="#cli">Analysis Parameters &amp; Headless CLI Batch Mode</a></li>
-  <li><a href="#pypi">Install and Run PyPOLAR (Desktop &amp; PyPI)</a></li>
-  <li><a href="#build-installers">Building Standalone Desktop Installers</a></li>
-  <li><a href="#venv">Python Virtual Environment Primer</a></li>
-</ol>
-
-<a id="left-panel"></a>
-<h2>1. Left Panel, Menu Bar &amp; Shortcuts</h2>
-<p>The collapsible left sidebar (toggle between full and compact icon mode via <code>Ctrl+B</code> or the edge toggle wedge) organizes the core analysis workflow: select a polarimetry method, load data, pick an analysis mode, manage ROIs, and click <strong>Run Analysis</strong>. PyPOLAR opens at 2/3 of screen height and can be resized freely (scrollbars appear automatically when compact).</p>
-
-<h3>Select a Polarimetry Method</h3>
-<p>Choose from <code>1PF</code>, <code>CARS</code>, <code>SRS</code>, <code>SHG</code>, <code>2PF</code>, <code>4POLAR 2D</code>, or <code>4POLAR 3D</code> (see <a href="#methods">Polarimetry Methods</a>). Selecting <code>4POLAR 2D</code> or <code>4POLAR 3D</code> launches the 4POLAR <a href="#registration">Image Registration</a> prompt.</p>
-
-<h3>Open Data &amp; Drag-and-Drop</h3>
-<p>Use the <strong>Open Data</strong> menu in the left sidebar, the <strong>File</strong> menu, or drag and drop onto the workspace:</p>
-<ul>
-  <li><strong>Open File...</strong> (<code>Ctrl+O</code>): select a single <code>.tif</code> or <code>.tiff</code> polarimetry stack.</li>
-  <li><strong>Open Folder...</strong> (<code>Ctrl+Shift+O</code>): select a folder of <code>.tif</code>/<code>.tiff</code> stacks for batch analysis.</li>
-  <li><strong>Open Figure...:</strong> open a saved <code>.pyfig</code> pickled PyPOLAR figure.</li>
-  <li><strong>Open Recent</strong> (<code>File → Open Recent</code>): quickly reopen recently used files, folders, or <code>.pyfig</code> files. Window position, last directory, and recent paths persist via <code>QSettings</code>, while each session starts with default analysis/export parameters and matches your desktop theme (use <strong>Save Parameters</strong> / <strong>Load Parameters</strong> for custom presets).</li>
-  <li><strong>Drag and Drop:</strong> drag a TIFF stack, multiple TIFF files, a folder, a <code>.pyfig</code> figure, <code>.pyroi</code>/<code>.roi</code>/<code>.zip</code> ROIs, a <code>.png</code> binary mask (validated against the loaded stack dimensions), a <code>.pyreg</code> file, or a <code>.json</code> parameters file directly onto the main window.</li>
-</ul>
-
-<h3>Select the Analysis Mode</h3>
-<ul>
-  <li><strong>Thresholding:</strong> Clears any active mask and ROIs and resets <code>Ilow</code> to <code>0</code>. Define intensity threshold levels (<code>Ilow</code>) and optional ROIs inside PyPOLAR.</li>
-  <li><strong>Mask:</strong> Load external <code>.png</code> binary segmentation masks (clears existing ROIs, resets <code>Ilow</code> to <code>0</code>, and switches to <strong>Mask</strong> mode). Matching stack filenames are required for <strong>batch</strong> analysis with multiple masks, but not for single-stack analysis or a single mask file.</li>
-  <li><strong>ROI:</strong> Load external ROI files (<code>.pyroi</code>, ImageJ <code>.roi</code>, or <code>.zip</code>; clears any active mask, resets <code>Ilow</code> to <code>0</code>, and switches to <strong>ROI</strong> mode). Matching stack filenames are required for <strong>batch</strong> analysis with multiple ROI files, but not for single-stack analysis or a single ROI file.</li>
-</ul>
-
-<h3>Regions of Interest, Figures &amp; Actions</h3>
-<ul>
-  <li><strong>Add ROI | ⚙ / ROI Manager:</strong> Draw new ROIs, click the attached <strong>⚙</strong> button for ROI shape and ImageJ-style geometric transforms, or open the ROI Manager table (<code>Ctrl+M</code>).</li>
-  <li><strong>Crop Manager:</strong> Open directly from the <strong>Figures</strong> section of the left sidebar (or <strong>Tools → Crop Manager</strong>).</li>
-  <li><strong>Run Analysis</strong> (<code>Ctrl+R</code>): Runs analysis on a <strong>background thread</strong> with a live progress bar; while running, the button switches to a square stop icon (<strong>Cancel Analysis</strong>). Stacks are analyzed in 8- or 16-bit precision (32-bit images are converted to 16-bit).</li>
-  <li><strong>Close Figures</strong> (<code>Ctrl+Shift+W</code>): Closes all floating output figures and clears the <strong>Figures</strong> tab.</li>
-</ul>
-
-<table>
-  <tr><th>Shortcut</th><th>Action</th></tr>
-  <tr><td><code>Ctrl+O</code> / <code>Ctrl+Shift+O</code></td><td>Open TIFF file / Open folder (on macOS, <code>Ctrl</code> = <code>Cmd</code>)</td></tr>
-  <tr><td><code>Ctrl+R</code> / <code>Ctrl+M</code></td><td>Run Analysis / Open ROI Manager</td></tr>
-  <tr><td><code>Ctrl+I</code></td><td>Toggle Live Fit Inspector (<code>1PF</code>)</td></tr>
-  <tr><td><code>Ctrl+Z</code> / <code>Ctrl+Shift+Z</code></td><td>Undo / Redo ROI modification</td></tr>
-  <tr><td><code>Ctrl+B</code></td><td>Show / Hide Left Panel (compact icon mode)</td></tr>
-  <tr><td><code>Ctrl+Shift+T</code></td><td>Toggle Dark / Light theme</td></tr>
-  <tr><td><code>Ctrl+W</code></td><td>Close active manager / dialog window</td></tr>
-  <tr><td><code>Ctrl+Shift+W</code> / <code>Ctrl+Q</code></td><td>Close All Figures / Quit PyPOLAR</td></tr>
-  <tr><td><code>←</code> / <code>→</code></td><td>Step backward / forward through stack polarization slices</td></tr>
-  <tr><td><code>Backspace</code> / <code>Delete</code></td><td>Undo last polygon vertex while drawing an ROI</td></tr>
-  <tr><td><code>Scroll wheel</code>, <code>[</code>/<code>]</code>, or <code>Q</code>/<code>E</code></td><td>Rotate rectangle or ellipse while drawing (<code>Shift</code> for ±1°)</td></tr>
-  <tr><td><code>Esc</code></td><td>Cancel active ROI drawing, drag, or angle measurement</td></tr>
-</table>
-
-<a id="tab-intensity"></a>
-<h2>2. Intensity Tab</h2>
-<p>Displays the dark-subtracted total intensity image (sum over all polarization angles when the <strong>Stack Slice</strong> slider is at <code>T</code>) or individual slice <code>n</code>. Axis limits are automatically clamped to the exact image dimensions.</p>
-<ul>
-  <li><strong>Stack Slice Navigation:</strong> Click anywhere on the slider to jump directly, drag, or press <code>←</code> / <code>→</code> to inspect individual slices.</li>
-  <li><strong>Contrast Slider:</strong> Adjusts display contrast on the right rail (click anywhere on the track to jump). The chosen contrast is used for the Intensity images in output figures without changing numerical results.</li>
-  <li><strong>Angle &amp; Distance Tool:</strong> Click the angle/ruler button on the right rail to draw a segment and read its counter-clockwise angle from the horizontal axis (°) and length (in pixels, or in µm when pixel size is entered in <code>px (nm)</code> below). Press <code>Esc</code> or click again to exit.</li>
-  <li><strong>Direct ROI Editing &amp; Synchronized Rotation:</strong> Hover over any ROI to move, rotate, resize, or adjust polygon vertices directly on the Intensity image. Changing <strong>Figure (°)</strong> in <strong>Advanced → Rotation &amp; Reference Angle</strong> rotates both <strong>Intensity</strong> and <strong>Thresholding / Mask</strong> synchronously.</li>
-</ul>
-
-<a id="tab-thresholding"></a>
-<h2>3. Thresholding / Mask Tab</h2>
-<p>Displays the dark-subtracted total intensity image filtered by <code>Ilow</code> (at the exact same canvas height as the <strong>Intensity</strong> tab), with interactive thresholding and mask tools.</p>
-
-<h3>Intensity Control (<code>Ilow</code>) &amp; Transparency</h3>
-<ul>
-  <li><strong>Manual Control:</strong> Click anywhere along the <code>Ilow</code> slider to jump directly, drag it, or enter a value in the numeric input box and press <code>Enter</code>. The value used is recorded in the Results table and Excel workbook. <em>(Automatic methods <code>auto:otsu</code>, <code>auto:triangle</code>, <code>auto:li</code>, and <code>auto:p75</code>–<code>auto:p95</code> are available in <a href="#cli">Headless CLI Batch Mode</a>.)</em></li>
-  <li><strong>Transparency:</strong> Adjust the visibility of below-threshold background pixels (<code>0%</code>–<code>100%</code>) via the bottom-right slider. Visualization only—does not affect analysis.</li>
-</ul>
-
-<h3>Visualization &amp; Tools (Right Rail)</h3>
-<ul>
-  <li><strong>Contrast:</strong> Adjust display contrast on the right rail (click icon to toggle <code>0.5</code> / <code>1.0</code>). Does not affect analysis.</li>
-  <li><strong>Colormap &amp; Background Mode:</strong> Toggle colormap between <code>hot</code> and <code>gray</code>, and toggle a dark/black canvas background for contrast. ROIs are drawn with crisp white outlines (and a slightly darkened light-mode canvas background for visibility).</li>
-  <li><strong>Export Mask:</strong> Save a binary <code>.png</code> mask from ROIs, intensity threshold, or both (respects <strong>Per ROI</strong>). Exported files append <code>_roi</code> (or <code>_roi#</code>) and/or <code>_intensity</code>; for <strong>batch</strong> analysis with multiple masks, rename exported masks to match each stack stem identically (not required for single-stack analysis or a single mask file).</li>
-  <li><strong>Edge Detection:</strong> Toggles the <strong>Edge Detection</strong> tab (both the rail button and the selected tab title/underline highlight in blue while active).</li>
-</ul>
-
-<a id="tab-results"></a>
-<h2>4. Results Tab (Summary Statistics) <span class="pill-new">NEW in v3.0</span></h2>
-<p>Enable <strong>Dock results in Results tab</strong> in <strong>Options → Export</strong> to display per-stack and per-ROI summary statistics directly inside PyPOLAR after each analysis—including file name, ROI index, labels, pixel count, <code>Ilow</code>, <code>MeanRho</code>, <code>StdRho</code>, <code>MeanPsi</code>, <code>StdPsi</code>, <code>S2</code>, <code>S4</code>, <code>SSHG</code>, and <code>MeanEta</code> (according to the active method).</p>
-<ul>
-  <li><strong>Click-to-Highlight ROI:</strong> Clicking any ROI row in the table highlights the corresponding ROI outline in orange on both the <strong>Intensity</strong> and <strong>Thresholding / Mask</strong> canvases.</li>
-  <li><strong>Copy Table / Copy Selected / Export CSV / Clear:</strong> Copy full or selected rows as TSV to clipboard, export to <code>.csv</code>, or clear accumulated rows.</li>
-</ul>
-
-<a id="tab-figures"></a>
-<h2>5. Figures Tab &amp; Synchronized Zoom / Pan <span class="pill-new">NEW in v3.0</span></h2>
-<ul>
-  <li><strong>Docked Figures View:</strong> Enable <strong>Dock figures in Figures tab</strong> in <strong>Options → Export</strong> to view generated Intensity, Composite, Sticks, and Histogram plots inside one organized multi-column scrollable tab instead of multiple floating windows. Scroll smoothly up and down even when hovering over a figure.</li>
-  <li><strong>Drag-to-Reorder &amp; Undock / Redock:</strong> Drag any figure card's title bar (<code>⋮⋮</code>) to rearrange figures inside the tab. Click <strong>Undock</strong> to pop a figure into a standalone window, and click <strong>Redock</strong> on its toolbar to return it to the <strong>Figures</strong> tab.</li>
-  <li><strong>Synchronized Zoom / Pan:</strong> Enable <strong>Synchronize zoom / pan across figures</strong> in <strong>Options → Preferences for Figures</strong> so zooming or panning any Intensity, Composite, or Sticks view automatically synchronizes <code>xlim</code> / <code>ylim</code> across all synchronized views for that stack.</li>
-</ul>
-
-<a id="tab-options"></a>
-<h2>6. Options Tab</h2>
-<h3>Figures &amp; Variables</h3>
-<ul>
-  <li><strong>Figures (Show / Save):</strong> Independently toggle display and saving for <strong>Composite</strong> (color-coded pixel map), <strong>Sticks</strong> (orientation sticks colored by variable <em>C</em>), <strong>Histogram</strong> (polar histograms for ρ and η), and <strong>Intensity</strong> (with numbered ROIs).</li>
-  <li><strong>Variables:</strong> Choose which variables to plot/save. Activate the top-right toggle to edit colorbar <strong>Min</strong> and <strong>Max</strong> bounds (except ρ, fixed to [0°, 180°)). Physical bounds are enforced: ψ ∈ [0, 180], S<sub>2</sub> ∈ [0, 1], and S<sub>4</sub>, S<sub>SHG</sub> ∈ [−1, 1].</li>
-</ul>
-<h3>Preferences for Figures</h3>
-<ul>
-  <li><strong>Axes on figures / Colorbar on figures / Colorblind-friendly colormaps / Synchronize zoom / pan across figures:</strong> Update displayed and saved figures interactively (Intensity and Thresholding / Mask canvases are always coupled).</li>
-  <li><strong>Stick spacing X / Stick spacing Y</strong> and <strong>Histogram bins</strong> (default <code>60</code>, step <code>5</code>).</li>
-  <li><strong>Scale bar on figures:</strong> When enabled (with <code>px (nm) &gt; 0</code> on the <strong>Intensity</strong> tab), renders a calibrated scale bar (<strong>Length (µm)</strong> set to <code>Auto</code> ~20% width or custom, <strong>Corner</strong>, and <strong>Color</strong>) on the Intensity tab and Intensity, Composite, and Sticks figures.</li>
-</ul>
-<h3>Export &amp; Tools</h3>
-<ul>
-  <li><strong>Export Card:</strong> Choose <strong>Figure format</strong> (<code>.pdf</code> default, <code>.png</code>, <code>.jpeg</code>, <code>.tif</code>, <code>.tif (ImageJ)</code>, or <code>.pyfig</code>), data exports (<code>Data (.csv)</code>, <code>Data (.mat)</code>, <code>Mean values (.xlsx)</code>, <code>Movie (.gif)</code>), the <strong>Per ROI</strong> toggle in the card header, and—below the divider—<strong>Dock results in Results tab</strong> and <strong>Dock figures in Figures tab</strong>.</li>
-  <li><strong>Tools Card:</strong> <strong>Live Fit Inspector</strong> (<code>Ctrl+I</code>, for <code>1PF</code>—floating window updating I(α) vs. fit, residuals, χ², and R² live as the cursor moves over any Composite figure, with double-click-to-lock and <strong>Save</strong> export), <strong>Merge Data</strong> (select <code>.csv</code> or <code>.mat</code> in Export to concatenate files in a folder; also check Show/Save Histogram and variables to concatenate histograms), <strong>Colorbars</strong> (built-in PyPOLAR Colorbar Generator with live preview), and—below the divider—<strong>Save Parameters / Load Parameters</strong> <span class="pill-new">NEW</span> for shareable <code>.json</code> configurations. Use the reset icon on the <strong>Figures</strong> header to clear all table selections.</li>
-</ul>
-
-<a id="tab-advanced"></a>
-<h2>7. Advanced Tab</h2>
-<ul>
-  <li><strong>Dark Signal:</strong> Shows automatic <strong>Calculated dark value</strong>; enable the toggle to enter a manual <strong>Used dark value</strong> (for <code>1PF</code>, use a dark value greater than <code>480</code>).</li>
-  <li><strong>Spatial Binning:</strong> Convolves the stack with a uniform <code>Bin width (px) × Bin height (px)</code> kernel to improve SNR on weak signals.</li>
-  <li><strong>Polarization:</strong> Displays the <strong>Offset angle (°)</strong> (enable toggle to edit) and switches polarization direction (<strong>Clockwise / Counter-CW</strong>).</li>
-  <li><strong>Rotation &amp; Reference Angle:</strong> Set <strong>Stick (°)</strong>, <strong>Figure (°)</strong> (positive = counter-clockwise, negative = clockwise; rotates both <strong>Intensity</strong> and <strong>Thresholding / Mask</strong> tabs synchronously), and <strong>Reference angle (°)</strong> for normalizing ρ (defined in the rotated figure when combined with Figure rotation).</li>
-  <li><strong>Disk Cone / Calibration Data (shown for 1PF &amp; 4POLAR):</strong> For <code>1PF</code>, select a bundled or custom <code>.mat</code> disk cone, visualize it, or launch <a href="#calibration">Disk Cone Calibration</a>. For <code>4POLAR</code>, open the interactive <strong>4POLAR Calibration Matrix</strong> editor (read-only <strong>Editable</strong> switch off by default, live condition number κ(K), read-only <strong>K<sup>+</sup></strong> pseudo-inverse toggle, Load, and Export as <code>Calib_YYMMDD_nD.txt</code>) and choose the quadrant polarization mapping (<strong>4POLAR order</strong>).</li>
-  <li><strong>Background Intensity Removal:</strong> Set <code>Bin width (px)</code> and <code>Bin height (px)</code>, click <strong>Pick Center on Intensity Image</strong>, and adjust <strong>Subtraction factor</strong> (<code>0–1</code>) to subtract a weighted local background across the stack.</li>
-</ul>
-
-<a id="toolbar"></a>
-<h2>8. Navigation Toolbar</h2>
-<p>Available on the <strong>Intensity</strong> tab, <strong>Thresholding / Mask</strong> tab, <strong>Registration Quality</strong> dialog, and all output figures:</p>
-<ul>
-  <li><strong>Home / Back / Forward:</strong> Reset to image bounds or navigate view history.</li>
-  <li><strong>Pan / Zoom:</strong> Left-drag pans; right-drag zooms (hold <code>x</code> or <code>y</code> to lock to one axis, or <code>Ctrl</code> for aspect ratio; omitted on Histogram figures).</li>
-  <li><strong>Zoom-to-Rectangle:</strong> Drag a box to zoom into a region (hold <code>x</code> or <code>y</code> to constrain one axis; omitted on Histogram figures).</li>
-  <li><strong>Save &amp; Redock:</strong> Export canvas directly (<code>.png</code>, <code>.pdf</code>, <code>.svg</code>, <code>.tif</code>, <code>.jpg</code>, <code>.eps</code>, <code>.webp</code>); floating undocked figures also show a <strong>Redock</strong> button to return to the <strong>Figures</strong> tab.</li>
-  <li><strong>Live Readout:</strong> Displays cursor <code>(x, y)</code>, intensity, and parameter value / histogram bin count (right side of workspace toolbars; bottom-right on output figures).</li>
-</ul>
-
-<a id="roi"></a>
-<h2>9. Region of Interest (ROI) &amp; ROI Options <span class="pill-new">UPGRADED in v3.0</span></h2>
-<p>Define one or more non-overlapping closed regions to isolate specific structures for analysis.</p>
-
-<h3>Drawing ROIs</h3>
-<ol>
-  <li><strong>If thresholding, always threshold before adding an ROI:</strong> set <code>Ilow</code> on <strong>Thresholding / Mask</strong> first (stored with the new ROI; editable later in ROI Manager).</li>
-  <li>Select the shape under <strong>ROI Options (⚙) → ROI Shape</strong> (or <strong>Selection → ROI Shape</strong>):
-    <ul>
-      <li><strong>Polygon / Freeform</strong> <em>(default)</em>: left-click to place vertices, or hold right-click for freeform drawing; double-click to close. Press <code>Backspace</code> to undo the last vertex.</li>
-      <li><strong>Rectangle</strong> or <strong>Ellipse:</strong> click and drag; use the <strong>scroll wheel</strong> or press <code>[</code>/<code>]</code> or <code>Q</code>/<code>E</code> to rotate while drawing (<code>Shift</code> for ±1°).</li>
-    </ul>
-  </li>
-  <li>Click <strong>Add ROI</strong> to draw; click again or press <code>Esc</code> to exit drawing mode before using Pan/Zoom. ROIs display with crisp white outlines and compact labels.</li>
-</ol>
-
-<h3>Always-On Hover Handles (Move, Rotate, Resize, Vertex Edit)</h3>
-<p>At any time on either the <strong>Intensity</strong> or <strong>Thresholding / Mask</strong> canvas (even with non-zero Figure Rotation), hover over an ROI to reveal interactive handles (automatically hidden when the mouse leaves):</p>
-<ul>
-  <li><strong>Move:</strong> Hover near the ROI center to reveal the center dot, then drag to reposition.</li>
-  <li><strong>Rotate:</strong> Hover near the top-right corner to reveal the rotation diamond, then drag to rotate (hold <code>Shift</code> to snap to 15° increments).</li>
-  <li><strong>Resize / Vertex Edit:</strong> Drag rectangle/ellipse corners or edges to resize (<code>Shift</code> keeps aspect ratio), or drag individual polygon vertices directly.</li>
-</ul>
-
-<h3>ImageJ-Style ROI Options &amp; Undo / Redo (<code>ROI Options</code> / <code>Selection</code> Menu / Right-Click)</h3>
-<p>Includes multi-step <strong>Undo / Redo ROI</strong> (<code>Ctrl+Z</code> / <code>Ctrl+Shift+Z</code>, up to 50 steps), <strong>Specify...</strong> (exact width, height, center, angle), <strong>Rotate...</strong>, <strong>Translate...</strong>, <strong>Scale...</strong>, and <strong>Enlarge / Shrink...</strong> (all with live preview and Cancel rollback), plus <strong>Fit Rectangle</strong>, <strong>Fit Ellipse</strong>, <strong>Convex Hull</strong>, <strong>Duplicate</strong>, and <strong>Export ImageJ (.zip / .roi)...</strong></p>
-
-<a id="roi-manager"></a>
-<h2>10. ROI Manager</h2>
-<p>Open from the left sidebar or press <code>Ctrl+M</code>. All table cells are centered (clicking outside an active cell finishes editing immediately). Columns display <strong>ROI</strong> (index), <strong>Ilow</strong> (editable per-ROI threshold; defaults to <code>0</code> on ImageJ import), <strong>Label 1–3</strong> (exported to Results and Excel), and centered <strong>Select</strong> / <strong>Delete</strong> checkboxes (use <strong>Toggle Select All</strong> and <strong>Toggle Delete All</strong> above the table to bulk-toggle columns).</p>
-<table>
-  <tr><th>Button</th><th>Description</th></tr>
-  <tr><td><strong>Save</strong></td><td>Export ROIs and their <code>Ilow</code> thresholds to a PyPOLAR <code>.pyroi</code> file.</td></tr>
-  <tr><td><strong>Export ImageJ</strong></td><td>Export ROIs to ImageJ/Fiji <code>.zip</code> or <code>.roi</code> format for full round-tripping.</td></tr>
-  <tr><td><strong>Load</strong></td><td>Import ROIs from <code>.pyroi</code> or ImageJ/Fiji <code>.zip</code> / <code>.roi</code> (populates <code>Label 1</code> with ImageJ ROI names, resets <code>Ilow</code> to <code>0</code>, and switches <strong>Analysis Mode</strong> to <strong>ROI</strong>).</td></tr>
-  <tr><td><strong>Delete</strong></td><td>Remove checked ROIs and automatically renumber remaining ROIs.</td></tr>
-</table>
-<p style="font-size: 9.2pt; color: #4C566A;"><em>Note:</em> ImageJ-style transforms (<code>Specify...</code>, <code>Rotate...</code>, <code>Translate...</code>, <code>Scale...</code>, <code>Enlarge / Shrink...</code>, <code>Fit Rectangle</code>, <code>Fit Ellipse</code>, <code>Convex Hull</code>, <code>Duplicate</code>) are accessible from <strong>ROI Options (⚙)</strong>, the <strong>Selection</strong> menu, or right-clicking an ROI on the canvas.</p>
-
-<a id="crop-manager"></a>
-<h2>11. Crop Manager</h2>
-<p>Open from the left sidebar (<strong>Figures → Crop Manager</strong>) or <strong>Tools → Crop Manager</strong>:</p>
-<ul>
-  <li>Enter 1-based pixel coordinates for <code>xlim</code> (<code>[1, width]</code>) and <code>ylim</code> (<code>[1, height]</code>) and press <code>Enter</code> to synchronize all open figures.</li>
-  <li><strong>Get / Crop / Resize:</strong> Read active limits, apply active crop across all figures, or match window dimensions to the active figure (<em>double-click a figure to define it as the active one</em>).</li>
-  <li><strong>Create ROI / Reset:</strong> Create a rectangular ROI from current crop limits (also used for <code>.gif</code> exports) or reset to full image bounds (<code>[1, width]</code> and <code>[1, height]</code>).</li>
-</ul>
-
-<a id="methods"></a>
-<h2>12. Polarimetry Methods</h2>
-
-<h3>1PF: One-Photon Fluorescence</h3>
-<ul>
-  <li><strong>Variables:</strong> (ρ, ψ) with ρ ∈ [0°, 180°) (orientation) and ψ ∈ [0°, 180°] (aperture).</li>
-  <li><strong>Definition:</strong> Given the intensity modulation below, ρ and ψ are obtained by linear interpolation on a pre-loaded disk cone (configurable in <strong>Advanced</strong>):</li>
-</ul>
-<div class="eq-block"><img src="{eq['1pf']}" alt="1PF equation" /></div>
-<p style="font-size: 9.2pt; color: #4C566A;"><em>Reference:</em> A. Kress, X. Wang, H. Ranchon, J. Savatier, H. Rigneault, P. Ferrand, S. Brasselet, <em>Mapping the local organization of cell membranes using excitation-polarization-resolved confocal fluorescence microscopy</em>, Biophys. J. 105, 127–136 (2013).</p>
-
-<h3>CARS: Coherent Anti-Stokes Raman Scattering</h3>
-<ul>
-  <li><strong>Variables:</strong> (ρ, S<sub>2</sub>, S<sub>4</sub>) with ρ ∈ [0°, 180°), S<sub>2</sub> ∈ [0, 1], S<sub>4</sub> ∈ [−1, 1].</li>
-</ul>
-<div class="eq-block"><img src="{eq['cars_i']}" alt="CARS equation" /></div>
-<div class="eq-block eq-tall"><img src="{eq['s2']}" alt="S2 equation" /></div>
-<div class="eq-block eq-tall"><img src="{eq['s4']}" alt="S4 equation" /></div>
-<p style="font-size: 9.2pt; color: #4C566A;"><em>Reference:</em> J. Duboisset, P. Berto, P. Gasecka, F.Z. Bioud, P. Ferrand, H. Rigneault, S. Brasselet, <em>Molecular orientational order probed by coherent anti-Stokes Raman scattering (CARS) and stimulated Raman Scattering (SRS) microscopy: a spectral comparative study</em>, J. Phys. Chem. B 119, 3242–3249 (2015).</p>
-
-<h3>SRS: Stimulated Raman Scattering</h3>
-<ul>
-  <li><strong>Variables:</strong> (ρ, S<sub>2</sub>, S<sub>4</sub>) with ρ ∈ [0°, 180°), S<sub>2</sub> ∈ [0, 1], S<sub>4</sub> ∈ [−1, 1].</li>
-  <li><strong>Definition:</strong> Same S<sub>2</sub>, S<sub>4</sub>, ρ, and φ formulas as CARS, applied directly to I(<strong>x</strong>, α):</li>
-</ul>
-<div class="eq-block"><img src="{eq['srs_i']}" alt="SRS equation" /></div>
-
-<h3>SHG: Second-Harmonic Generation</h3>
-<ul>
-  <li><strong>Variables:</strong> (ρ, S<sub>SHG</sub>, S<sub>2</sub>, S<sub>4</sub>) with ρ ∈ [0°, 180°), S<sub>2</sub> ∈ [0, 1], S<sub>4</sub> ∈ [−1, 1], S<sub>SHG</sub> ∈ [−1, 1].</li>
-  <li><strong>Definition:</strong> Same I(<strong>x</strong>, α), S<sub>2</sub>, and S<sub>4</sub> definitions as SRS, plus:</li>
-</ul>
-<div class="eq-block eq-tall"><img src="{eq['sshg']}" alt="SSHG equation" /></div>
-
-<h3>2PF: Two-Photon Fluorescence</h3>
-<ul>
-  <li><strong>Variables:</strong> (ρ, S<sub>2</sub>, S<sub>4</sub>), defined as in <strong>SRS</strong>.</li>
-</ul>
-<p style="font-size: 9.2pt; color: #4C566A;"><em>Reference:</em> P. Ferrand, P. Gasecka, A. Kress, X. Wang, F.Z. Bioud, J. Duboisset, S. Brasselet, <em>Ultimate use of two-photon fluorescence microscopy to map orientational behavior of fluorophores</em>, Biophys. J. 106, 2330–2339 (2014).</p>
-
-<h3>4POLAR 2D &amp; 4POLAR 3D (beta)</h3>
-<ul>
-  <li><strong>4POLAR 2D:</strong> (ρ, ψ) with ρ ∈ [0°, 180°) and ψ ∈ [0°, 180°].</li>
-  <li><strong>4POLAR 3D:</strong> (ρ, ψ, η) with ρ ∈ [0°, 180°), ψ ∈ [0°, 180°], and η ∈ [0°, 90°].</li>
-</ul>
-
-<a id="angles"></a>
-<h2>13. Convention for Angle Origins</h2>
-<p><strong>In-Plane Orientation (ρ):</strong> Calculated <strong>counter-clockwise</strong> within the field of view from the horizontal +X axis (X increases left-to-right, Y increases top-to-bottom).</p>
-<div class="diagram-center">
-  <img src="{angle_uri}" style="width: 270px;" alt="In-plane angle convention" />
-</div>
-<p><strong>Out-of-Plane Orientation (η, 4POLAR 3D):</strong> Defined relative to the imaging depth:</p>
-<ul>
-  <li><strong>0°:</strong> Transition dipole is <strong>perpendicular</strong> to the image plane.</li>
-  <li><strong>90°:</strong> Transition dipole is <strong>parallel</strong> to the image plane.</li>
-</ul>
-
-<div class="page-break"></div>
-<a id="registration"></a>
-<h2>14. Image Registration (4POLAR) <span class="pill-new">UPGRADED in v3.0</span></h2>
-<p>For <code>4POLAR 2D</code> and <code>4POLAR 3D</code>, image registration aligns the four sensor quadrants (0°, 45°, 90°, 135°) to sub-pixel accuracy using SIFT feature matching, RANSAC homographies, and optional Pearson/Manders optimization.</p>
-
-<h3>Registration Workflow</h3>
-<ul>
-  <li><strong>Load Existing:</strong> Click <strong>Load</strong> to import a previously saved <code>*.pyreg</code> file.</li>
-  <li><strong>Perform New:</strong> Ensure your <strong>Beads image</strong> (<code>*.tif</code>/<code>*.tiff</code>) and a <strong>Whitelight image</strong> are in the same folder. In v3.0.0, any <code>.tif</code>/<code>.tiff</code> file whose name contains <code>whitelight</code> in any capitalization is matched automatically (e.g., <code>Whitelight.tif</code>, <code>whitelight_cam1.tiff</code>, <code>2026_WhiteLight.TIF</code>).</li>
-  <li><strong>Unified Registration Quality Window:</strong> Displays the 2×2 overlaid quadrants (<code>UL</code>, <code>UR</code>, <code>LL</code>, <code>LR</code>) inside an interactive canvas with <strong>Home / Back / Forward / Pan / Zoom / Save</strong> directly above the metrics (<strong>Min Manders</strong>, <strong>Min Pearson</strong>) and action buttons. Zooming or panning any quadrant updates all four simultaneously.</li>
-  <li><strong>Actions:</strong>
-    <ul>
-      <li><strong>Validate / Save:</strong> Accept for the current session or save as a reusable <code>*.pyreg</code> file.</li>
-      <li><strong>Optimize</strong> <span class="pill-new">NEW</span>: Runs a background two-stage optimizer (with progress bar &amp; Cancel) that sweeps <code>(contrastThreshold, sigma)</code> per quadrant and applies sub-pixel ECC + Powell homography refinement to maximize Manders and Pearson coefficients.</li>
-      <li><strong>Change:</strong> Manually enter <code>contrastThreshold</code>, <code>sigma</code>, and optional homography refinement.</li>
-    </ul>
-  </li>
-</ul>
-
-<div class="callout callout-blue">
-  <strong>Failure Diagnostics (v3.0.0):</strong> If registration fails—missing or unreadable whitelight image, dimension mismatch, fewer than 4 quadrant contours, empty bead quadrants, too few SIFT matches, or failed optimization—PyPOLAR opens a <strong>Registration Failed</strong> dialog listing the exact per-quadrant reason(s) and actionable suggestions.
-</div>
-
-<h3>Creating a Whitelight Mask Manually in Fiji/ImageJ</h3>
-<div class="two-col" style="align-items: center;">
-  <div style="flex: 2.3;">
-    <ol>
-      <li>Open your <strong>Beads</strong> image in Fiji and adjust <strong>Brightness/Contrast</strong> until all 4 quadrants are visible.</li>
-      <li>Use the <strong>Oval</strong> tool (hold <code>Shift</code>) to circle the upper-left quadrant, right-click → <code>Create Mask</code>, and repeat for the other three quadrants.</li>
-      <li>Invert the LUT (<code>Image → Lookup Tables → Invert LUT</code>) so circles are white on black, and save as <code>Whitelight.tif</code> in the beads folder.</li>
-    </ol>
-  </div>
-  <div style="flex: 1; text-align: center;">
-    <img src="{wl_mask_uri}" style="width: 118px; border: 1px solid #CCC;" alt="Whitelight mask example" />
-    <div style="font-size: 8.5pt; color: #555; margin-top: 3px;">Example Fiji Whitelight mask</div>
-  </div>
-</div>
-
-<a id="edge-detection"></a>
-<h2>15. Edge Detection</h2>
-<p>Click the <strong>Edge Detection</strong> icon on the <strong>Thresholding / Mask</strong> right rail to open the <strong>Edge Detection</strong> tab (highlighted in blue when selected; click the icon again or the close <code>×</code> button in the <strong>Analysis Layer</strong> header to deactivate). PyPOLAR applies Gaussian blur + Canny edge detection, filters contours by minimum length, smooths them with a Savitzky-Golay filter (<code>scipy.signal.savgol_filter</code>), and measures ρ relative to local boundary normals.</p>
-<table>
-  <tr><th>Parameter</th><th>Stage</th><th>Description</th></tr>
-  <tr><td><strong>Low threshold</strong></td><td>Detection</td><td>Hysteresis thresholding lower bound (0–255): edges with intensity gradients below this value are discarded.</td></tr>
-  <tr><td><strong>High threshold</strong></td><td>Detection</td><td>Hysteresis thresholding upper bound (0–255): edges with intensity gradients larger than this value are sure to be edges.</td></tr>
-  <tr><td><strong>Length</strong></td><td>Filter</td><td>Minimum length (in pixels) for a contour.</td></tr>
-  <tr><td><strong>Smoothing window</strong></td><td>Smoothing</td><td>Number of pixels in the Savitzky-Golay window used for smoothing contours (increase if edges look jagged).</td></tr>
-  <tr><td><strong>Distance from contour</strong></td><td>Layer</td><td>Offset from the detected boundary (in pixels).</td></tr>
-  <tr><td><strong>Layer width</strong></td><td>Layer</td><td>Thickness of the analyzed region (in pixels).</td></tr>
-</table>
-
-<a id="dark"></a>
-<h2>16. Dark Signal Subtraction</h2>
-<ul>
-  <li><strong>Automatic Calculation (default):</strong> Tiles the first stack frame into <code>20 × 20 px</code> cells, finds the cell with lowest mean intensity, and averages it across all polarization angles to produce <strong>Calculated dark value</strong>.</li>
-  <li><strong>Manual Override:</strong> In <strong>Advanced → Dark Signal</strong>, activate the toggle and enter your measured camera dark level (for <code>1PF</code>, use a dark value greater than <code>480</code> on the Institut Fresnel spinning-disk setup).</li>
-</ul>
-<div class="callout callout-warn">
-  <strong>Caution:</strong> If your sample fills the entire field of view (e.g., tissue slices or dense monolayers), do <strong>not</strong> use automatic calculation—enter a manual dark value to avoid over-subtracting signal.
-</div>
-
-<a id="calibration"></a>
-<h2>17. Disk Cone Calibration (1PF)</h2>
-<p>Open from <strong>Advanced → Disk Cone / Calibration Data</strong> (wrench icon) to identify the disk cone with the lowest standard deviation of ψ on reference stacks (broad ρ, narrow ψ):</p>
-<ol>
-  <li>Select the <strong>Disk Folder</strong> (<code>Disk*.mat</code>) and <strong>Stack Folder</strong> (<code>.tif</code> stacks with identically named <code>.png</code> masks or <code>.pyroi</code>/<code>.roi</code>/<code>.zip</code> ROIs).</li>
-  <li>Click <strong>Start</strong>. Calibration runs on a <strong>background thread</strong> with live progress and a <strong>Cancel</strong> button.</li>
-  <li>Full ranked results are saved automatically to a timestamped <code>calibration_results_YYYYMMDD_HHMM.csv</code> file in the Stack Folder.</li>
-  <li>Use the <strong>Lowest N</strong> spinner (default <code>20</code>), <strong>Plot</strong>, and <strong>Plot All</strong> to inspect Std(ψ), mean ρ/ψ, and ψ(ρ).</li>
-</ol>
-
-<a id="colorbars"></a>
-<h2>18. Colorbars &amp; ImageJ LUTs</h2>
-<table>
-  <tr>
-    <th>Parameter</th>
-    <th>Default Colormap</th>
-    <th>Colorblind-Friendly Colormap</th>
-  </tr>
-  <tr>
-    <td><strong>ρ, ρ<sub>contour</sub>, ρ<sub>angle</sub></strong></td>
-    <td><code>hsv</code><img class="cbar-img" src="{cmaps['hsv']}" /></td>
-    <td><code>colorwheel</code> (colorcet)<img class="cbar-img" src="{cmaps['colorwheel']}" /></td>
-  </tr>
-  <tr>
-    <td><strong>ψ, S<sub>2</sub>, S<sub>4</sub>, S<sub>SHG</sub></strong></td>
-    <td><code>jet</code><img class="cbar-img" src="{cmaps['jet']}" /></td>
-    <td><code>viridis</code><img class="cbar-img" src="{cmaps['viridis']}" /></td>
-  </tr>
-  <tr>
-    <td><strong>η</strong></td>
-    <td><code>plasma</code><img class="cbar-img" src="{cmaps['plasma']}" /></td>
-    <td><code>plasma</code><img class="cbar-img" src="{cmaps['plasma']}" /></td>
-  </tr>
-</table>
-<p><strong>In-App Colorbar Generator:</strong> Open <strong>Options → Tools → Colorbars</strong> (or <strong>Tools → Colorbars</strong>) to configure variable, layout (<code>vertical</code>, <code>horizontal</code>, <code>polar90</code>, <code>polar180</code>), physical bounds (ψ ∈ [0, 180], S<sub>2</sub> ∈ [0, 1], S<sub>4</sub>, S<sub>SHG</sub> ∈ [−1, 1]), ticks, interactive font size, and DPI with a compact embedded <strong>Live Preview</strong> (vertical bars display horizontally with horizontal labels to fit comfortably on small screens). Display the result in a new figure window or save directly with a transparent background (<code>.tif</code>, <code>.png</code>, <code>.pdf</code>, <code>.svg</code>). To apply PyPOLAR LUTs in ImageJ/Fiji, copy the LUT files to <code>Fiji.app/luts/</code> and select <code>Image → Lookup Tables</code> on exported <code>*_ImageJ.tif</code> files.</p>
-
-<a id="cli"></a>
-<h2>19. Analysis Parameters &amp; Headless CLI Batch Mode <span class="pill-new">NEW in v3.0</span></h2>
-<h3>Analysis Parameters (<code>.json</code>)</h3>
-<p>Save a complete experimental configuration (method, dark, binning, calibration, registration path, <code>Ilow</code>, edge detection, and export options) via <strong>File → Save Analysis Parameters (.json)...</strong> or <strong>Options → Tools → Save Parameters</strong>, and reload it anytime via <strong>Load Parameters</strong> (or drag and drop the <code>.json</code> file onto the window) for reproducible lab protocols.</p>
-
-<h3>Headless Command-Line Batch Processing</h3>
-<p>PyPOLAR's batch processing core is completely Qt-free, enabling scripted or server-side execution without opening a desktop window (including automatic thresholding via <code>--ilow auto:otsu</code>, <code>auto:triangle</code>, <code>auto:li</code>, or <code>auto:p75</code>–<code>auto:p95</code>):</p>
-<pre><code># Batch-analyze a folder using saved parameters and Otsu auto-thresholding
-pypolar --batch path/to/stacks/ --parameters 1pf_parameters.json \\
-        --ilow auto:otsu --summary-csv summary.csv
-
-# Generate a starter parameters JSON template
-pypolar --dump-parameters template.json
-
-# Explicit CLI options (2x2 binning, P90 threshold, external ROIs, CSV + Excel)
-pypolar --batch stack1.tif stack2.tif --method 1PF --bin 2 2 --ilow auto:p90 \\
-        --roi-folder rois/ --per-roi --csv --excel --summary-csv results.csv</code></pre>
-<p>Available flags: <code>--batch</code>, <code>--parameters</code>, <code>--dump-parameters</code>, <code>--method</code>, <code>--ilow VALUE|auto:METHOD</code>, <code>--dark</code>, <code>--bin W H</code>, <code>--calibration</code>, <code>--registration</code>, <code>--polar-order</code>, <code>--roi-folder</code>, <code>--mask-folder</code>, <code>--per-roi</code>, <code>--csv</code>, <code>--mat</code>, <code>--excel</code>, <code>--gif</code>, <code>--summary-csv</code>, <code>--quiet</code>, <code>--version</code>.</p>
-
-<a id="pypi"></a>
-<h2>20. Install and Run PyPOLAR (Desktop Installers &amp; PyPI)</h2>
-
-<h3>Desktop Installers (No Python Required)</h3>
-<ul>
-  <li><strong>macOS:</strong> Double-click <code>PyPOLAR-{__version__}-macOS-Silicon.dmg</code> (Apple Silicon) or <code>PyPOLAR-{__version__}-macOS-Intel.dmg</code> (Intel), accept the BSD 2-Clause License, drag <code>PyPOLAR.app</code> onto <strong>Applications</strong>, and eject <code>PyPOLAR_installer</code>. Document icons for <code>.pyroi</code>, <code>.pyreg</code>, and <code>.pyfig</code> are registered automatically via LaunchServices (<code>pyroi.icns</code>, <code>pyreg.icns</code>, <code>pyfig.icns</code>).</li>
-  <li><strong>Windows:</strong> Run <code>PyPOLAR-{__version__}-Windows-Setup.exe</code> (accepts the license, installs shortcuts, and associates <code>.pyroi</code>, <code>.pyreg</code>, and <code>.pyfig</code> with <code>pyroi.ico</code>, <code>pyreg.ico</code>, and <code>pyfig.ico</code>), or extract <code>PyPOLAR-{__version__}-Windows.zip</code> and launch <code>PyPOLAR\\PyPOLAR.exe</code>.</li>
-  <li><strong>Linux (AppImage — universal, no sudo):</strong>
-    <code>chmod +x PyPOLAR-{__version__}-Linux-x86_64.AppImage &amp;&amp; ./PyPOLAR-{__version__}-Linux-x86_64.AppImage</code>
-  </li>
-  <li><strong>Linux (<code>.deb</code> — Ubuntu / Debian / Mint):</strong>
-    <code>sudo apt install ./PyPOLAR-{__version__}-Linux-amd64.deb &amp;&amp; pypolar</code>
-  </li>
-</ul>
-
-<h3>Install via PyPI (<code>Polarimetry</code>, Python 3.9+)</h3>
-<p>Requires <strong>Python 3.9 or newer</strong> and <code>pip</code> (verify with <code>python3 --version</code> and <code>python3 -m pip --version</code>). The PyPI distribution name is <strong><code>Polarimetry</code></strong>.</p>
-<pre><code># 1. Create a virtual environment (once)
-python3 -m venv pypolar_env
-
-# 2. Activate the environment (macOS / Linux)
-source pypolar_env/bin/activate
-# Windows Command Prompt: pypolar_env\\Scripts\\activate
-# Windows PowerShell:     pypolar_env\\Scripts\\Activate.ps1
-
-# 3. Install or upgrade PyPOLAR from PyPI
-python3 -m pip install --upgrade Polarimetry
-
-# Optional: install a specific version
-python3 -m pip install Polarimetry==3.0.0
-
-# 4. Launch PyPOLAR (GUI) or pass --batch for headless CLI
-pypolar</code></pre>
-
-<a id="build-installers"></a>
-<h2>21. Building Standalone Desktop Installers (macOS, Windows, Linux)</h2>
-<p>PyInstaller compiles native executables for the host OS. Run the matching commands below from the <code>pypolar3/</code> directory on each target OS—or use <code>.github/workflows/release-installers.yml</code> on GitHub Actions to build and attach all three OS installers automatically on every GitHub Release.</p>
-<div class="callout"><strong>Virtual environment names:</strong> <code>pypolar_env</code> (for standalone PyPI installation) and <code>.venv</code> (used below inside a cloned source folder) are both standard Python <code>venv</code> environments—only the folder name differs. <code>.venv</code> is the conventional hidden folder name inside a repository and is already listed in <code>.gitignore</code>.</div>
-
-<h3>macOS (<code>.app</code> &amp; <code>.dmg</code>)</h3>
-<pre><code>python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[build]"
-python installer/build_app.py --check
-python installer/build_app.py --dmg         # builds PyPOLAR.app + PyPOLAR-{__version__}-macOS-Silicon.dmg (or -Intel.dmg)
-# python installer/build_app.py --dmg-only  # repackage .dmg from existing dist/PyPOLAR.app</code></pre>
-
-<h3>Windows (<code>.exe</code>, <code>.zip</code>, &amp; <code>Setup.exe</code>)</h3>
-<pre><code>python -m venv .venv
-.venv\\Scripts\\Activate.ps1
-pip install -e ".[build]"
-python installer\\build_app.py --check
-python installer\\build_app.py --zip         # builds dist\\PyPOLAR\\PyPOLAR.exe + .zip
-
-# Optional: compile native Setup.exe with Inno Setup 6
-&amp; "C:\\Program Files (x86)\\Inno Setup 6\\ISCC.exe" installer\\windows_installer.iss</code></pre>
-
-<h3>Linux (<code>.deb</code>, <code>.AppImage</code>, &amp; <code>.zip</code>)</h3>
-<pre><code># Install Qt6 / OpenCV runtime libraries (Ubuntu / Debian)
-sudo apt-get update
-sudo apt-get install -y python3-venv libgl1 libegl1 libxkbcommon0 libdbus-1-3 libxcb-cursor0
-
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[build]"
-python installer/build_app.py --check
-python installer/build_app.py --deb --appimage   # builds .deb + .AppImage (needs appimagetool)</code></pre>
-
-<a id="venv"></a>
-<h2>22. Python Virtual Environment Primer (Windows, macOS, Linux)</h2>
-<ol>
-  <li><strong>Create a virtual environment</strong> (Python 3.9+):
-    <ul>
-      <li><strong>Windows:</strong> <code>python -m venv pypolar_env</code></li>
-      <li><strong>macOS / Linux:</strong> <code>python3 -m venv pypolar_env</code></li>
-    </ul>
-  </li>
-  <li><strong>Activate it:</strong>
-    <ul>
-      <li><strong>Windows (Command Prompt):</strong> <code>pypolar_env\\Scripts\\activate</code></li>
-      <li><strong>Windows (PowerShell):</strong> <code>pypolar_env\\Scripts\\Activate.ps1</code> <em>(if blocked by execution policy, first run <code>Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass</code>)</em></li>
-      <li><strong>macOS / Linux:</strong> <code>source pypolar_env/bin/activate</code></li>
-    </ul>
-  </li>
-  <li><strong>Install &amp; use packages:</strong> Run <code>pip install Polarimetry</code> while <code>(pypolar_env)</code> is shown in your shell prompt.</li>
-  <li><strong>Deactivate:</strong> Run <code>deactivate</code> when finished.</li>
-  <li><strong>Optional tips:</strong> Inspect packages with <code>pip list</code>, freeze with <code>pip freeze &gt; requirements.txt</code>, recreate with <code>pip install -r requirements.txt</code>, and add your environment folder (<code>pypolar_env/</code> or <code>.venv/</code>) to <code>.gitignore</code>. Any folder name works.</li>
-</ol>
-
-<div class="back-top"><a href="#top">Back to Top ↑</a></div>
+{chr(10).join(sections)}
 </body>
 </html>
 """
+    return doc_html, pages
 
 
-def build_pdf(output_pdf: Path = OUTPUT_PDF) -> Path:
-    from PySide6.QtCore import QEventLoop, QMarginsF, QTimer, QUrl
-    from PySide6.QtGui import QPageLayout, QPageSize
-    from PySide6.QtWebEngineCore import QWebEnginePage
-    from PySide6.QtWidgets import QApplication
+def _print_html_to_pdf(html_content: str, output_pdf: Path, base_dir: Path) -> Path:
+    import tempfile
 
-    html = _build_html()
     output_pdf = Path(output_pdf)
     output_pdf.parent.mkdir(parents=True, exist_ok=True)
 
-    _qt_app = QApplication.instance() or QApplication(sys.argv)
-    _ = _qt_app
-    page = QWebEnginePage()
-    loop = QEventLoop()
-    result_ok = {"ok": False}
+    try:
+        from PySide6.QtCore import QEventLoop, QMarginsF, QTimer, QUrl
+        from PySide6.QtGui import QPageLayout, QPageSize
+        from PySide6.QtWebEngineCore import QWebEnginePage
+        from PySide6.QtWidgets import QApplication
 
-    def _on_pdf_done(_path: str, success: bool) -> None:
-        result_ok["ok"] = success
-        loop.quit()
+        _qt_app = QApplication.instance() or QApplication(sys.argv)
+        _ = _qt_app
 
-    def _on_load_finished(ok: bool) -> None:
-        if not ok:
-            loop.quit()
-            return
-        layout = QPageLayout(
-            QPageSize(QPageSize.PageSizeId.A4),
-            QPageLayout.Orientation.Portrait,
-            QMarginsF(14, 14, 14, 14),
-            QPageLayout.Unit.Millimeter,
+        # Load via a local HTML file rather than setHtml() to avoid Chromium's ~2 MB IPC limit
+        with tempfile.TemporaryDirectory(prefix="pypolar_docs_pdf_") as tmp_dir:
+            tmp_html = Path(tmp_dir) / "pypolar_docs.html"
+            tmp_html.write_text(html_content, encoding="utf-8")
+
+            page = QWebEnginePage()
+            loop = QEventLoop()
+            result_ok = {"ok": False}
+
+            def _on_pdf_done(_path: str, success: bool) -> None:
+                result_ok["ok"] = success
+                loop.quit()
+
+            def _on_load_finished(ok: bool) -> None:
+                if not ok:
+                    loop.quit()
+                    return
+                layout = QPageLayout(
+                    QPageSize(QPageSize.PageSizeId.A4),
+                    QPageLayout.Orientation.Portrait,
+                    QMarginsF(14, 14, 14, 14),
+                    QPageLayout.Unit.Millimeter,
+                )
+                page.printToPdf(str(output_pdf), layout)
+
+            page.loadFinished.connect(_on_load_finished)
+            page.pdfPrintingFinished.connect(_on_pdf_done)
+
+            QTimer.singleShot(60000, loop.quit)
+            page.load(QUrl.fromLocalFile(str(tmp_html)))
+            loop.exec()
+
+            if result_ok["ok"] and output_pdf.exists():
+                return output_pdf
+            raise RuntimeError(f"QWebEnginePage failed to generate PDF at {output_pdf}")
+    except ImportError:
+        from PySide6.QtCore import QMarginsF
+        from PySide6.QtGui import QPageLayout, QPageSize, QTextDocument
+        from PySide6.QtPrintSupport import QPrinter
+        from PySide6.QtWidgets import QApplication
+
+        _qt_app = QApplication.instance() or QApplication(sys.argv)
+        _ = _qt_app
+        printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+        printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
+        printer.setOutputFileName(str(output_pdf))
+        printer.setPageLayout(
+            QPageLayout(
+                QPageSize(QPageSize.PageSizeId.A4),
+                QPageLayout.Orientation.Portrait,
+                QMarginsF(14, 14, 14, 14),
+                QPageLayout.Unit.Millimeter,
+            )
         )
-        page.printToPdf(str(output_pdf), layout)
+        doc = QTextDocument()
+        doc.setHtml(html_content)
+        doc.print_(printer)
+        if not output_pdf.exists():
+            raise RuntimeError(f"QPrinter failed to generate PDF at {output_pdf}")
+        return output_pdf
 
-    page.loadFinished.connect(_on_load_finished)
-    page.pdfPrintingFinished.connect(_on_pdf_done)
 
-    # Safety timeout
-    QTimer.singleShot(30000, loop.quit)
-    page.setHtml(html, QUrl.fromLocalFile(str(ROOT_DIR) + "/"))
-    loop.exec()
+def build_pdf(
+    output_pdf: Path = OUTPUT_PDF,
+    *,
+    wiki_dir: Optional[Path] = None,
+    include_tutorials: bool = True,
+    html_out: Optional[Path] = None,
+) -> Path:
+    """Build ``output_pdf`` directly from ``Polarimetry.wiki``."""
+    resolved_wiki = resolve_wiki_dir(wiki_dir)
+    doc_html, pages = build_html_from_wiki(
+        resolved_wiki, include_tutorials=include_tutorials
+    )
+    if html_out is not None:
+        html_path = Path(html_out)
+        html_path.parent.mkdir(parents=True, exist_ok=True)
+        html_path.write_text(doc_html, encoding="utf-8")
+    out = _print_html_to_pdf(doc_html, output_pdf, base_dir=resolved_wiki)
+    print(
+        f"Generated {out} ({out.stat().st_size / 1024:.1f} KB) "
+        f"from {len(pages)} Polarimetry.wiki pages ({resolved_wiki})"
+    )
+    return out
 
-    if not result_ok["ok"] or not output_pdf.exists():
-        raise RuntimeError(f"Failed to generate PDF at {output_pdf}")
-    return output_pdf
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Generate pypolar/PyPOLAR_documentation.pdf from Polarimetry.wiki."
+    )
+    parser.add_argument(
+        "--wiki-dir",
+        type=Path,
+        default=None,
+        help="Path to Polarimetry.wiki (auto-detected next to the Polarimetry repo by default).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=OUTPUT_PDF,
+        help=f"Output PDF path (default: {OUTPUT_PDF}).",
+    )
+    parser.add_argument(
+        "--html-out",
+        type=Path,
+        default=None,
+        help="Optional path to also write the compiled HTML for inspection.",
+    )
+    parser.add_argument(
+        "--no-tutorials",
+        action="store_true",
+        help="Omit Tutorial wiki pages from the generated PDF.",
+    )
+    args = parser.parse_args(argv)
+    build_pdf(
+        output_pdf=args.output,
+        wiki_dir=args.wiki_dir,
+        include_tutorials=not args.no_tutorials,
+        html_out=args.html_out,
+    )
+    return 0
 
 
 if __name__ == "__main__":
-    out = build_pdf()
-    print(f"Generated {out} ({out.stat().st_size / 1024:.1f} KB)")
+    raise SystemExit(main())
