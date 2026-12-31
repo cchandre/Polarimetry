@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -284,18 +285,55 @@ class CropManagerDialog(QDialog):
         width, height = self._image_size()
         return [1, width, 1, height]
 
-    def get_axes(self) -> None:
-        initial_num = plt.gcf().number if plt.get_fignums() else None
-        fig = plt.gcf() if plt.get_fignums() else None
-        if fig is None and hasattr(self.app, "_all_output_figures"):
+    def _resolve_reference_figure(self) -> Any:
+        """Pick the most relevant active figure across undocked, pyplot, and docked views."""
+        undocked_wins = list(getattr(self.app, "_undocked_figure_windows", ()) or ())
+        last_undocked = getattr(self.app, "_last_active_undocked_window", None)
+
+        # 1. Currently OS-focused pyplot figure window (if any)
+        for mgr in _pylab_helpers.Gcf.get_all_fig_managers():
+            win = getattr(mgr, "window", None)
+            if win is not None:
+                try:
+                    if win.isActiveWindow():
+                        return mgr.canvas.figure
+                except RuntimeError:
+                    pass
+
+        # 2. Most recently activated undocked figure window
+        if last_undocked is not None and last_undocked in undocked_wins:
+            fig = getattr(last_undocked, "figure", None)
+            if fig is not None:
+                return fig
+
+        # 3. Any currently OS-focused undocked window
+        for win in undocked_wins:
+            try:
+                if win.isActiveWindow() and getattr(win, "figure", None) is not None:
+                    return win.figure
+            except RuntimeError:
+                pass
+
+        # 4. Active pyplot figure (if any)
+        if plt.get_fignums():
+            return plt.gcf()
+
+        # 5. Most recently undocked window, then most recently added docked/output figure
+        if undocked_wins:
+            return undocked_wins[-1].figure
+        if hasattr(self.app, "_all_output_figures"):
             for candidate in reversed(self.app._all_output_figures()):
                 if (
                     getattr(candidate, "type", None)
                     in ("Sticks", "Composite", "Intensity")
                     and getattr(candidate, "axes", None)
                 ):
-                    fig = candidate
-                    break
+                    return candidate
+        return None
+
+    def get_axes(self) -> None:
+        initial_num = plt.gcf().number if plt.get_fignums() else None
+        fig = self._resolve_reference_figure()
         if fig is None:
             return
         if getattr(fig, "type", None) in ("Sticks", "Composite", "Intensity") and fig.axes:
@@ -370,27 +408,78 @@ class CropManagerDialog(QDialog):
         self.apply_crop_limits()
 
     def resize_plt_windows(self) -> None:
-        if not plt.get_fignums():
+        undocked_wins = list(getattr(self.app, "_undocked_figure_windows", ()) or ())
+        pyplot_mgrs = list(_pylab_helpers.Gcf.get_all_fig_managers())
+        if not pyplot_mgrs and not undocked_wins:
             return
-        active_fig = plt.gcf()
-        initial_num = active_fig.number
-        active_mgr = getattr(getattr(active_fig, "canvas", None), "manager", None)
-        active_win = getattr(active_mgr, "window", None)
+
+        initial_num = plt.gcf().number if plt.get_fignums() else None
+        active_win = None
+
+        # 1. Prefer a currently OS-focused pyplot window, then most recently activated undocked window
+        for mgr in pyplot_mgrs:
+            win = getattr(mgr, "window", None)
+            if win is not None:
+                try:
+                    if win.isActiveWindow():
+                        active_win = win
+                        break
+                except RuntimeError:
+                    pass
+
+        if active_win is None:
+            last_undocked = getattr(self.app, "_last_active_undocked_window", None)
+            if last_undocked is not None and last_undocked in undocked_wins:
+                active_win = last_undocked
+
+        if active_win is None:
+            for win in undocked_wins:
+                try:
+                    if win.isActiveWindow():
+                        active_win = win
+                        break
+                except RuntimeError:
+                    pass
+
+        # 2. Fall back to active pyplot figure window, then newest undocked window
+        if active_win is None and plt.get_fignums():
+            active_mgr = getattr(getattr(plt.gcf(), "canvas", None), "manager", None)
+            active_win = getattr(active_mgr, "window", None)
+        if active_win is None and undocked_wins:
+            active_win = undocked_wins[-1]
         if active_win is None:
             return
+
         active_size = active_win.size()
         has_ds = hasattr(self.app, "datastack")
-        for mgr in _pylab_helpers.Gcf.get_all_fig_managers():
-            title = mgr.get_window_title()
-            win = getattr(mgr, "window", None)
-            if win is not None and (
+
+        def _matches_target(title: str) -> bool:
+            return (
                 self.crop_all_check.isChecked()
                 or (has_ds and self.app.datastack.stem in title)
                 or self.app.open_mode == "Open figure"
-            ):
+            )
+
+        for mgr in pyplot_mgrs:
+            title = mgr.get_window_title()
+            win = getattr(mgr, "window", None)
+            if win is not None and _matches_target(title):
                 win.resize(active_size)
                 mgr.canvas.draw_idle()
-        plt.figure(initial_num)
+
+        for win in undocked_wins:
+            try:
+                title = getattr(win, "title", "") or win.windowTitle()
+                if _matches_target(title):
+                    win.resize(active_size)
+                    cw = getattr(win, "canvas_widget", None)
+                    if cw is not None and getattr(cw, "canvas", None) is not None:
+                        cw.canvas.draw_idle()
+            except RuntimeError:
+                pass
+
+        if initial_num is not None:
+            plt.figure(initial_num)
 
     def create_roi_from_crop(self) -> None:
         if not hasattr(self.app, "datastack"):
@@ -750,11 +839,6 @@ class CalibrationDialog(QDialog):
             pad_px,
         )
 
-        # Pre-configure dark and offset controls for 1PF calibration
-        app.dark_switch.setChecked(True)
-        app.dark_input.setText(str(int(MIN_1PF_DARK_VALUE)))
-        app.offset_switch.setChecked(True)
-
     def _browse(self, target_edit: QLineEdit) -> None:
         start_dir = str(self.app.initial_dir())
         selected = QFileDialog.getExistingDirectory(self, "Select Folder", start_dir)
@@ -775,6 +859,8 @@ class CalibrationDialog(QDialog):
         if self._worker_is_running():
             assert self._worker is not None
             self._worker.cancel()
+            self.btn_start.setEnabled(False)
+            self.btn_start.setText("Cancelling...")
             self.status_label.setText("Cancelling...")
             return
         self.start_calibration()
@@ -792,13 +878,19 @@ class CalibrationDialog(QDialog):
         stack_dir = Path(stack_text)
         self.app.method_combo.setCurrentText("1PF")
         base_params = self.app.current_analysis_params()
+        if base_params.dark < MIN_1PF_DARK_VALUE:
+            base_params = replace(base_params, dark=float(MIN_1PF_DARK_VALUE))
 
         self.progress_bar.setVisible(True)
         self.progress_bar.setValue(0)
         self.status_label.setText("Starting calibration...")
+        self.btn_start.setEnabled(True)
         self.btn_start.setText("Cancel")
         self.btn_start.setIcon(self._cancel_icon)
         self.btn_load.setEnabled(False)
+        self.btn_plot.setEnabled(False)
+        self.btn_plot_all.setEnabled(False)
+        self.lowest_spin.setEnabled(False)
 
         worker = CalibrationWorker(disk_dir, stack_dir, base_params, self)
         self._worker = worker
@@ -825,6 +917,7 @@ class CalibrationDialog(QDialog):
         self, csv_path: Path, rows: List[List[Any]], header: List[str]
     ) -> None:
         self._worker = None
+        self.btn_start.setEnabled(True)
         self.btn_start.setText("Start")
         self.btn_start.setIcon(self._play_icon)
         self.btn_load.setEnabled(True)
@@ -834,9 +927,14 @@ class CalibrationDialog(QDialog):
 
     def _on_failed(self, error_msg: str) -> None:
         self._worker = None
+        self.btn_start.setEnabled(True)
         self.btn_start.setText("Start")
         self.btn_start.setIcon(self._play_icon)
         self.btn_load.setEnabled(True)
+        if self.calib_disk_data:
+            self.btn_plot.setEnabled(True)
+            self.btn_plot_all.setEnabled(True)
+            self.lowest_spin.setEnabled(True)
         self.progress_bar.setVisible(False)
         self.status_label.setText(error_msg)
 

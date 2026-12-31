@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import pickle
@@ -18,6 +20,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import scipy.io
 import tifffile
+
+os.environ.setdefault("QT_LOGGING_RULES", "qt.qpa.fonts=false")
 
 from pypolar.core.analysis import AnalysisParams, compute_fields
 from pypolar.core.calibration import Calibration
@@ -219,15 +223,19 @@ class TestAuditV301CoreAndIO(unittest.TestCase):
 
             # Corrupt .mat and .csv files are skipped gracefully during merge
             (root / "corrupt_PyPOLAR.mat").write_bytes(b"not a mat file")
-            merged_mat = merge_mat_files(root, "SHG")
+            with self.assertLogs("pypolar.io.writers", level="WARNING") as mat_logs:
+                merged_mat = merge_mat_files(root, "SHG")
             self.assertIsNotNone(merged_mat)
+            self.assertTrue(any("corrupt_PyPOLAR.mat" in msg for msg in mat_logs.output))
 
             good_csv = root / "good_PyPOLAR.csv"
             good_csv.write_text("X,Y,Rho\n1,2,35.0\n", encoding="utf-8")
             bad_csv = root / "bad_PyPOLAR.csv"
             bad_csv.write_bytes(b"\xff\xfe\x00\x00")
-            merged_csv = merge_csv_files(root)
+            with self.assertLogs("pypolar.io.writers", level="WARNING") as csv_logs:
+                merged_csv = merge_csv_files(root)
             self.assertIsNotNone(merged_csv)
+            self.assertTrue(any("bad_PyPOLAR.csv" in msg for msg in csv_logs.output))
 
     def test_registration_cancellation_validation_and_cdist_matches(self) -> None:
         # find_matches uses cdist and matches identical points exactly
@@ -310,24 +318,27 @@ class TestAuditV301CoreAndIO(unittest.TestCase):
             batch_dir.mkdir()
             _make_shg_stack_file(batch_dir / "good.tif")
             (batch_dir / "corrupt.tif").write_bytes(b"not a valid tiff")
-            rc_batch = run_cli(
-                [
-                    "--batch",
-                    str(batch_dir),
-                    "--method",
-                    "SHG",
-                    "--csv",
-                    "--continue-on-error",
-                    "--figures",
-                    "composite",
-                    "intensity",
-                    "--figure-format",
-                    ".pyfig",
-                    "--quiet",
-                ]
-            )
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc_batch = run_cli(
+                    [
+                        "--batch",
+                        str(batch_dir),
+                        "--method",
+                        "SHG",
+                        "--csv",
+                        "--continue-on-error",
+                        "--figures",
+                        "composite",
+                        "intensity",
+                        "--figure-format",
+                        ".pyfig",
+                        "--quiet",
+                    ]
+                )
             # Returns 1 because one stack failed, yet good.tif was analyzed and figures saved
             self.assertEqual(rc_batch, 1)
+            self.assertIn("corrupt.tif", err_buf.getvalue())
             self.assertTrue((batch_dir / "good.csv").is_file())
             self.assertTrue((batch_dir / "good_RhoComposite.pyfig").is_file())
             self.assertTrue((batch_dir / "good_Intensity.pyfig").is_file())
@@ -661,6 +672,283 @@ class TestAlgorithmicUpgrades(unittest.TestCase):
         h_sub = np.array([[1.0, 0.0, 0.35], [0.0, 1.0, -0.25], [0.0, 0.0, 1.0]])
         warped_cubic = _warp_perspective_image(img_pos, h_sub, img_pos.shape, interpolation="cubic")
         self.assertGreaterEqual(float(np.min(warped_cubic)), 0.0)
+
+    def test_extract_contours_deduplicates_canny_rings_and_unfolds_open_curves(self) -> None:
+        import cv2
+        from pypolar.core.analysis import extract_contours_from_binary
+
+        # 1. Single 1-px Canny ring -> must yield 1 contour (not outer + inner duplicate)
+        ring = np.zeros((128, 128), dtype=np.uint8)
+        cv2.circle(ring, (64, 64), 30, 255, thickness=1)
+        contours = extract_contours_from_binary(
+            ring, min_length=20, window_length=9, is_canny=True
+        )
+        self.assertEqual(len(contours), 1)
+
+        # 1b. 1-px Canny ring WITH an interior dangling spur -> odd-depth inner hole must still be dropped
+        ring_spur = ring.copy()
+        cv2.line(ring_spur, (34, 64), (58, 64), 255, thickness=1)
+        spur_contours = extract_contours_from_binary(
+            ring_spur, min_length=20, window_length=9, is_canny=True
+        )
+        self.assertEqual(len(spur_contours), 1)
+
+        # 2. Concentric nested 1-px Canny rings (cell + nucleus) -> must yield 2 contours (not 4)
+        nested = ring.copy()
+        cv2.circle(nested, (64, 64), 12, 255, thickness=1)
+        nested_contours = extract_contours_from_binary(
+            nested, min_length=20, window_length=9, is_canny=True
+        )
+        self.assertEqual(len(nested_contours), 2)
+
+        # 3. Open 1-px Canny arc (U-shape) -> unfolds to 1 single-pass open curve
+        arc = np.zeros((128, 128), dtype=np.uint8)
+        cv2.ellipse(arc, (64, 64), (25, 25), 0.0, 200.0, 340.0, 255, thickness=1)
+        arc_pixels = int(np.count_nonzero(arc))
+        arc_contours = extract_contours_from_binary(
+            arc, min_length=20, window_length=9, is_canny=True
+        )
+        self.assertEqual(len(arc_contours), 1)
+        self.assertLess(len(arc_contours[0]), int(1.3 * arc_pixels))
+        end_dist = float(np.linalg.norm(arc_contours[0][0] - arc_contours[0][-1]))
+        self.assertGreater(end_dist, 20.0)
+
+        # 3b. Diagonal 2-px staircase open edge (where every pixel is unique -> n_unique == N)
+        diag = np.zeros((128, 128), dtype=np.uint8)
+        cv2.line(diag, (20, 20), (95, 95), 255, thickness=2)
+        diag_contours = extract_contours_from_binary(
+            diag, min_length=20, window_length=9, is_canny=True
+        )
+        self.assertEqual(len(diag_contours), 1)
+        diag_end_dist = float(np.linalg.norm(diag_contours[0][0] - diag_contours[0][-1]))
+        self.assertGreater(diag_end_dist, 80.0)
+
+        # 4. Solid binary mask with a genuine interior hole (wall thickness 18 px) -> keeps both boundaries
+        donut = np.zeros((128, 128), dtype=np.uint8)
+        cv2.circle(donut, (64, 64), 40, 255, thickness=-1)
+        cv2.circle(donut, (64, 64), 22, 0, thickness=-1)
+        donut_contours = extract_contours_from_binary(
+            donut, min_length=20, window_length=9, is_canny=False
+        )
+        self.assertEqual(len(donut_contours), 2)
+
+
+class TestButtonActionsAudit(unittest.TestCase):
+    def test_roi_manager_save_button_click_and_button_states(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        from pypolar.ui.roi_manager import ROIManager
+        from pypolar.ui.widgets import IconRegistry
+
+        QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "clicked_save.pyroi"
+            mgr = ROIManager(
+                rois=[], icons=IconRegistry(), initial_dir=Path(tmp), has_stack=False
+            )
+            try:
+                # Empty + no stack -> action buttons disabled
+                self.assertFalse(mgr.save_button.isEnabled())
+                self.assertFalse(mgr.export_imagej_button.isEnabled())
+                self.assertFalse(mgr.delete_button.isEnabled())
+                self.assertFalse(mgr.load_button.isEnabled())
+
+                # Bind ROIs with stack loaded
+                rois = [
+                    {
+                        "indx": 1,
+                        "label": (4.0, 4.0),
+                        "vertices": np.array([[0.0, 8.0, 8.0, 0.0], [0.0, 0.0, 8.0, 8.0]]),
+                        "ILow": "0",
+                        "select": True,
+                    }
+                ]
+                mgr.set_context(rois, initial_dir=Path(tmp), has_stack=True)
+                self.assertTrue(mgr.save_button.isEnabled())
+                self.assertTrue(mgr.export_imagej_button.isEnabled())
+                self.assertTrue(mgr.load_button.isEnabled())
+                self.assertFalse(mgr.delete_button.isEnabled())
+
+                # Actual Qt button click emits clicked(False); must NOT raise TypeError(Path(False))
+                with patch(
+                    "pypolar.ui.roi_manager.QFileDialog.getSaveFileName",
+                    return_value=(str(out_path), "PyPOLAR ROI Set (*.pyroi)"),
+                ):
+                    mgr.save_button.click()
+                self.assertTrue(out_path.is_file())
+                payload = json.loads(out_path.read_text(encoding="utf-8"))
+                self.assertEqual(payload["format"], "pypolar-pyroi")
+
+                # Checking Delete enables delete_button; clicking deletes and disables buttons again
+                del_cb = mgr._cell_checkbox(0, mgr.COL_DELETE)
+                self.assertIsNotNone(del_cb)
+                assert del_cb is not None
+                del_cb.setChecked(True)
+                self.assertTrue(mgr.delete_button.isEnabled())
+                mgr.delete_button.click()
+                self.assertEqual(len(rois), 0)
+                self.assertFalse(mgr.save_button.isEnabled())
+                self.assertFalse(mgr.delete_button.isEnabled())
+            finally:
+                mgr.close()
+
+    def test_colorbar_reset_defaults_restores_min_max_on_same_variable(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        from pypolar.ui.colorbar_dialog import ColorbarDialog
+        from pypolar.ui.widgets import IconRegistry
+
+        QApplication.instance() or QApplication([])
+        dlg = ColorbarDialog(IconRegistry())
+        try:
+            self.assertEqual(dlg.variable_combo.currentText(), "Rho")
+            self.assertEqual(dlg.type_combo.currentText(), "horizontal")
+            dlg.vmin_spin.setValue(30.0)
+            dlg.vmax_spin.setValue(120.0)
+            dlg.reset_defaults()
+            self.assertAlmostEqual(dlg.vmin_spin.value(), 0.0, places=5)
+            self.assertAlmostEqual(dlg.vmax_spin.value(), 180.0, places=5)
+        finally:
+            dlg.close()
+
+    def test_crop_manager_resize_get_and_clear_figures_with_undocked_windows(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from matplotlib.figure import Figure
+        from PySide6.QtCore import QSize
+        from PySide6.QtWidgets import QApplication
+
+        from pypolar.ui.app import Polarimetry
+        from pypolar.ui.dialogs import CropManagerDialog
+
+        app = QApplication.instance() or QApplication([])
+        win = Polarimetry()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tif = _make_shg_stack_file(Path(tmp) / "undock_sample.tif", size=64)
+                st = load_tiff_stack(tif)
+                ds = DataStack(st)
+                win.stack = st
+                win.datastack = ds
+
+                win.dock_figures_checkbox.setChecked(True)
+                win._sync_figures_tab(True)
+                assert win.docked_figures_widget is not None
+
+                f1 = Figure()
+                ax1 = f1.add_subplot(111)
+                ax1.imshow(np.zeros((64, 64)))
+                f1.type = "Composite"  # type: ignore[attr-defined]
+                f1.width, f1.height = 64, 64  # type: ignore[attr-defined]
+
+                f2 = Figure()
+                ax2 = f2.add_subplot(111)
+                ax2.imshow(np.zeros((64, 64)))
+                f2.type = "Composite"  # type: ignore[attr-defined]
+                f2.width, f2.height = 64, 64  # type: ignore[attr-defined]
+
+                win.docked_figures_widget.add_figure(f1, "undock_sample Rho Composite")
+                win.docked_figures_widget.add_figure(f2, "undock_sample Psi Composite")
+                u1 = win.docked_figures_widget.undock_figure(f1)
+                u2 = win.docked_figures_widget.undock_figure(f2)
+                self.assertIsNotNone(u1)
+                self.assertIsNotNone(u2)
+                assert u1 is not None and u2 is not None
+                self.assertEqual(len(win._undocked_figure_windows), 2)
+                # Drain queued show/activate events from undocking u1 & u2 before selecting u1
+                app.processEvents()
+
+                # Resize u1, mark u1 active, zoom u1 -> Resize matches u2, Get reads u1 limits
+                u1.resize(QSize(540, 410))
+                u2.resize(QSize(720, 620))
+                u1.activateWindow()
+                app.processEvents()
+                u1.activated.emit(u1)
+                ax1.set_xlim(9.5, 39.5)
+                ax1.set_ylim(49.5, 19.5)
+
+                crop_dlg = CropManagerDialog(win, parent=win)
+                try:
+                    crop_dlg.resize_plt_windows()
+                    app.processEvents()
+                    self.assertEqual(u1.size(), QSize(540, 410))
+                    self.assertEqual(u2.size(), QSize(540, 410))
+
+                    crop_dlg.get_axes()
+                    x0, x1, y0, y1 = crop_dlg.current_limits()
+                    self.assertEqual((x0, x1, y0, y1), (11, 40, 21, 50))
+                finally:
+                    crop_dlg.close()
+
+                # Figures tab Clear Figures button must also close undocked windows
+                win.docked_figures_widget.clear_btn.click()
+                app.processEvents()
+                self.assertEqual(len(win._undocked_figure_windows), 0)
+        finally:
+            win.close()
+
+    def test_calibration_non_mutating_menu_guards_summary_buttons_and_click_reset(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        from pypolar.ui.app import Polarimetry
+        from pypolar.ui.dialogs import CalibrationDialog
+        from pypolar.ui.results_panel import SummaryTableWidget
+        from pypolar.ui.widgets import IconRegistry
+
+        QApplication.instance() or QApplication([])
+        win = Polarimetry()
+        try:
+            # Opening CalibrationDialog must NOT silently mutate dark / offset controls
+            dark_checked_before = win.dark_switch.isChecked()
+            dark_text_before = win.dark_input.text()
+            offset_checked_before = win.offset_switch.isChecked()
+            dlg = CalibrationDialog(win, parent=win)
+            dlg.close()
+            self.assertEqual(win.dark_switch.isChecked(), dark_checked_before)
+            self.assertEqual(win.dark_input.text(), dark_text_before)
+            self.assertEqual(win.offset_switch.isChecked(), offset_checked_before)
+
+            # Non-1PF method disables 1PF Calibration menu action & guards callback
+            self.assertTrue(win._act_calibration.isEnabled())
+            win.method_combo.setCurrentText("SHG")
+            self.assertFalse(win._act_calibration.isEnabled())
+            win.calibration_procedure_callback()
+            self.assertIsNone(win.calib_window)
+
+            # SummaryTableWidget buttons disabled when empty, enabled with rows, disabled after Clear
+            tbl = SummaryTableWidget(IconRegistry())
+            try:
+                self.assertFalse(tbl.copy_all_btn.isEnabled())
+                self.assertFalse(tbl.copy_sel_btn.isEnabled())
+                self.assertFalse(tbl.export_csv_btn.isEnabled())
+                self.assertFalse(tbl.clear_btn.isEnabled())
+                tbl.append_results(["Name", "ROI", "Rho"], [["sample", "1", "45.0"]])
+                self.assertTrue(tbl.copy_all_btn.isEnabled())
+                self.assertTrue(tbl.export_csv_btn.isEnabled())
+                self.assertTrue(tbl.clear_btn.isEnabled())
+                tbl.clear_btn.click()
+                self.assertFalse(tbl.copy_all_btn.isEnabled())
+                self.assertFalse(tbl.clear_btn.isEnabled())
+            finally:
+                tbl.close()
+
+            # click_callback must deactivate active Zoom toolbar mode on Intensity canvas
+            with tempfile.TemporaryDirectory() as tmp:
+                tif = _make_shg_stack_file(Path(tmp) / "bg_pick.tif", size=16)
+                win._open_single_tiff(tif)
+                win.intensity_canvas_widget.toolbar.zoom()
+                self.assertEqual(win.intensity_canvas_widget.toolbar.mode.name, "ZOOM")
+                win.click_callback(
+                    win.intensity_axis,
+                    win.intensity_canvas_widget.canvas,
+                    "click background",
+                )
+                self.assertEqual(win.intensity_canvas_widget.toolbar.mode.name, "NONE")
+                win._cancel_crosshair()
+        finally:
+            win.close()
 
 
 if __name__ == "__main__":

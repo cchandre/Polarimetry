@@ -15,7 +15,7 @@ from pypolar.core.analysis import (
     compute_contour_orientation_map,
     compute_fields,
     compute_roi_map,
-    smooth_contours,
+    extract_contours_from_binary,
 )
 from pypolar.core.models import DataStack, Stack
 from pypolar.core.registration import slice_4polar_stack
@@ -96,11 +96,8 @@ def _compute_contours_for_stack(
             threshold1=config.canny_low,
             threshold2=config.canny_high,
         )
-        raw_contours, _ = cv2.findContours(
-            edges, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE
-        )
-        return smooth_contours(
-            raw_contours, config.canny_min_length, config.canny_window
+        return extract_contours_from_binary(
+            edges, config.canny_min_length, config.canny_window, is_canny=True
         )
     if config.edge_method == "download" and config.edge_mask is not None:
         mask_u8 = (
@@ -108,11 +105,8 @@ def _compute_contours_for_stack(
             if config.edge_mask.dtype == np.uint8
             else ((config.edge_mask > 0).astype(np.uint8) * 255)
         )
-        raw_contours, _ = cv2.findContours(
-            mask_u8, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE
-        )
-        return smooth_contours(
-            raw_contours, config.canny_min_length, config.canny_window
+        return extract_contours_from_binary(
+            mask_u8, config.canny_min_length, config.canny_window, is_canny=False
         )
     return None
 

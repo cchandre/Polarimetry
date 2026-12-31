@@ -553,6 +553,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         self._reg_quality_dialog: Optional[RegistrationQualityDialog] = None
         self._colorbar_dialog: Optional[ColorbarDialog] = None
         self._undocked_figure_windows: List[UndockedFigureWindow] = []
+        self._last_active_undocked_window: Optional[UndockedFigureWindow] = None
         self._live_fit_inspector: Optional[LiveFitInspectorDialog] = None
         self._live_fit_cids: List[Tuple[Any, int]] = []
         self._live_fit_event_filters: List[Tuple[Any, QObject]] = []
@@ -992,66 +993,68 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         roi_opt_menu = QMenu(self.roi_options_button)
         self._populate_roi_shape_submenu(roi_opt_menu)
         roi_opt_menu.addAction(
-            self.icons.get("build", size=16), "Specify...", self.roi_specify_callback
+            self.icons.get("build", size=16),
+            "Specify...",
+            lambda _c=False: self.roi_specify_callback(),
         )
         roi_opt_menu.addSeparator()
         roi_opt_menu.addAction(
             self.icons.get("clockwise", size=16),
             "Rotate...",
-            self.roi_rotate_dialog_callback,
+            lambda _c=False: self.roi_rotate_dialog_callback(),
         )
         roi_opt_menu.addAction(
             self.icons.get("pan", size=16),
             "Translate...",
-            self.roi_translate_dialog_callback,
+            lambda _c=False: self.roi_translate_dialog_callback(),
         )
         roi_opt_menu.addAction(
             self.icons.get("crop", size=16),
             "Scale...",
-            self.roi_scale_dialog_callback,
+            lambda _c=False: self.roi_scale_dialog_callback(),
         )
         roi_opt_menu.addAction(
             self.icons.get("zoom", size=16),
             "Enlarge / Shrink...",
-            self.roi_enlarge_dialog_callback,
+            lambda _c=False: self.roi_enlarge_dialog_callback(),
         )
         roi_opt_menu.addSeparator()
         roi_opt_menu.addAction(
             self.icons.get("roi", size=16),
             "Fit Rectangle",
-            self.roi_fit_rectangle_callback,
+            lambda _c=False: self.roi_fit_rectangle_callback(),
         )
         roi_opt_menu.addAction(
             self.icons.get("roi", size=16),
             "Fit Ellipse",
-            self.roi_fit_ellipse_callback,
+            lambda _c=False: self.roi_fit_ellipse_callback(),
         )
         roi_opt_menu.addAction(
             self.icons.get("mask", size=16),
             "Convex Hull",
-            self.roi_convex_hull_callback,
+            lambda _c=False: self.roi_convex_hull_callback(),
         )
         roi_opt_menu.addSeparator()
         roi_opt_menu.addAction(
             self.icons.get("copy_table", size=16),
             "Duplicate ROI(s)",
-            self.roi_duplicate_callback,
+            lambda _c=False: self.roi_duplicate_callback(),
         )
         roi_opt_menu.addAction(
-            "Select All ROIs", lambda: self.roi_set_all_selected(True)
+            "Select All ROIs", lambda _c=False: self.roi_set_all_selected(True)
         )
         roi_opt_menu.addAction(
-            "Select None", lambda: self.roi_set_all_selected(False)
+            "Select None", lambda _c=False: self.roi_set_all_selected(False)
         )
         roi_opt_menu.addAction(
             self.icons.get("open_in_new", size=16),
             "Export ImageJ (.zip / .roi)...",
-            self.roi_export_imagej_callback,
+            lambda _c=False: self.roi_export_imagej_callback(),
         )
         roi_opt_menu.addAction(
             self.icons.get("delete_forever", size=16),
             "Delete All ROIs",
-            self.roi_delete_all_callback,
+            lambda _c=False: self.roi_delete_all_callback(),
         )
         self._roi_options_menu = roi_opt_menu
         self.roi_options_button.clicked.connect(
@@ -3439,6 +3442,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
                     self.icons,
                     on_figure_removed=self._on_docked_figure_removed,
                     on_figure_undocked=self._on_figure_undocked,
+                    on_clear_all=self.close_all_figures,
                     parent=self.tabs,
                 )
                 apply_uniform_icon_spacing(self.docked_figures_widget)
@@ -3731,7 +3735,18 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             return
         out = Path(selected)
         preset = self.collect_analysis_preset(name=out.stem)
-        saved = save_preset(preset, out)
+        try:
+            saved = save_preset(preset, out)
+        except Exception as exc:
+            logger.warning("Failed to save parameters to %s: %s", out, exc)
+            prompt_action(
+                self,
+                f"Could not save parameters to '{out.name}':\n{exc}",
+                ("OK",),
+                title="Save Parameters Failed",
+                pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
+            )
+            return
         self._update_status_bar(f"Saved analysis parameters to {saved.name}")
 
     def load_preset_dialog(self) -> None:
@@ -3996,11 +4011,12 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
     # ------------------------------------------------------------------
 
     def roimanager_callback(self) -> None:
-        rois = self.datastack.rois if hasattr(self, "datastack") else []
-        save_file = self.datastack.file if hasattr(self, "datastack") else None
+        has_stack = hasattr(self, "datastack")
+        rois = self.datastack.rois if has_stack else []
+        save_file = self.datastack.file if has_stack else None
         img_size = (
             (self.datastack.width, self.datastack.height)
-            if hasattr(self, "datastack")
+            if has_stack
             else (256, 256)
         )
         if self.roi_manager is None:
@@ -4013,6 +4029,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
                 default_ilow_provider=self.ilow_input.text,
                 snapshot_provider=self._snapshot_rois,
                 push_undo=self.push_roi_undo_state,
+                has_stack=has_stack,
                 parent=self,
             )
             self.roi_manager.rois_loaded.connect(self._on_rois_loaded_from_manager)
@@ -4025,6 +4042,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
                 default_save_file=save_file,
                 initial_dir=self.initial_dir(),
                 image_size=img_size,
+                has_stack=has_stack,
             )
             self.roi_manager.raise_()
             self.roi_manager.activateWindow()
@@ -4037,6 +4055,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             default_save_file=self.datastack.file,
             initial_dir=self.datastack.folder,
             image_size=(self.datastack.width, self.datastack.height),
+            has_stack=True,
         )
 
     def _set_analysis_option(self, option: str) -> None:
@@ -4058,6 +4077,15 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         self.tabs.setCurrentIndex(1)
 
     def _on_rois_changed(self) -> None:
+        if (
+            self._highlighted_roi_indx is not None
+            and hasattr(self, "datastack")
+            and not any(
+                r.get("indx") == self._highlighted_roi_indx
+                for r in self.datastack.rois
+            )
+        ):
+            self._highlighted_roi_indx = None
         self.ontab_intensity()
         self.ontab_thrsh()
         self._refresh_status_hud()
@@ -4097,6 +4125,8 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             self.crop_window.activateWindow()
 
     def calibration_procedure_callback(self) -> None:
+        if self.method_combo.currentText() != "1PF":
+            return
         if self.calib_window is None:
             self.calib_window = CalibrationDialog(self, parent=self)
             self.calib_window.finished.connect(self._on_calib_window_closed)
@@ -4196,6 +4226,8 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         self.view_disk_btn.setEnabled(is_1pf)
         self.wizard_btn.setVisible(is_1pf)
         self.wizard_btn.setEnabled(is_1pf)
+        if hasattr(self, "_act_calibration"):
+            self._act_calibration.setEnabled(is_1pf)
         self.edit_calib_matrix_btn.setVisible(is_4polar)
         self.edit_calib_matrix_btn.setEnabled(is_4polar)
         self.registration_btn.setVisible(is_4polar)
@@ -4940,6 +4972,8 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         self.analysis_button.setEnabled(not busy)
         if hasattr(self, "mini_analysis_btn"):
             self.mini_analysis_btn.setEnabled(not busy)
+        if hasattr(self, "_act_run_analysis"):
+            self._act_run_analysis.setEnabled(not busy)
         self.method_combo.setEnabled(not busy)
         if hasattr(self, "mini_method_btn"):
             self.mini_method_btn.setEnabled(not busy)
@@ -5780,6 +5814,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
                 canvas.draw_idle()
             except Exception:
                 pass
+        self._update_status_bar()
 
     def _cancel_active_canvas_tools(self) -> None:
         self._cancel_direct_drag()
@@ -6064,10 +6099,19 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             shape not in ("Rectangle", "Ellipse")
             or event.button != 1
             or not roi.start_point
-            or event.inaxes != self.thrsh_axis
         ):
             return
-        x, y = float(event.xdata), float(event.ydata)
+        if event.inaxes == self.thrsh_axis and event.xdata is not None and event.ydata is not None:
+            x, y = float(event.xdata), float(event.ydata)
+        elif self._roi_last_cursor is not None:
+            x, y = self._roi_last_cursor
+        else:
+            roi.start_point = []
+            if self._roi_preview_line is not None:
+                self._roi_preview_line.remove()
+                self._roi_preview_line = None
+            self.thrsh_canvas_widget.canvas.draw_idle()
+            return
         dx = abs(x - roi.start_point[0])
         dy = abs(y - roi.start_point[1])
         if dx < 2.0 or dy < 2.0:
@@ -6489,7 +6533,18 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         )
         if not selected:
             return
-        out_path = save_rois_imagej(targets, Path(selected))
+        try:
+            out_path = save_rois_imagej(targets, Path(selected))
+        except Exception as exc:
+            logger.warning("Failed to export ImageJ ROIs to %s: %s", selected, exc)
+            prompt_action(
+                self,
+                f"Could not export ImageJ ROIs:\n{exc}",
+                ("OK",),
+                title="Export ImageJ ROIs Failed",
+                pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
+            )
+            return
         if out_path is not None:
             self._update_status_bar(
                 f"Exported {len(targets)} ROI(s) for ImageJ to {out_path.name}"
@@ -7276,19 +7331,21 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             )
         else:
             menu.addAction(
-                self.icons.get("roi", size=16), "Add ROI", self.add_roi_callback
+                self.icons.get("roi", size=16),
+                "Add ROI",
+                lambda _c=False: self.add_roi_callback(),
             )
             self._populate_roi_shape_submenu(menu, persist=False)
             menu.addAction(
                 self.icons.get("build", size=16),
                 "Specify...",
-                self.roi_specify_callback,
+                lambda _c=False: self.roi_specify_callback(),
             )
             menu.addSeparator()
             menu.addAction(
                 self.icons.get("format_list", size=16),
                 "ROI Manager",
-                self.roimanager_callback,
+                lambda _c=False: self.roimanager_callback(),
             )
         menu.exec(QCursor.pos())
 
@@ -7296,6 +7353,8 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         if not hasattr(self, "stack"):
             self.compute_angle_button.setChecked(False)
             return
+        self._cancel_direct_drag()
+        self._clear_roi_hover_handle(redraw=True)
         if self._computing_angle:
             self._deactivate_angle_tool()
             return
@@ -7316,6 +7375,10 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         self._cid2 = canvas.mpl_connect(
             "button_press_event",
             lambda event: self._angle_press(event, self.active_angle_roi),
+        )
+        self._update_status_bar(
+            "Measuring segment — left-click start and end points on Intensity image (Esc to cancel)",
+            timeout_ms=0,
         )
 
     def _deactivate_angle_tool(self) -> None:
@@ -7393,8 +7456,25 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         if not hasattr(self, "datastack"):
             return
         self._cancel_active_canvas_tools()
+        toolbar = getattr(canvas, "toolbar", None)
+        if toolbar is None and canvas is self.intensity_canvas_widget.canvas:
+            toolbar = self.intensity_canvas_widget.toolbar
+        if toolbar is not None and hasattr(toolbar, "reset_mode"):
+            try:
+                toolbar.reset_mode()
+            except Exception:
+                pass
         if mode == "click background":
             self.tabs.setCurrentIndex(0)
+            self._update_status_bar(
+                "Pick background center — left-click a background region on Intensity image (Esc to cancel)",
+                timeout_ms=0,
+            )
+        else:
+            self._update_status_bar(
+                "Click a pixel on the figure to inspect its fit (Esc to cancel)",
+                timeout_ms=0,
+            )
         xlim, ylim = ax.get_xlim(), ax.get_ylim()
         hlines = [
             plt.Line2D(
@@ -7487,6 +7567,9 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             except (ValueError, NotImplementedError, RuntimeError):
                 pass
         canvas.draw_idle()
+        self._update_status_bar(
+            f"Removed intensity set to {int(round(self.removed_intensity))}"
+        )
 
     def show_individual_fit_callback(self) -> None:
         if (
@@ -7607,38 +7690,70 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         file = self.datastack.file
         int_mask = self.datastack.intensity >= ilow_val
 
-        if choice == "ROI":
-            if per_roi:
-                for roi in self.datastack.rois:
-                    m = get_slice_roi(roi_map, roi["indx"])
-                    save_mask_png(
-                        (255 * m).astype(np.uint8),
-                        file.with_name(f"{file.stem}_roi{roi['indx']}"),
-                    )
-            else:
-                m = get_slice_roi(roi_map, None)
-                save_mask_png(
-                    (255 * m).astype(np.uint8), file.with_name(f"{file.stem}_roi")
-                )
-        elif choice == "Intensity":
-            save_mask_png(
-                (255 * int_mask).astype(np.uint8),
-                file.with_name(f"{file.stem}_intensity"),
+        if choice in ("ROI", "ROI \u00D7 Intensity") and per_roi and not self.datastack.rois:
+            prompt_action(
+                self,
+                "No ROIs are defined to export with 'Per ROI' enabled.\n"
+                "Draw or load ROIs first, or uncheck 'Per ROI'.",
+                ("OK",),
+                title="No ROIs to Export",
+                pixmap=self.icons.pixmap("roi", color=ORANGE[0], size=32),
             )
-        elif choice == "ROI \u00D7 Intensity":
-            if per_roi:
-                for roi in self.datastack.rois:
-                    m = get_slice_roi(roi_map, roi["indx"]) & int_mask
+            return
+
+        exported = 0
+        try:
+            if choice == "ROI":
+                if per_roi:
+                    for roi in self.datastack.rois:
+                        m = get_slice_roi(roi_map, roi["indx"])
+                        save_mask_png(
+                            (255 * m).astype(np.uint8),
+                            file.with_name(f"{file.stem}_roi{roi['indx']}"),
+                        )
+                        exported += 1
+                else:
+                    m = get_slice_roi(roi_map, None)
+                    save_mask_png(
+                        (255 * m).astype(np.uint8), file.with_name(f"{file.stem}_roi")
+                    )
+                    exported += 1
+            elif choice == "Intensity":
+                save_mask_png(
+                    (255 * int_mask).astype(np.uint8),
+                    file.with_name(f"{file.stem}_intensity"),
+                )
+                exported += 1
+            elif choice == "ROI \u00D7 Intensity":
+                if per_roi:
+                    for roi in self.datastack.rois:
+                        m = get_slice_roi(roi_map, roi["indx"]) & int_mask
+                        save_mask_png(
+                            (255 * m).astype(np.uint8),
+                            file.with_name(f"{file.stem}_roi{roi['indx']}_intensity"),
+                        )
+                        exported += 1
+                else:
+                    m = get_slice_roi(roi_map, None) & int_mask
                     save_mask_png(
                         (255 * m).astype(np.uint8),
-                        file.with_name(f"{file.stem}_roi{roi['indx']}_intensity"),
+                        file.with_name(f"{file.stem}_roi_intensity"),
                     )
-            else:
-                m = get_slice_roi(roi_map, None) & int_mask
-                save_mask_png(
-                    (255 * m).astype(np.uint8),
-                    file.with_name(f"{file.stem}_roi_intensity"),
-                )
+                    exported += 1
+        except Exception as exc:
+            logger.warning("Failed to export mask for %s: %s", file, exc)
+            prompt_action(
+                self,
+                f"Could not export mask:\n{exc}",
+                ("OK",),
+                title="Export Mask Failed",
+                pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
+            )
+            return
+        if exported:
+            self._update_status_bar(
+                f"Exported {exported} mask file(s) to {file.parent.name}"
+            )
 
     def merge_histos(self) -> None:
         selected = QFileDialog.getExistingDirectory(
@@ -7821,6 +7936,9 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
                 )
             )
             self.analysis_button.setText("Cancel Analysis")
+            if hasattr(self, "_act_run_analysis"):
+                self._act_run_analysis.setText("Cancel Analysis")
+                self._act_run_analysis.setEnabled(True)
             if hasattr(self, "mini_analysis_btn"):
                 self.mini_analysis_btn.setProperty("variant", "tool-danger-filled")
                 self.mini_analysis_btn.setIcon(
@@ -7844,6 +7962,9 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             )
             self.analysis_button.setText("Run Analysis")
             self.analysis_button.setEnabled(True)
+            if hasattr(self, "_act_run_analysis"):
+                self._act_run_analysis.setText("Run Analysis")
+                self._act_run_analysis.setEnabled(True)
             if hasattr(self, "mini_analysis_btn"):
                 self.mini_analysis_btn.setProperty("variant", "tool-primary")
                 self.mini_analysis_btn.setIcon(
@@ -7877,6 +7998,9 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             self.cancel_batch_button.setEnabled(False)
             self.analysis_button.setEnabled(False)
             self.analysis_button.setText("Cancelling...")
+            if hasattr(self, "_act_run_analysis"):
+                self._act_run_analysis.setEnabled(False)
+                self._act_run_analysis.setText("Cancelling...")
             if hasattr(self, "mini_analysis_btn"):
                 self.mini_analysis_btn.setEnabled(False)
                 self.mini_analysis_btn.setToolTip("Cancelling analysis...")

@@ -43,17 +43,29 @@ class FigureActionsMixin:
             on_redock=self._on_figure_redocked,
         )
         win.closed.connect(self._on_undocked_window_closed)
+        win.activated.connect(self._on_undocked_window_activated)
         self._undocked_figure_windows.append(win)
+        self._last_active_undocked_window = win
         win.show()
         win.raise_()
         win.activateWindow()
         self._update_status_bar(f"Undocked '{title}'")
         return win
 
+    def _on_undocked_window_activated(self, win: UndockedFigureWindow) -> None:
+        if win in self._undocked_figure_windows:
+            self._last_active_undocked_window = win
+
     def _on_figure_redocked(self, win: UndockedFigureWindow) -> None:
         """Return an undocked figure and its live canvas back into the Figures tab."""
         if win in self._undocked_figure_windows:
             self._undocked_figure_windows.remove(win)
+        if getattr(self, "_last_active_undocked_window", None) is win:
+            self._last_active_undocked_window = (
+                self._undocked_figure_windows[-1]
+                if self._undocked_figure_windows
+                else None
+            )
         if not self.dock_figures_checkbox.isChecked():
             self.dock_figures_checkbox.setChecked(True)
         elif self.docked_figures_widget is None:
@@ -68,6 +80,12 @@ class FigureActionsMixin:
     def _on_undocked_window_closed(self, win: UndockedFigureWindow) -> None:
         if win in self._undocked_figure_windows:
             self._undocked_figure_windows.remove(win)
+        if getattr(self, "_last_active_undocked_window", None) is win:
+            self._last_active_undocked_window = (
+                self._undocked_figure_windows[-1]
+                if self._undocked_figure_windows
+                else None
+            )
         if getattr(win, "was_redocked", False):
             return
         self.figure_links.unregister_figure(win.figure)
@@ -84,9 +102,9 @@ class FigureActionsMixin:
             except RuntimeError:
                 pass
         self._undocked_figure_windows.clear()
+        self._last_active_undocked_window = None
         if self._colorbar_dialog is not None:
             self._colorbar_dialog.close_colorbar_windows()
-        self._detach_live_inspector_hooks()
         if self._live_fit_inspector is not None:
             self._live_fit_inspector.clear_display()
         self.figure_links.clear()

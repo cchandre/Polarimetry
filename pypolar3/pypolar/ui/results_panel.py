@@ -167,6 +167,14 @@ class SummaryTableWidget(QWidget):
         self._content_stack.addWidget(self.table)
         self._content_stack.setCurrentWidget(self._empty_state)
         layout.addWidget(self._content_stack, stretch=1)
+        self._update_button_states()
+
+    def _update_button_states(self) -> None:
+        has_rows = bool(self._rows)
+        self.copy_all_btn.setEnabled(has_rows)
+        self.copy_sel_btn.setEnabled(has_rows)
+        self.export_csv_btn.setEnabled(has_rows)
+        self.clear_btn.setEnabled(has_rows)
 
     def clear_results(self) -> None:
         self._headers = []
@@ -178,6 +186,7 @@ class SummaryTableWidget(QWidget):
         self._summary_label.setText(
             "Run Analysis to populate per-ROI / per-stack statistics."
         )
+        self._update_button_states()
         self.row_selected.emit("", "")
 
     def _on_selection_changed(self) -> None:
@@ -238,6 +247,7 @@ class SummaryTableWidget(QWidget):
         self._summary_label.setText(
             f"{len(self._rows)} result row(s) across {len(self._headers)} columns"
         )
+        self._update_button_states()
 
     def copy_all_to_clipboard(self) -> None:
         if not self._rows:
@@ -334,6 +344,7 @@ class UndockedFigureWindow(QMainWindow):
 
     closed = Signal(object)
     redock_requested = Signal(object)
+    activated = Signal(object)
 
     def __init__(
         self,
@@ -445,6 +456,23 @@ class UndockedFigureWindow(QMainWindow):
             self._on_redock(self)
         self.redock_requested.emit(self)
         self.close()
+
+    def event(self, event: Any) -> bool:
+        if event.type() == QEvent.Type.WindowActivate:
+            self.activated.emit(self)
+        return super().event(event)
+
+    def changeEvent(self, event: Any) -> None:
+        if (
+            event.type() == QEvent.Type.ActivationChange
+            and self.isActiveWindow()
+        ):
+            self.activated.emit(self)
+        super().changeEvent(event)
+
+    def mousePressEvent(self, event: Any) -> None:
+        self.activated.emit(self)
+        super().mousePressEvent(event)
 
     def closeEvent(self, event: Any) -> None:
         self._cleanup_redock_button()
@@ -585,12 +613,14 @@ class DockedFiguresWidget(QWidget):
         on_figure_undocked: Optional[
             Callable[[Any, PyPOLARCanvasWidget, str], Any]
         ] = None,
+        on_clear_all: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self._icons = icons
         self._on_figure_removed = on_figure_removed
         self._on_figure_undocked = on_figure_undocked
+        self._on_clear_all = on_clear_all
         self._cards: List[QFrame] = []
         self._figures: List[Any] = []
         self._card_canvases: Dict[int, PyPOLARCanvasWidget] = {}
@@ -618,10 +648,10 @@ class DockedFiguresWidget(QWidget):
         self._cols_combo.currentTextChanged.connect(lambda _t: self._relayout())
         bar.addWidget(self._cols_combo)
 
-        clear_btn = QPushButton("Clear Figures", self)
-        clear_btn.setIcon(icons.get("close", size=18))
-        clear_btn.clicked.connect(self.clear_figures)
-        bar.addWidget(clear_btn)
+        self.clear_btn = QPushButton("Clear Figures", self)
+        self.clear_btn.setIcon(icons.get("close", size=18))
+        self.clear_btn.clicked.connect(self._on_clear_clicked)
+        bar.addWidget(self.clear_btn)
         outer.addLayout(bar)
 
         self._scroll = QScrollArea(self)
@@ -796,6 +826,12 @@ class DockedFiguresWidget(QWidget):
         card.setParent(None)
         card.deleteLater()
         self._relayout()
+
+    def _on_clear_clicked(self) -> None:
+        if self._on_clear_all is not None:
+            self._on_clear_all()
+        else:
+            self.clear_figures()
 
     def clear_figures(self) -> None:
         self._clear_drag_highlights()

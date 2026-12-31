@@ -957,47 +957,51 @@ def setup_menubar(window: Any) -> None:
     window._act_redo_roi = act_redo_roi
 
     sel_menu.addSeparator()
-    _add(sel_menu, "Add ROI", "roi").triggered.connect(window.add_roi_callback)
+    _add(sel_menu, "Add ROI", "roi").triggered.connect(
+        lambda _c=False: window.add_roi_callback()
+    )
     window._populate_roi_shape_submenu(sel_menu)
-    _add(sel_menu, "Specify...", "build").triggered.connect(window.roi_specify_callback)
+    _add(sel_menu, "Specify...", "build").triggered.connect(
+        lambda _c=False: window.roi_specify_callback()
+    )
     sel_menu.addSeparator()
     _add(sel_menu, "Rotate...", "clockwise").triggered.connect(
-        window.roi_rotate_dialog_callback
+        lambda _c=False: window.roi_rotate_dialog_callback()
     )
     _add(sel_menu, "Translate...", "pan").triggered.connect(
-        window.roi_translate_dialog_callback
+        lambda _c=False: window.roi_translate_dialog_callback()
     )
     _add(sel_menu, "Scale...", "crop").triggered.connect(
-        window.roi_scale_dialog_callback
+        lambda _c=False: window.roi_scale_dialog_callback()
     )
     _add(sel_menu, "Enlarge / Shrink...", "zoom").triggered.connect(
-        window.roi_enlarge_dialog_callback
+        lambda _c=False: window.roi_enlarge_dialog_callback()
     )
     sel_menu.addSeparator()
     _add(sel_menu, "Fit Rectangle", "roi").triggered.connect(
-        window.roi_fit_rectangle_callback
+        lambda _c=False: window.roi_fit_rectangle_callback()
     )
     _add(sel_menu, "Fit Ellipse", "roi").triggered.connect(
-        window.roi_fit_ellipse_callback
+        lambda _c=False: window.roi_fit_ellipse_callback()
     )
     _add(sel_menu, "Convex Hull", "mask").triggered.connect(
-        window.roi_convex_hull_callback
+        lambda _c=False: window.roi_convex_hull_callback()
     )
     sel_menu.addSeparator()
     _add(sel_menu, "Duplicate ROI(s)", "copy_table").triggered.connect(
-        window.roi_duplicate_callback
+        lambda _c=False: window.roi_duplicate_callback()
     )
     sel_menu.addAction("Select All ROIs").triggered.connect(
-        lambda: window.roi_set_all_selected(True)
+        lambda _c=False: window.roi_set_all_selected(True)
     )
     sel_menu.addAction("Select None").triggered.connect(
-        lambda: window.roi_set_all_selected(False)
+        lambda _c=False: window.roi_set_all_selected(False)
     )
     _add(sel_menu, "Export ImageJ (.zip / .roi)...", "open_in_new").triggered.connect(
-        window.roi_export_imagej_callback
+        lambda _c=False: window.roi_export_imagej_callback()
     )
     _add(sel_menu, "Delete All ROIs", "delete_forever").triggered.connect(
-        window.roi_delete_all_callback
+        lambda _c=False: window.roi_delete_all_callback()
     )
 
     view_menu = menubar.addMenu("&View")
@@ -1039,14 +1043,15 @@ def setup_menubar(window: Any) -> None:
     tools_menu = menubar.addMenu("&Tools")
     act_run = _add(tools_menu, "Run Analysis", "play")
     act_run.setShortcut("Ctrl+R")
-    act_run.triggered.connect(window.analysis_callback)
+    act_run.triggered.connect(lambda _c=False: window.analysis_callback())
+    window._act_run_analysis = act_run
 
     act_roi_mgr = _add(tools_menu, "ROI Manager", "format_list")
     act_roi_mgr.setShortcut("Ctrl+M")
-    act_roi_mgr.triggered.connect(window.roimanager_callback)
+    act_roi_mgr.triggered.connect(lambda _c=False: window.roimanager_callback())
 
     _add(tools_menu, "Crop Manager", "crop").triggered.connect(
-        window.crop_figures_callback
+        lambda _c=False: window.crop_figures_callback()
     )
     act_live_fit = _add(tools_menu, "Live Fit Inspector", "live_fit")
     act_live_fit.setCheckable(True)
@@ -1055,15 +1060,17 @@ def setup_menubar(window: Any) -> None:
     window._act_live_fit = act_live_fit
 
     _add(tools_menu, "Colorbars...", "palette").triggered.connect(
-        window.open_colorbar_generator
+        lambda _c=False: window.open_colorbar_generator()
     )
-    _add(tools_menu, "1PF Calibration...", "construction").triggered.connect(
-        window.calibration_procedure_callback
+    act_calib = _add(tools_menu, "1PF Calibration...", "construction")
+    act_calib.triggered.connect(
+        lambda _c=False: window.calibration_procedure_callback()
     )
+    window._act_calibration = act_calib
     tools_menu.addSeparator()
     act_close_figs = _add(tools_menu, "Close All Figures", "close")
     act_close_figs.setShortcut("Ctrl+Shift+W")
-    act_close_figs.triggered.connect(window.close_all_figures)
+    act_close_figs.triggered.connect(lambda _c=False: window.close_all_figures())
 
     help_menu = menubar.addMenu("&Help")
     _add(help_menu, "PyPOLAR Website", "web").triggered.connect(

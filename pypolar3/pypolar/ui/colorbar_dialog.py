@@ -705,8 +705,14 @@ class ColorbarDialog(QDialog):
 
     def reset_defaults(self) -> None:
         """Restore all controls to the PyPOLAR defaults."""
+        self.variable_combo.blockSignals(True)
         self.variable_combo.setCurrentText("Rho")
+        self.variable_combo.blockSignals(False)
+        self._on_variable_changed("Rho")
+        self.type_combo.blockSignals(True)
         self.type_combo.setCurrentText("horizontal")
+        self.type_combo.blockSignals(False)
+        self._on_type_changed("horizontal")
         self._last_theme_default_color = _default_axis_text_color()
         self.color_combo.setCurrentText(self._last_theme_default_color)
         self.label_side_combo.setCurrentText("bottom")

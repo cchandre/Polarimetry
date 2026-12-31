@@ -134,6 +134,182 @@ def get_slice_roi(
     return np.zeros(roi_map.shape[1:], dtype=bool)
 
 
+def _polygon_area_and_perimeter(pts: np.ndarray) -> Tuple[float, float]:
+    """Return ``(area, perimeter)`` of a closed polyline ``pts`` of shape ``(N, 2)``."""
+    x, y = pts[:, 0], pts[:, 1]
+    area = 0.5 * float(abs(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y)))
+    diffs = np.roll(pts, -1, axis=0) - pts
+    perim = float(np.sum(np.linalg.norm(diffs, axis=1)))
+    return area, perim
+
+
+def _unfold_open_contour(pts: np.ndarray, *, is_canny: bool = False) -> np.ndarray:
+    """Unfold an open 1-px curve that ``cv2.findContours`` traced forward and back.
+
+    Handles both axis-aligned 1-px curves (where pixels are revisited identically,
+    ``n_unique ~ 0.5 * N``) and 8-connected diagonal/staircase Canny edges (where
+    forward and return passes trace adjacent pixels 1 px apart so ``n_unique ~ N``
+    but enclosed area per unit perimeter is tiny and both halves hug within 2.5 px).
+    """
+    from scipy.spatial import cKDTree
+
+    n = len(pts)
+    if n < 6:
+        return pts
+
+    rounded = np.rint(pts).astype(np.int64)
+    n_unique = len(np.unique(rounded, axis=0))
+    revisited = n_unique < 0.72 * n
+
+    area, perim = _polygon_area_and_perimeter(pts)
+    thin_ratio = (area / perim) if perim > 1e-6 else 0.0
+    max_thin = 1.6 if is_canny else 1.0
+    is_thin_loop = thin_ratio < max_thin
+
+    if not (revisited or is_thin_loop):
+        return pts
+
+    # Detect true 180-degree turnaround tips via scale-invariant chord/path ratio
+    # over a +/-k window: smooth interior curves have ratio ~0.9-1.0 (90 deg corner
+    # ~0.71), whereas sharp 1-px tips (~0.0) and 2-px blunt diagonal caps (~0.3)
+    # both fall cleanly below 0.50.
+    step_k = min(4, max(2, n // 6))
+    seg_lens = np.linalg.norm(np.roll(pts, -1, axis=0) - pts, axis=1)
+    # Rolling sum of 2*step_k consecutive segment lengths centered at each vertex
+    path_2k = np.zeros(n, dtype=float)
+    for offset in range(-step_k, step_k):
+        path_2k += np.roll(seg_lens, -offset)
+    dk = np.linalg.norm(
+        np.roll(pts, -step_k, axis=0) - np.roll(pts, step_k, axis=0), axis=1
+    )
+    with np.errstate(divide="ignore", invalid="ignore"):
+        turn_score = np.where(path_2k > 1e-6, dk / path_2k, 1.0)
+    tip_thresh = 0.52 if is_canny else 0.45
+    cand_tips = np.flatnonzero(turn_score <= tip_thresh)
+
+    # Keep local minima among adjacent candidate tip indices so each physical tip
+    # contributes a single index.
+    tips: List[int] = []
+    if len(cand_tips) > 0:
+        for idx in cand_tips:
+            prev_s = turn_score[(idx - 1) % n]
+            next_s = turn_score[(idx + 1) % n]
+            if turn_score[idx] <= prev_s + 1e-9 and turn_score[idx] <= next_s + 1e-9:
+                tips.append(int(idx))
+        if len(tips) < 2:
+            tips = [int(i) for i in cand_tips]
+
+    arc1: Optional[np.ndarray] = None
+    arc2: Optional[np.ndarray] = None
+    if len(tips) >= 2:
+        best_pair: Optional[Tuple[int, int]] = None
+        best_score = float("inf")
+        half = 0.5 * n
+        for i in range(len(tips)):
+            for j in range(i + 1, len(tips)):
+                a, b = tips[i], tips[j]
+                arc_len = b - a
+                if arc_len < 3 or (n - arc_len) < 3:
+                    continue
+                if float(np.linalg.norm(pts[a] - pts[b])) < 2.0:
+                    continue
+                score = abs(arc_len - half)
+                if score < best_score:
+                    best_score = score
+                    best_pair = (a, b)
+        if best_pair is not None:
+            t1, t2 = best_pair
+            arc1 = pts[t1 : t2 + 1]
+            arc2 = np.vstack((pts[t2:], pts[: t1 + 1]))
+
+    if arc1 is None or arc2 is None:
+        if not revisited:
+            return pts
+        center = np.mean(pts, axis=0)
+        start_idx = int(np.argmax(np.linalg.norm(pts - center, axis=1)))
+        rolled = np.roll(pts, -start_idx, axis=0)
+        arc1 = rolled[: (n // 2) + 1]
+        arc2 = rolled[(n // 2) :]
+
+    # For non-revisited thin loops (diagonal staircases), confirm the two arcs
+    # actually trace opposite sides of the same 1-2 px edge before unfolding.
+    if not revisited:
+        if len(arc1) < 3 or len(arc2) < 3:
+            return pts
+        dists, _ = cKDTree(arc2).query(arc1, k=1)
+        if float(np.median(dists)) > 3.0:
+            return pts
+
+    return arc1 if len(arc1) >= len(arc2) else arc2
+
+
+def extract_contours_from_binary(
+    binary_image: np.ndarray,
+    min_length: int,
+    window_length: int,
+    *,
+    is_canny: bool = False,
+) -> List[np.ndarray]:
+    """Extract deduplicated, single-pass smoothed contours from a Canny edge map or mask.
+
+    Eliminates both OpenCV ``findContours`` duplication artifacts:
+    1. Inner-wall hole contours of 1-px Canny rings: when ``is_canny=True``, all
+       odd-depth contours in ``RETR_TREE`` (holes enclosed by 1-px edges) are
+       dropped while keeping even-depth outer and nested contours (0, 2, 4, ...).
+       For downloaded binary masks (``is_canny=False``), child contours are dropped
+       only when their median distance to their parent is ``<= 2.5 px`` (removing
+       hollow-outline duplicates while preserving genuine interior holes).
+    2. Open 1-px curves traced forward and backward (including diagonal staircases):
+       unfolded into a single-pass open polyline before length filtering and
+       Savitzky-Golay smoothing.
+    """
+    import cv2
+    from scipy.spatial import cKDTree
+
+    raw_contours, hierarchy = cv2.findContours(
+        binary_image, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE
+    )
+    if not raw_contours:
+        return []
+
+    pts_list = [np.asarray(c, dtype=float).reshape((-1, 2)) for c in raw_contours]
+    hier = hierarchy[0] if hierarchy is not None and len(hierarchy) > 0 else None
+
+    def _contour_depth(index: int) -> int:
+        if hier is None:
+            return 0
+        depth = 0
+        cur = int(hier[index][3])
+        while cur >= 0:
+            depth += 1
+            cur = int(hier[cur][3])
+        return depth
+
+    cleaned: List[np.ndarray] = []
+    tree_cache: Dict[int, cKDTree] = {}
+    for idx, pts in enumerate(pts_list):
+        if len(pts) < 3:
+            continue
+        if hier is not None:
+            parent_idx = int(hier[idx][3])
+            if is_canny:
+                # In a 1-px Canny edge map, every odd-depth contour is strictly the
+                # inner-wall hole of a closed Canny edge loop.
+                if _contour_depth(idx) % 2 == 1:
+                    continue
+            elif parent_idx >= 0 and len(pts_list[parent_idx]) >= 3:
+                tree = tree_cache.get(parent_idx)
+                if tree is None:
+                    tree = cKDTree(pts_list[parent_idx])
+                    tree_cache[parent_idx] = tree
+                dists, _ = tree.query(pts, k=1)
+                if float(np.median(dists)) <= 2.5:
+                    continue
+        cleaned.append(_unfold_open_contour(pts, is_canny=is_canny))
+
+    return smooth_contours(cleaned, min_length, window_length)
+
+
 def smooth_contours(
     contours: Sequence[np.ndarray], min_length: int, window_length: int
 ) -> List[np.ndarray]:

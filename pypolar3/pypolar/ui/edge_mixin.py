@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from pypolar.core.analysis import smooth_contours
+from pypolar.core.analysis import extract_contours_from_binary
 from pypolar.theme import ORANGE, get_palette
 from pypolar.ui.widgets import (
     CardFrame,
@@ -368,7 +368,9 @@ class EdgeDetectionMixin:
             size=26,
         )
         close_edge_btn.setIconSize(QSize(14, 14))
-        close_edge_btn.clicked.connect(self._remove_edge_detection)
+        close_edge_btn.clicked.connect(
+            lambda _checked=False: self._remove_edge_detection()
+        )
         self._edge_close_btn = close_edge_btn
         edge_bar_layout.addWidget(close_edge_btn)
         grid.addWidget(edge_top_bar, 0, 0, 1, 2)
@@ -451,17 +453,15 @@ class EdgeDetectionMixin:
                 threshold1=float(self.canny_low_spin.value()),
                 threshold2=float(self.canny_high_spin.value()),
             )
-            raw_contours, _ = cv2.findContours(
-                edges, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE
+            self.edge_contours = extract_contours_from_binary(
+                edges, min_len, win_len, is_canny=True
             )
-            self.edge_contours = smooth_contours(raw_contours, min_len, win_len)
             self.ontab_thrsh()
         elif (
             self.edge_method == "download"
             and getattr(self, "edge_mask", None) is not None
         ):
-            raw_contours, _ = cv2.findContours(
-                self.edge_mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE
+            self.edge_contours = extract_contours_from_binary(
+                self.edge_mask, min_len, win_len, is_canny=False
             )
-            self.edge_contours = smooth_contours(raw_contours, min_len, win_len)
             self.ontab_thrsh()
