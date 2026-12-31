@@ -72,7 +72,7 @@ class BatchAnalysisWorker(QThread):
                 self.finished_batch.emit(completed, total, True)
                 return
 
-            self.progress.emit(idx - 1, total, f"Analyzing {idx}/{total}: {file.name}...")
+            self.progress.emit(idx - 1, total, f"Analyzing {idx}/{total}: {file.name}")
             try:
                 use_preloaded = idx == 1 and self._preloaded_stack is not None
                 result: ProcessedStackResult = process_single_stack(

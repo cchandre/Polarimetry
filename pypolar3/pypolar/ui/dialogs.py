@@ -745,7 +745,7 @@ class CalibrationDialog(QDialog):
         folder_grid.setVerticalSpacing(10)
 
         self.disk_folder_edit = QLineEdit(self)
-        self.disk_folder_edit.setPlaceholderText("Select disk cones folder...")
+        self.disk_folder_edit.setPlaceholderText("Select disk cones folder")
         disk_browse = QPushButton("Browse", self)
         disk_browse.setIcon(app.icons.get("folder_open", size=18))
         disk_browse.clicked.connect(lambda: self._browse(self.disk_folder_edit))
@@ -754,7 +754,7 @@ class CalibrationDialog(QDialog):
         folder_grid.addWidget(disk_browse, 0, 2)
 
         self.stack_folder_edit = QLineEdit(self)
-        self.stack_folder_edit.setPlaceholderText("Select calibration stacks folder...")
+        self.stack_folder_edit.setPlaceholderText("Select calibration stacks folder")
         stack_browse = QPushButton("Browse", self)
         stack_browse.setIcon(app.icons.get("folder_open", size=18))
         stack_browse.clicked.connect(lambda: self._browse(self.stack_folder_edit))
@@ -763,7 +763,7 @@ class CalibrationDialog(QDialog):
         folder_grid.addWidget(stack_browse, 1, 2)
         layout.addLayout(folder_grid)
 
-        self.status_label = QLabel("Ready to load data...", self)
+        self.status_label = QLabel("Ready to load data", self)
         self.status_label.setObjectName("MutedLabel")
         layout.addWidget(self.status_label)
 
@@ -775,7 +775,7 @@ class CalibrationDialog(QDialog):
 
         self.results_box = QPlainTextEdit(self)
         self.results_box.setReadOnly(True)
-        self.results_box.setPlaceholderText("Ranked calibration disks will appear here...")
+        self.results_box.setPlaceholderText("Ranked calibration disks will appear here")
         layout.addWidget(self.results_box, stretch=1)
 
         controls = QHBoxLayout()
@@ -860,8 +860,8 @@ class CalibrationDialog(QDialog):
             assert self._worker is not None
             self._worker.cancel()
             self.btn_start.setEnabled(False)
-            self.btn_start.setText("Cancelling...")
-            self.status_label.setText("Cancelling...")
+            self.btn_start.setText("Cancelling")
+            self.status_label.setText("Cancelling")
             return
         self.start_calibration()
 
@@ -883,7 +883,7 @@ class CalibrationDialog(QDialog):
 
         self.progress_bar.setVisible(True)
         self.progress_bar.setValue(0)
-        self.status_label.setText("Starting calibration...")
+        self.status_label.setText("Starting calibration")
         self.btn_start.setEnabled(True)
         self.btn_start.setText("Cancel")
         self.btn_start.setIcon(self._cancel_icon)

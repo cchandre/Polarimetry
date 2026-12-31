@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import copy
 import logging
 import math
@@ -265,6 +266,7 @@ def _configure_matplotlib() -> None:
 
 
 MAX_BATCH_DOCKED_FIGURES: int = 24
+MAX_RESULTS_STACK_CACHE: int = 24
 
 
 class _ClampedDoubleValidator(QDoubleValidator):
@@ -568,6 +570,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         self._initial_theme_mode: Optional[str] = initial_theme_mode
         self._last_analysis_option: str = "Thresholding"
         self._last_calib_label: str = ""
+        self._last_applied_ilow: Optional[Tuple[int, float]] = None
         self._edge_tab_widget: Optional[QWidget] = None
         self._edge_undocked_window: Optional[QMainWindow] = None
         self._edge_dock_btn: Optional[IconToolButton] = None
@@ -618,6 +621,9 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         self._roi_redo_stack: List[List[Dict[str, Any]]] = []
         self._roi_history_limit: int = 50
         self._highlighted_roi_indx: Optional[int] = None
+        self._displayed_stack_file: Optional[Path] = None
+        self._results_stack_cache: "OrderedDict[Path, ProcessedStackResult]" = OrderedDict()
+        self._results_stack_meta: Dict[Path, Dict[str, Any]] = {}
 
         register_file_associations(self)
         setup_menubar(self)
@@ -908,13 +914,13 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         self.open_combo = QComboBox(content)
         self.open_combo.setIconSize(QSize(18, 18))
         self.open_combo.addItem(
-            self.icons.get("photo_fill", size=18), "Open File...", "Open file"
+            self.icons.get("photo_fill", size=18), "Open File", "Open file"
         )
         self.open_combo.addItem(
-            self.icons.get("folder_open", size=18), "Open Folder...", "Open folder"
+            self.icons.get("folder_open", size=18), "Open Folder", "Open folder"
         )
         self.open_combo.addItem(
-            self.icons.get("imagesmode", size=18), "Open Figure...", "Open figure"
+            self.icons.get("imagesmode", size=18), "Open Figure", "Open figure"
         )
         self.open_combo.setToolTip(
             "Open a TIFF stack file, a folder of TIFF stacks, or a saved .pyfig figure"
@@ -994,28 +1000,28 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         self._populate_roi_shape_submenu(roi_opt_menu)
         roi_opt_menu.addAction(
             self.icons.get("build", size=16),
-            "Specify...",
+            "Specify",
             lambda _c=False: self.roi_specify_callback(),
         )
         roi_opt_menu.addSeparator()
         roi_opt_menu.addAction(
             self.icons.get("clockwise", size=16),
-            "Rotate...",
+            "Rotate",
             lambda _c=False: self.roi_rotate_dialog_callback(),
         )
         roi_opt_menu.addAction(
             self.icons.get("pan", size=16),
-            "Translate...",
+            "Translate",
             lambda _c=False: self.roi_translate_dialog_callback(),
         )
         roi_opt_menu.addAction(
             self.icons.get("crop", size=16),
-            "Scale...",
+            "Scale",
             lambda _c=False: self.roi_scale_dialog_callback(),
         )
         roi_opt_menu.addAction(
             self.icons.get("zoom", size=16),
-            "Enlarge / Shrink...",
+            "Enlarge / Shrink",
             lambda _c=False: self.roi_enlarge_dialog_callback(),
         )
         roi_opt_menu.addSeparator()
@@ -1048,7 +1054,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         )
         roi_opt_menu.addAction(
             self.icons.get("open_in_new", size=16),
-            "Export ImageJ (.zip / .roi)...",
+            "Export ImageJ (.zip / .roi)",
             lambda _c=False: self.roi_export_imagej_callback(),
         )
         roi_opt_menu.addAction(
@@ -1457,9 +1463,9 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
     def _open_mini_data_menu(self) -> None:
         menu = QMenu(self.mini_open_btn)
         items = (
-            (0, "photo_fill", "Open File..."),
-            (1, "folder_open", "Open Folder..."),
-            (2, "imagesmode", "Open Figure..."),
+            (0, "photo_fill", "Open File"),
+            (1, "folder_open", "Open Folder"),
+            (2, "imagesmode", "Open Figure"),
         )
         for idx, stem, label in items:
             act = menu.addAction(self.icons.get(stem, size=16), label)
@@ -1829,9 +1835,9 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         self.ilow_input.setFixedSize(86, 32)
         self.ilow_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.ilow_input.setToolTip(
-            "Use the slider or enter the value manually (press Enter to apply)"
+            "Use the slider or enter the value manually (press Enter or click away to apply)"
         )
-        self.ilow_input.returnPressed.connect(self.ilow2slider_callback)
+        self.ilow_input.editingFinished.connect(self.ilow2slider_callback)
         bar_layout.addWidget(self.ilow_input)
 
         bar_layout.addStretch(1)
@@ -2259,7 +2265,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         self.dark_input.setToolTip(
             "For 1PF use a dark value greater than 480"
         )
-        self.dark_input.returnPressed.connect(self.intensity_callback)
+        self.dark_input.editingFinished.connect(self._on_dark_editing_finished)
         self.dark_input.textChanged.connect(lambda _t: self._refresh_status_hud())
         dark_form.addRow("Used dark value:", self.dark_input)
         dark_card.body_layout.addLayout(dark_form)
@@ -3388,6 +3394,9 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
                 self.summary_table_widget.row_selected.connect(
                     self._on_results_row_selected
                 )
+                self.summary_table_widget.results_cleared.connect(
+                    self._on_results_cleared
+                )
                 apply_uniform_icon_spacing(self.summary_table_widget)
             if self.tabs.indexOf(self.summary_table_widget) < 0:
                 self.tabs.insertTab(2, self.summary_table_widget, "Results")
@@ -3399,28 +3408,310 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
                 self.summary_table_widget.clear_results()
                 self.summary_table_widget.deleteLater()
                 self.summary_table_widget = None
+            self._results_stack_cache.clear()
+            self._results_stack_meta.clear()
             if self._highlighted_roi_indx is not None:
                 self._highlighted_roi_indx = None
                 self.ontab_intensity()
                 self.ontab_thrsh()
 
-    def _on_results_row_selected(self, stack_name: str, roi_str: str) -> None:
-        """Highlight the corresponding ROI on both canvases when a Results row is clicked."""
-        new_highlight: Optional[int] = None
+    def _on_results_cleared(self) -> None:
+        self._results_stack_cache.clear()
+        self._results_stack_meta.clear()
+
+    def _record_processed_stack(self, result: ProcessedStackResult) -> None:
+        """Cache a processed stack result (bounded LRU) plus lightweight metadata for Results lookup."""
+        key = Path(result.stack.file)
+        self._results_stack_cache[key] = result
+        self._results_stack_cache.move_to_end(key)
+        while len(self._results_stack_cache) > MAX_RESULTS_STACK_CACHE:
+            self._results_stack_cache.popitem(last=False)
+
+        self._results_stack_meta[key] = {
+            "file": key,
+            "name": result.stack.name,
+            "stem": result.stack.stem,
+            "rois": copy.deepcopy(result.datastack.rois),
+            "params": result.params,
+            "per_roi": result.per_roi,
+            "edge_contours": (
+                [np.asarray(c, dtype=float).copy() for c in result.edge_contours]
+                if result.edge_contours is not None
+                else None
+            ),
+            "has_mask": (
+                result.base_mask is not None
+                and not bool(np.all(result.base_mask == 1))
+            ),
+        }
+
+    def _resolve_results_stack(
+        self, stack_name: str, *, stack_path: Optional[Path] = None
+    ) -> Optional[ProcessedStackResult]:
+        """Return a :class:`ProcessedStackResult` for ``stack_name`` / ``stack_path`` (reloading on LRU miss)."""
+        if stack_path is not None and stack_path in self._results_stack_cache:
+            self._results_stack_cache.move_to_end(stack_path)
+            return self._results_stack_cache[stack_path]
+
+        if stack_name:
+            for key in reversed(list(self._results_stack_cache.keys())):
+                res = self._results_stack_cache[key]
+                if stack_name in (res.stack.name, res.stack.stem):
+                    self._results_stack_cache.move_to_end(key)
+                    return res
+
+        meta: Optional[Dict[str, Any]] = None
+        target_path: Optional[Path] = None
+        if stack_path is not None and stack_path in self._results_stack_meta:
+            meta = self._results_stack_meta[stack_path]
+            target_path = stack_path
+        elif stack_name:
+            for key in reversed(list(self._results_stack_meta.keys())):
+                entry = self._results_stack_meta[key]
+                if stack_name in (entry.get("name"), entry.get("stem")):
+                    meta = entry
+                    target_path = key
+                    break
+
+        if target_path is None:
+            if stack_path is not None and stack_path.is_file():
+                target_path = stack_path
+            elif stack_name and self.filelist:
+                for cand in self.filelist:
+                    if stack_name in (cand.name, cand.stem):
+                        target_path = cand
+                        break
+
+        if target_path is None or not target_path.is_file():
+            return None
+
+        try:
+            stack = load_tiff_stack(target_path)
+            params = meta.get("params") if meta is not None else None
+            method = params.method if params is not None else self.method_combo.currentText()
+            if method.startswith("4POLAR") and self.registration:
+                order_key = (
+                    params.polar_order
+                    if params is not None and params.polar_order in self.dict_polar
+                    else self.polar_combo.currentText()
+                )
+                order_indices = self.dict_polar.get(order_key)
+                if order_indices is not None:
+                    stack = slice_4polar_stack(stack, self.registration, order_indices)
+            if params is not None:
+                dark = float(params.dark)
+                bin_size = (int(params.bin_width), int(params.bin_height))
+            else:
+                try:
+                    dark = (
+                        float(self.dark_input.text())
+                        if self.dark_switch.isChecked()
+                        else float(stack.compute_dark())
+                    )
+                except ValueError:
+                    dark = float(stack.compute_dark())
+                bin_size = (int(self.bin_w_spin.value()), int(self.bin_h_spin.value()))
+            stack.dark = dark
+            stack.intensity = stack.get_intensity(dark=dark, bin_size=bin_size)
+            ds = DataStack(stack)
+            ds.method = method
+            ds.dark = dark
+            if meta is not None:
+                ds.rois = copy.deepcopy(meta.get("rois", []))
+            elif self.option_combo.currentText() == "ROI":
+                roi_dir = self.roifolder if self.roifolder is not None else ds.folder
+                ds.rois = self.get_rois(roi_dir, ds, display=False)
+            if self.option_combo.currentText() == "Mask" or (
+                meta is not None and meta.get("has_mask")
+            ):
+                base_mask = self.get_mask(ds, display=False)
+            else:
+                base_mask = np.ones((ds.height, ds.width))
+            edge_contours = (
+                [np.asarray(c, dtype=float).copy() for c in meta["edge_contours"]]
+                if meta is not None and meta.get("edge_contours") is not None
+                else None
+            )
+            reconstructed = ProcessedStackResult(
+                stack=stack,
+                datastack=ds,
+                roi_map=np.zeros((ds.height, ds.width), dtype=int),
+                edge_contours=edge_contours,
+                params=params,
+                per_roi=bool(meta.get("per_roi", False)) if meta is not None else False,
+                base_mask=base_mask,
+            )
+            self._results_stack_cache[target_path] = reconstructed
+            self._results_stack_cache.move_to_end(target_path)
+            while len(self._results_stack_cache) > MAX_RESULTS_STACK_CACHE:
+                self._results_stack_cache.popitem(last=False)
+            return reconstructed
+        except Exception as exc:
+            logger.warning("Failed to reload stack %s for Results selection: %s", target_path, exc)
+            return None
+
+    def _display_results_stack(
+        self,
+        result: ProcessedStackResult,
+        *,
+        highlight_roi: Optional[int] = None,
+    ) -> None:
+        """Display ``result`` on the Intensity and Thresholding / Mask canvases without leaving the active tab."""
+        self._cancel_active_canvas_tools()
+        self._cancel_direct_drag()
+        self._clear_roi_hover_handle(redraw=False)
+        self._clear_roi_history()
+
+        self.stack = result.stack
+        self.datastack = result.datastack
+        self._displayed_stack_file = Path(result.stack.file)
+
         if (
-            stack_name
-            and roi_str
-            and hasattr(self, "datastack")
-            and stack_name in (self.datastack.name, self.datastack.stem)
+            hasattr(self, "stack_unsliced")
+            and getattr(self.stack_unsliced, "file", None) != self.stack.file
         ):
+            delattr(self, "stack_unsliced")
+
+        if (
+            result.base_mask is not None
+            and result.base_mask.shape == (self.datastack.height, self.datastack.width)
+        ):
+            self._seg_mask = result.base_mask.copy()
+        else:
+            self._seg_mask = np.ones((self.datastack.height, self.datastack.width))
+
+        if result.edge_contours is not None:
+            self.edge_contours = [
+                np.asarray(c, dtype=float).copy() for c in result.edge_contours
+            ]
+        elif self._edge_tab_widget is not None and hasattr(self, "edge_contours"):
+            self.edge_contours = []
+
+        self.stack_slider.blockSignals(True)
+        if self.stack.nangle >= 2:
+            self.stack_slider.setRange(0, self.stack.nangle)
+            self.stack_slider.setEnabled(True)
+        else:
+            self.stack_slider.setEnabled(False)
+        self.stack_slider.setValue(0)
+        self.stack_slider.blockSignals(False)
+        self.stack_slider_label.setText("T")
+        self.filename_label.setText(self.stack.stem)
+
+        stack_dark = (
+            float(result.params.dark)
+            if result.params is not None
+            else float(self.stack.dark)
+        )
+        self.calculated_dark = stack_dark
+        self.calculated_dark_label.setText(
+            f"Calculated dark value = {self.stack.display.format(stack_dark)}"
+        )
+        if not self.dark_switch.isChecked():
+            self.dark_input.setText(self.stack.display.format(stack_dark))
+
+        min_v = float(np.amin(self.stack.intensity))
+        max_v = float(np.amax(self.stack.intensity))
+        target_ilow = (
+            float(result.params.ilow)
+            if result.params is not None
+            else self._current_ilow_float()
+        )
+        clamped_ilow = float(np.clip(target_ilow, min_v, max_v))
+        self.ilow_input.setText(self.stack.display.format(clamped_ilow))
+        span = max_v - min_v
+        frac = (clamped_ilow - min_v) / span if span > 0 else 0.0
+        self.ilow_slider.blockSignals(True)
+        self.ilow_slider.setValue(int(round(frac * 1000)))
+        self.ilow_slider.blockSignals(False)
+        self._last_applied_ilow = (id(self.datastack), clamped_ilow)
+
+        self._highlighted_roi_indx = highlight_roi
+        self._sync_roi_manager_context()
+        if self.crop_window is not None:
+            self.crop_window.sync_to_image_size(
+                reset_values=(self.crop_limits is None)
+            )
+        self.ontab_intensity(update=False)
+        self.ontab_thrsh(update=False)
+        if (
+            self._live_fit_inspector is not None
+            and self._live_fit_inspector.isVisible()
+        ):
+            self._attach_live_inspector_hooks()
+        self._refresh_status_hud()
+
+    def _on_results_row_selected(self, stack_name: str, roi_str: str) -> None:
+        """Display the clicked row's stack on the canvases and highlight its ROI if applicable."""
+        candidate: Optional[int] = None
+        if roi_str:
             try:
                 candidate = int(roi_str)
             except ValueError:
                 candidate = None
-            if candidate is not None and any(
-                r.get("indx") == candidate for r in self.datastack.rois
-            ):
-                new_highlight = candidate
+
+        if not stack_name:
+            if self._highlighted_roi_indx is not None:
+                self._highlighted_roi_indx = None
+                self.ontab_intensity()
+                self.ontab_thrsh()
+            return
+
+        selected_path = (
+            self.summary_table_widget.selected_stack_path()
+            if self.summary_table_widget is not None
+            else None
+        )
+        already_displayed = False
+        if hasattr(self, "stack") and hasattr(self, "datastack"):
+            if selected_path is not None and self._displayed_stack_file is not None:
+                already_displayed = (
+                    self._displayed_stack_file == selected_path
+                    and self.stack.file == selected_path
+                    and self.datastack.file == selected_path
+                )
+            elif self._displayed_stack_file is not None:
+                already_displayed = (
+                    self.stack.file == self._displayed_stack_file
+                    and self.datastack.file == self._displayed_stack_file
+                    and stack_name in (self.datastack.name, self.datastack.stem)
+                )
+            elif not self._results_stack_cache and not self._results_stack_meta:
+                already_displayed = stack_name in (
+                    self.datastack.name,
+                    self.datastack.stem,
+                )
+
+        if not already_displayed:
+            resolved = self._resolve_results_stack(
+                stack_name, stack_path=selected_path
+            )
+            if resolved is not None:
+                new_highlight = (
+                    candidate
+                    if candidate is not None
+                    and any(r.get("indx") == candidate for r in resolved.datastack.rois)
+                    else None
+                )
+                self._display_results_stack(resolved, highlight_roi=new_highlight)
+                if new_highlight is not None:
+                    self._update_status_bar(
+                        f"Displayed '{resolved.stack.stem}' and highlighted ROI #{new_highlight} from Results table"
+                    )
+                else:
+                    self._update_status_bar(
+                        f"Displayed '{resolved.stack.stem}' from Results table"
+                    )
+                return
+
+        new_highlight = None
+        if (
+            candidate is not None
+            and hasattr(self, "datastack")
+            and stack_name in (self.datastack.name, self.datastack.stem)
+            and any(r.get("indx") == candidate for r in self.datastack.rois)
+        ):
+            new_highlight = candidate
         if new_highlight != self._highlighted_roi_indx:
             self._highlighted_roi_indx = new_highlight
             self.ontab_intensity()
@@ -5010,7 +5301,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         self.batch_progress.setVisible(True)
         self.cancel_batch_button.setEnabled(True)
         self.cancel_batch_button.setVisible(True)
-        self._update_status_bar("Optimizing 4POLAR registration for Manders & Pearson...")
+        self._update_status_bar("Optimizing 4POLAR registration for Manders & Pearson")
         self._reg_worker.start()
 
     def _on_registration_optimized(self, result: AlignmentResult) -> None:
@@ -5189,6 +5480,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             )
         self.ontab_intensity(update=False)
         self.ontab_thrsh(update=False)
+        self._displayed_stack_file = Path(self.stack.file)
         self._update_status_bar()
 
     def update_file_data(self) -> None:
@@ -5219,7 +5511,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
                         prompt_action(
                             self,
                             f"Mask shape {loaded.shape} does not match stack size "
-                            f"{(datastack.height, datastack.width)}.\nContinuing without mask...",
+                            f"{(datastack.height, datastack.width)}.\nContinuing without mask.",
                             ("OK",),
                             pixmap=self.icons.pixmap("layers_clear", size=32),
                         )
@@ -5229,7 +5521,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
                 prompt_action(
                     self,
                     f"The mask for '{datastack.stem}' could not be found.\n"
-                    "Continuing without mask...",
+                    "Continuing without mask.",
                     ("OK",),
                     pixmap=self.icons.pixmap("layers_clear", size=32),
                 )
@@ -5249,7 +5541,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
                 prompt_action(
                     self,
                     f"Could not read ROIs for '{datastack.stem}':\n\n{exc}\n"
-                    "Continuing without ROIs...",
+                    "Continuing without ROIs.",
                     ("OK",),
                     title="Invalid ROI File",
                     pixmap=self.icons.pixmap("roi", color=ORANGE[0], size=32),
@@ -5261,7 +5553,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             prompt_action(
                 self,
                 f"ROIs for '{datastack.stem}' could not be found.\n"
-                "Continuing without ROIs...",
+                "Continuing without ROIs.",
                 ("OK",),
                 pixmap=self.icons.pixmap("roi", size=32),
             )
@@ -5352,6 +5644,10 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         self.ilow_slider.blockSignals(True)
         self.ilow_slider.setValue(0)
         self.ilow_slider.blockSignals(False)
+        if hasattr(self, "datastack"):
+            self._last_applied_ilow = (id(self.datastack), 0.0)
+        else:
+            self._last_applied_ilow = None
 
     def _current_ilow_float(self) -> float:
         try:
@@ -5383,6 +5679,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             self.ilow_slider.blockSignals(True)
             self.ilow_slider.setValue(int(round(frac * 1000)))
             self.ilow_slider.blockSignals(False)
+        self._last_applied_ilow = (id(self.datastack), clamped)
         if hasattr(self, "edge_contours"):
             self.compute_edges()
         self.ontab_thrsh()
@@ -5400,11 +5697,72 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
     def ilow2slider_callback(self) -> None:
         if not hasattr(self, "datastack"):
             return
+        min_v = float(self.datastack.intensity.min())
+        max_v = float(self.datastack.intensity.max())
         try:
             ilow_val = float(self.ilow_input.text())
         except ValueError:
+            frac = self.ilow_slider.value() / 1000.0
+            fallback = min_v + frac * (max_v - min_v)
+            self.ilow_input.setText(self.stack.display.format(fallback))
             return
-        self._apply_ilow_value(ilow_val, update_slider=True, update_input=False)
+        if not math.isfinite(ilow_val):
+            frac = self.ilow_slider.value() / 1000.0
+            fallback = min_v + frac * (max_v - min_v)
+            self.ilow_input.setText(self.stack.display.format(fallback))
+            return
+        clamped = float(np.clip(ilow_val, min_v, max_v))
+        if (
+            self._last_applied_ilow is not None
+            and self._last_applied_ilow[0] == id(self.datastack)
+            and math.isclose(self._last_applied_ilow[1], clamped, rel_tol=0.0, abs_tol=1e-9)
+            and math.isclose(ilow_val, clamped, rel_tol=0.0, abs_tol=1e-9)
+        ):
+            return
+        self._apply_ilow_value(
+            clamped,
+            update_slider=True,
+            update_input=(not math.isclose(ilow_val, clamped, rel_tol=0.0, abs_tol=1e-9)),
+        )
+
+    def _on_dark_editing_finished(self) -> None:
+        """Apply manual dark edits on Enter or focus-loss when the value actually changed."""
+        if not hasattr(self, "stack"):
+            self._refresh_status_hud()
+            return
+        try:
+            dark_val = float(self.dark_input.text())
+        except ValueError:
+            self.dark_input.setText(self.stack.display.format(self.calculated_dark))
+            if not math.isclose(
+                float(self.stack.dark), float(self.calculated_dark), rel_tol=0.0, abs_tol=1e-9
+            ):
+                self.intensity_callback()
+            return
+        if not math.isfinite(dark_val):
+            self.dark_input.setText(self.stack.display.format(self.calculated_dark))
+            if not math.isclose(
+                float(self.stack.dark), float(self.calculated_dark), rel_tol=0.0, abs_tol=1e-9
+            ):
+                self.intensity_callback()
+            return
+        if (
+            self.method_combo.currentText() == "1PF"
+            and dark_val < MIN_1PF_DARK_VALUE
+        ):
+            self.intensity_callback()
+            return
+        if not math.isclose(
+            float(self.stack.dark), dark_val, rel_tol=0.0, abs_tol=1e-9
+        ):
+            self.intensity_callback()
+
+    def _commit_pending_text_inputs(self) -> None:
+        """Flush any uncommitted edits in dark_input / ilow_input (e.g. triggered via Ctrl+R)."""
+        if hasattr(self, "stack"):
+            self._on_dark_editing_finished()
+        if hasattr(self, "datastack"):
+            self.ilow2slider_callback()
 
     def transparency_slider_callback(self, value: int) -> None:
         self.transparency_value_label.setText(f"{value}%")
@@ -5418,6 +5776,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             dark_val = float(self.dark_input.text())
         except ValueError:
             dark_val = self.calculated_dark
+            self.dark_input.setText(self.stack.display.format(self.calculated_dark))
         if (
             self.method_combo.currentText() == "1PF"
             and dark_val < MIN_1PF_DARK_VALUE
@@ -5432,8 +5791,12 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
                 + float(self.datastack.intensity.min())
             )
             self.ilow_input.setText(self.stack.display.format(ilow_val))
+            self._last_applied_ilow = (id(self.datastack), float(ilow_val))
+        if hasattr(self, "edge_contours"):
+            self.compute_edges()
         self.ontab_intensity(update=False)
         self.ontab_thrsh(update=False)
+        self._displayed_stack_file = Path(self.stack.file)
         self._update_status_bar()
 
     def rotation_callback(self, *_args: Any) -> None:
@@ -5454,6 +5817,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             dark = float(self.dark_input.text())
         except ValueError:
             dark = 0.0
+        stack.dark = dark
         stack.intensity = stack.get_intensity(
             dark=dark, bin_size=(self.bin_w_spin.value(), self.bin_h_spin.value())
         )
@@ -5871,22 +6235,42 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
     def _on_roi_draw_scroll(self, event: Any) -> None:
         if not self._adding_roi or event.inaxes != self.thrsh_axis:
             return
-        step = 1.0 if (event.key and "shift" in event.key.lower()) else 5.0
+        mods = getattr(event, "modifiers", ()) or ()
+        shift_held = bool(
+            (event.key and "shift" in event.key.lower())
+            or ("shift" in mods)
+            or (QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+        )
+        step = 1.0 if shift_held else 5.0
         direction = 1.0 if getattr(event, "step", 1) > 0 else -1.0
         self._nudge_draw_angle(direction * step)
 
     def _on_roi_canvas_key_press(self, event: Any) -> None:
         if not self._adding_roi:
             return
-        key = (event.key or "").lower()
-        if key in ("backspace", "delete"):
+        raw_key = event.key or ""
+        key_lower = raw_key.lower()
+        base = raw_key.split("+")[-1] if raw_key else ""
+        if key_lower in ("backspace", "delete"):
             self._undo_last_roi_vertex()
-        elif key == "escape":
+        elif key_lower == "escape":
             self._cancel_roi_drawing()
-        elif key in ("[", "q", "shift+[", "shift+q"):
-            self._nudge_draw_angle(1.0 if "shift" in key else 5.0)
-        elif key in ("]", "e", "shift+]", "shift+e"):
-            self._nudge_draw_angle(-1.0 if "shift" in key else -5.0)
+        elif base == "{":
+            self._nudge_draw_angle(1.0)
+        elif base == "}":
+            self._nudge_draw_angle(-1.0)
+        elif base == "[":
+            self._nudge_draw_angle(1.0 if "shift" in key_lower else 5.0)
+        elif base == "]":
+            self._nudge_draw_angle(-1.0 if "shift" in key_lower else -5.0)
+        elif base == "Q" or (base == "q" and "shift" in key_lower):
+            self._nudge_draw_angle(1.0)
+        elif base == "q":
+            self._nudge_draw_angle(5.0)
+        elif base == "E" or (base == "e" and "shift" in key_lower):
+            self._nudge_draw_angle(-1.0)
+        elif base == "e":
+            self._nudge_draw_angle(-5.0)
 
     def _undo_last_roi_vertex(self) -> None:
         if (
@@ -7274,27 +7658,27 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             menu.addSeparator()
             menu.addAction(
                 self.icons.get("build", size=16),
-                "Specify...",
+                "Specify",
                 lambda _c=False, r=roi: self.roi_specify_callback(r),
             )
             menu.addAction(
                 self.icons.get("clockwise", size=16),
-                "Rotate...",
+                "Rotate",
                 lambda _c=False, r=roi: self.roi_rotate_dialog_callback(r),
             )
             menu.addAction(
                 self.icons.get("pan", size=16),
-                "Translate...",
+                "Translate",
                 lambda _c=False, r=roi: self.roi_translate_dialog_callback(r),
             )
             menu.addAction(
                 self.icons.get("crop", size=16),
-                "Scale...",
+                "Scale",
                 lambda _c=False, r=roi: self.roi_scale_dialog_callback(r),
             )
             menu.addAction(
                 self.icons.get("zoom", size=16),
-                "Enlarge / Shrink...",
+                "Enlarge / Shrink",
                 lambda _c=False, r=roi: self.roi_enlarge_dialog_callback(r),
             )
             menu.addSeparator()
@@ -7321,7 +7705,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             )
             menu.addAction(
                 self.icons.get("open_in_new", size=16),
-                "Export ImageJ (.roi)...",
+                "Export ImageJ (.roi)",
                 lambda _c=False, r=roi: self.roi_export_imagej_callback(r),
             )
             menu.addAction(
@@ -7338,7 +7722,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             self._populate_roi_shape_submenu(menu, persist=False)
             menu.addAction(
                 self.icons.get("build", size=16),
-                "Specify...",
+                "Specify",
                 lambda _c=False: self.roi_specify_callback(),
             )
             menu.addSeparator()
@@ -7997,18 +8381,18 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             self._analysis_worker.cancel()  # type: ignore[union-attr]
             self.cancel_batch_button.setEnabled(False)
             self.analysis_button.setEnabled(False)
-            self.analysis_button.setText("Cancelling...")
+            self.analysis_button.setText("Cancelling")
             if hasattr(self, "_act_run_analysis"):
                 self._act_run_analysis.setEnabled(False)
-                self._act_run_analysis.setText("Cancelling...")
+                self._act_run_analysis.setText("Cancelling")
             if hasattr(self, "mini_analysis_btn"):
                 self.mini_analysis_btn.setEnabled(False)
-                self.mini_analysis_btn.setToolTip("Cancelling analysis...")
-            self._update_status_bar("Cancelling analysis after current stack...")
+                self.mini_analysis_btn.setToolTip("Cancelling analysis")
+            self._update_status_bar("Cancelling analysis after current stack")
         elif self._worker_is_running(self._reg_worker):
             self._reg_worker.cancel()  # type: ignore[union-attr]
             self.cancel_batch_button.setEnabled(False)
-            self._update_status_bar("Stopping registration optimization...")
+            self._update_status_bar("Stopping registration optimization")
 
     def analysis_callback(self) -> None:
         if self._worker_is_running(self._analysis_worker):
@@ -8022,6 +8406,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             return
         if not hasattr(self, "stack"):
             return
+        self._commit_pending_text_inputs()
 
         is_folder = self.open_mode == "Open folder" and bool(self.filelist)
         if not is_folder and self.open_mode != "Open file":
@@ -8093,12 +8478,32 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         self._update_status_bar(message, timeout_ms=0)
 
     def _on_stack_processed(self, result: ProcessedStackResult) -> None:
-        self.datastack = result.datastack
-        self._sync_roi_manager_context()
-        if self.crop_window is not None:
-            self.crop_window.sync_to_image_size(
-                reset_values=(self.crop_limits is None)
-            )
+        self._record_processed_stack(result)
+        if not self._batch_is_folder:
+            self.stack = result.stack
+            self.datastack = result.datastack
+            self._displayed_stack_file = Path(result.stack.file)
+            self._sync_roi_manager_context()
+            if self.crop_window is not None:
+                self.crop_window.sync_to_image_size(
+                    reset_values=(self.crop_limits is None)
+                )
+        elif not hasattr(self, "stack") or self._displayed_stack_file is None:
+            self._display_results_stack(result)
+        elif Path(result.stack.file) == self._displayed_stack_file:
+            self.stack = result.stack
+            self.datastack = result.datastack
+            if (
+                result.base_mask is not None
+                and result.base_mask.shape
+                == (self.datastack.height, self.datastack.width)
+            ):
+                self._seg_mask = result.base_mask.copy()
+            self._sync_roi_manager_context()
+            if self.crop_window is not None:
+                self.crop_window.sync_to_image_size(
+                    reset_values=(self.crop_limits is None)
+                )
         if self.dock_results_checkbox.isChecked():
             self._sync_results_tab(True)
             if self.summary_table_widget is not None:
@@ -8109,7 +8514,9 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
                     summary_params,
                     per_roi=result.per_roi,
                 )
-                self.summary_table_widget.append_results(headers, rows)
+                self.summary_table_widget.append_results(
+                    headers, rows, stack_path=result.stack.file
+                )
         self._plot_all_outputs(
             result.datastack,
             result.roi_map,
@@ -8343,14 +8750,30 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
                 self._cancel_roi_drawing()
                 event.accept()
                 return
+            if key == Qt.Key.Key_BraceLeft:
+                self._nudge_draw_angle(1.0)
+                event.accept()
+                return
+            if key == Qt.Key.Key_BraceRight:
+                self._nudge_draw_angle(-1.0)
+                event.accept()
+                return
             if key in (Qt.Key.Key_BracketLeft, Qt.Key.Key_Q):
-                step = 1.0 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 5.0
-                self._nudge_draw_angle(step)
+                mods = event.modifiers()
+                shift_fine = bool(mods & Qt.KeyboardModifier.ShiftModifier) and not (
+                    key == Qt.Key.Key_BracketLeft
+                    and bool(mods & Qt.KeyboardModifier.AltModifier)
+                )
+                self._nudge_draw_angle(1.0 if shift_fine else 5.0)
                 event.accept()
                 return
             if key in (Qt.Key.Key_BracketRight, Qt.Key.Key_E):
-                step = 1.0 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 5.0
-                self._nudge_draw_angle(-step)
+                mods = event.modifiers()
+                shift_fine = bool(mods & Qt.KeyboardModifier.ShiftModifier) and not (
+                    key == Qt.Key.Key_BracketRight
+                    and bool(mods & Qt.KeyboardModifier.AltModifier)
+                )
+                self._nudge_draw_angle(-1.0 if shift_fine else -5.0)
                 event.accept()
                 return
         if self._direct_drag_idx is not None and key == Qt.Key.Key_Escape:

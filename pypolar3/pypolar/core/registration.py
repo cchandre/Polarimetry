@@ -944,7 +944,7 @@ def optimize_quadrant_alignment(
                 progress_callback(
                     len(grid_pairs) + q_idx + 1,
                     total_steps,
-                    f"Refining homography for quadrant {q_idx + 1}/3...",
+                    f"Refining homography for quadrant {q_idx + 1}/3",
                 )
             h_ref, m_ref, p_ref, w_ref = refine_homography(
                 quadrant_images[q_idx + 1],

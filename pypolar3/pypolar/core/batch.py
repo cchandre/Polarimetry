@@ -70,6 +70,7 @@ class ProcessedStackResult:
     edge_contours: Optional[List[np.ndarray]] = None
     params: Optional[AnalysisParams] = None
     per_roi: bool = False
+    base_mask: Optional[np.ndarray] = None
 
 
 def _compute_contours_for_stack(
@@ -186,6 +187,14 @@ def process_single_stack(
     if preloaded_stack is not None:
         stack = preloaded_stack
         dark = params.dark
+        if (
+            stack.intensity.size == 0
+            or not np.isclose(float(stack.dark), float(dark), rtol=0.0, atol=1e-9)
+        ):
+            stack.dark = dark
+            stack.intensity = stack.get_intensity(
+                dark=dark, bin_size=(params.bin_width, params.bin_height)
+            )
     else:
         stack = load_tiff_stack(file)
         if params.method.startswith("4POLAR"):
@@ -444,6 +453,7 @@ def process_single_stack(
         edge_contours=contours,
         params=run_params,
         per_roi=effective_per_roi,
+        base_mask=base_mask,
     )
 
 

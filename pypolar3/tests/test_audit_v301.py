@@ -917,19 +917,44 @@ class TestButtonActionsAudit(unittest.TestCase):
             win.calibration_procedure_callback()
             self.assertIsNone(win.calib_window)
 
-            # SummaryTableWidget buttons disabled when empty, enabled with rows, disabled after Clear
+            # SummaryTableWidget buttons disabled when empty, Delete Selected removes chosen rows, no top-left label
             tbl = SummaryTableWidget(IconRegistry())
             try:
+                self.assertFalse(hasattr(tbl, "_summary_label"))
                 self.assertFalse(tbl.copy_all_btn.isEnabled())
                 self.assertFalse(tbl.copy_sel_btn.isEnabled())
                 self.assertFalse(tbl.export_csv_btn.isEnabled())
+                self.assertFalse(tbl.delete_sel_btn.isEnabled())
                 self.assertFalse(tbl.clear_btn.isEnabled())
-                tbl.append_results(["Name", "ROI", "Rho"], [["sample", "1", "45.0"]])
+                tbl.append_results(
+                    ["Name", "ROI", "Rho"],
+                    [
+                        ["sample", "1", "45.0"],
+                        ["sample", "2", "60.0"],
+                        ["sample", "3", "75.0"],
+                    ],
+                )
                 self.assertTrue(tbl.copy_all_btn.isEnabled())
                 self.assertTrue(tbl.export_csv_btn.isEnabled())
+                self.assertFalse(tbl.delete_sel_btn.isEnabled())
                 self.assertTrue(tbl.clear_btn.isEnabled())
-                tbl.clear_btn.click()
+
+                # Selecting rows enables Delete Selected and removes only those rows
+                tbl.table.selectRow(1)
+                self.assertTrue(tbl.delete_sel_btn.isEnabled())
+                tbl.delete_sel_btn.click()
+                self.assertEqual(tbl.table.rowCount(), 2)
+                self.assertEqual(len(tbl._rows), 2)
+                self.assertEqual([r[1] for r in tbl._rows], ["1", "3"])
+                self.assertFalse(tbl.delete_sel_btn.isEnabled())
+
+                # Deleting remaining rows returns cleanly to empty state
+                tbl.table.selectAll()
+                self.assertTrue(tbl.delete_sel_btn.isEnabled())
+                tbl.delete_sel_btn.click()
+                self.assertEqual(tbl.table.rowCount(), 0)
                 self.assertFalse(tbl.copy_all_btn.isEnabled())
+                self.assertFalse(tbl.delete_sel_btn.isEnabled())
                 self.assertFalse(tbl.clear_btn.isEnabled())
             finally:
                 tbl.close()
@@ -947,6 +972,282 @@ class TestButtonActionsAudit(unittest.TestCase):
                 )
                 self.assertEqual(win.intensity_canvas_widget.toolbar.mode.name, "NONE")
                 win._cancel_crosshair()
+        finally:
+            win.close()
+
+    def test_dark_and_ilow_commit_on_focus_loss_and_before_analysis(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        from pypolar.core.batch import BatchJobConfig, process_single_stack
+        from pypolar.ui.app import Polarimetry
+
+        QApplication.instance() or QApplication([])
+        win = Polarimetry()
+        try:
+            win.method_combo.setCurrentText("SHG")
+            with tempfile.TemporaryDirectory() as tmp:
+                tif = _make_shg_stack_file(Path(tmp) / "commit_inputs.tif", size=16)
+                win._open_single_tiff(tif)
+
+                # 1. Changing ilow_input + editingFinished (focus loss) updates slider without Enter
+                mid_val = 0.5 * (
+                    float(win.datastack.intensity.min())
+                    + float(win.datastack.intensity.max())
+                )
+                win.ilow_input.setText(f"{mid_val:.0f}")
+                win.ilow_input.editingFinished.emit()
+                self.assertGreater(win.ilow_slider.value(), 400)
+                self.assertLess(win.ilow_slider.value(), 600)
+
+                # 2. Changing dark_input + editingFinished recomputes stack.intensity without Enter
+                win.dark_switch.setChecked(True)
+                old_dark = float(win.stack.dark)
+                old_max = float(win.stack.intensity.max())
+                higher_dark = old_dark + 500.0
+                win.dark_input.setText(f"{higher_dark:.0f}")
+                win.dark_input.editingFinished.emit()
+                self.assertAlmostEqual(float(win.stack.dark), higher_dark, places=5)
+                self.assertLess(float(win.stack.intensity.max()), old_max)
+
+                # 3. Uncommitted text inputs are flushed by _commit_pending_text_inputs() (e.g. Ctrl+R)
+                target_dark = old_dark + 250.0
+                win.dark_input.setText(f"{target_dark:.0f}")
+                win._commit_pending_text_inputs()
+                self.assertAlmostEqual(float(win.stack.dark), target_dark, places=5)
+
+                # 4. process_single_stack recomputes preloaded_stack.intensity if params.dark differs
+                st_stale = load_tiff_stack(tif)
+                st_stale.dark = 0.0
+                st_stale.intensity = st_stale.get_intensity(dark=0.0)
+                cfg = BatchJobConfig(
+                    params=AnalysisParams(method="SHG", dark=250.0, ilow=0.0),
+                    manual_dark=True,
+                )
+                res = process_single_stack(tif, cfg, preloaded_stack=st_stale)
+                expected_int = st_stale.get_intensity(dark=250.0)
+                np.testing.assert_allclose(res.datastack.intensity, expected_int)
+        finally:
+            win.close()
+
+    def test_roi_draw_angle_5deg_and_shift_1deg_keys(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QEvent, Qt
+        from PySide6.QtGui import QKeyEvent
+        from PySide6.QtWidgets import QApplication
+
+        from pypolar.ui.app import Polarimetry
+
+        QApplication.instance() or QApplication([])
+        win = Polarimetry()
+        try:
+            win.set_roi_shape("Rectangle")
+            win._adding_roi = True
+            win._roi_draw_angle = 0.0
+
+            # 1. Canvas Matplotlib key events: [ / ] -> +-5 deg, { / } (Shift+[ / Shift+]) -> +-1 deg,
+            #    q / e -> +-5 deg, Q / E (Shift+q / Shift+e) -> +-1 deg, alt+[ / alt+{ (macOS AZERTY)
+            win._on_roi_canvas_key_press(SimpleNamespace(key="["))
+            self.assertAlmostEqual(win._roi_draw_angle, 5.0)
+            win._on_roi_canvas_key_press(SimpleNamespace(key="{"))
+            self.assertAlmostEqual(win._roi_draw_angle, 6.0)
+            win._on_roi_canvas_key_press(SimpleNamespace(key="}"))
+            self.assertAlmostEqual(win._roi_draw_angle, 5.0)
+            win._on_roi_canvas_key_press(SimpleNamespace(key="]"))
+            self.assertAlmostEqual(win._roi_draw_angle, 0.0)
+
+            win._on_roi_canvas_key_press(SimpleNamespace(key="q"))
+            self.assertAlmostEqual(win._roi_draw_angle, 5.0)
+            win._on_roi_canvas_key_press(SimpleNamespace(key="Q"))
+            self.assertAlmostEqual(win._roi_draw_angle, 6.0)
+            win._on_roi_canvas_key_press(SimpleNamespace(key="E"))
+            self.assertAlmostEqual(win._roi_draw_angle, 5.0)
+            win._on_roi_canvas_key_press(SimpleNamespace(key="e"))
+            self.assertAlmostEqual(win._roi_draw_angle, 0.0)
+
+            # macOS French AZERTY Option+Shift+( -> "alt+[" (+5), Option+( -> "alt+{" (+1)
+            win._on_roi_canvas_key_press(SimpleNamespace(key="alt+["))
+            self.assertAlmostEqual(win._roi_draw_angle, 5.0)
+            win._on_roi_canvas_key_press(SimpleNamespace(key="alt+{"))
+            self.assertAlmostEqual(win._roi_draw_angle, 6.0)
+            win._on_roi_canvas_key_press(SimpleNamespace(key="alt+}"))
+            self.assertAlmostEqual(win._roi_draw_angle, 5.0)
+            win._on_roi_canvas_key_press(SimpleNamespace(key="alt+]"))
+            self.assertAlmostEqual(win._roi_draw_angle, 0.0)
+
+            # 2. Main-window Qt keyPressEvent: Key_BracketLeft/Right (+-5), Key_BraceLeft/Right (+-1)
+            win.keyPressEvent(
+                QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_BracketLeft, Qt.KeyboardModifier.NoModifier, "[")
+            )
+            self.assertAlmostEqual(win._roi_draw_angle, 5.0)
+            win.keyPressEvent(
+                QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_BraceLeft, Qt.KeyboardModifier.ShiftModifier, "{")
+            )
+            self.assertAlmostEqual(win._roi_draw_angle, 6.0)
+            win.keyPressEvent(
+                QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_BraceRight, Qt.KeyboardModifier.ShiftModifier, "}")
+            )
+            self.assertAlmostEqual(win._roi_draw_angle, 5.0)
+            win.keyPressEvent(
+                QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_BracketRight, Qt.KeyboardModifier.NoModifier, "]")
+            )
+            self.assertAlmostEqual(win._roi_draw_angle, 0.0)
+
+            # 3. Scroll event with and without Shift
+            win._on_roi_draw_scroll(SimpleNamespace(inaxes=win.thrsh_axis, key=None, modifiers=(), step=1))
+            self.assertAlmostEqual(win._roi_draw_angle, 5.0)
+            win._on_roi_draw_scroll(SimpleNamespace(inaxes=win.thrsh_axis, key=None, modifiers=("shift",), step=1))
+            self.assertAlmostEqual(win._roi_draw_angle, 6.0)
+        finally:
+            win._adding_roi = False
+            win.close()
+
+    def test_results_row_click_switches_canvases_to_matching_stack_after_folder_analysis(
+        self,
+    ) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import tifffile
+        from PySide6.QtWidgets import QApplication
+
+        from pypolar.core.batch import BatchJobConfig, process_single_stack
+        from pypolar.core.math_utils import make_rectangle_vertices
+        from pypolar.io.writers import save_rois_pyroi
+        from pypolar.ui.app import Polarimetry
+
+        app = QApplication.instance() or QApplication([])
+        win = Polarimetry()
+        try:
+            win.method_combo.setCurrentText("SHG")
+            win.dock_results_checkbox.setChecked(True)
+            for cb in win.show_checks:
+                cb.setChecked(False)
+            for cb in win.save_checks:
+                cb.setChecked(False)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                # Create two stacks with distinct shapes, intensities, and per-stack ROIs
+                angles = np.linspace(0.0, np.pi, 18, endpoint=False)
+                mod1 = 200.0 + 80.0 * np.cos(2.0 * (angles - np.deg2rad(25.0)))
+                arr1 = np.broadcast_to(mod1[:, None, None], (18, 16, 16)).astype(np.uint16)
+                stack1_path = folder / "cell_alpha.tif"
+                tifffile.imwrite(stack1_path, arr1)
+
+                mod2 = 900.0 + 200.0 * np.cos(2.0 * (angles - np.deg2rad(70.0)))
+                arr2 = np.broadcast_to(mod2[:, None, None], (18, 24, 20)).astype(np.uint16)
+                stack2_path = folder / "cell_beta.tif"
+                tifffile.imwrite(stack2_path, arr2)
+
+                roi1 = [
+                    {
+                        "indx": 1,
+                        "vertices": make_rectangle_vertices((2.0, 2.0), (10.0, 10.0)),
+                        "label": (2.0, 2.0),
+                        "shape": "Rectangle",
+                        "angle": 0.0,
+                        "ILow": "0",
+                        "label 1": "A1",
+                        "label 2": "",
+                        "label 3": "",
+                        "select": True,
+                    }
+                ]
+                roi2 = [
+                    {
+                        "indx": 1,
+                        "vertices": make_rectangle_vertices((2.0, 2.0), (8.0, 8.0)),
+                        "label": (2.0, 2.0),
+                        "shape": "Rectangle",
+                        "angle": 0.0,
+                        "ILow": "0",
+                        "label 1": "B1",
+                        "label 2": "",
+                        "label 3": "",
+                        "select": True,
+                    },
+                    {
+                        "indx": 2,
+                        "vertices": make_rectangle_vertices((10.0, 10.0), (18.0, 20.0)),
+                        "label": (10.0, 10.0),
+                        "shape": "Rectangle",
+                        "angle": 0.0,
+                        "ILow": "0",
+                        "label 1": "B2",
+                        "label 2": "",
+                        "label 3": "",
+                        "select": True,
+                    },
+                ]
+                save_rois_pyroi(roi1, folder / "cell_alpha.pyroi")
+                save_rois_pyroi(roi2, folder / "cell_beta.pyroi")
+
+                win._open_tiff_batch([stack1_path, stack2_path], "Folder: test", folder)
+                win._set_analysis_option("ROI")
+                win.roifolder = folder
+                win.roifile = None
+                win.per_roi_check.setChecked(True)
+                win._batch_is_folder = True
+
+                cfg = BatchJobConfig(
+                    params=AnalysisParams(method="SHG", dark=0.0, ilow=0.0),
+                    analysis_option="ROI",
+                    manual_dark=True,
+                    per_roi=True,
+                    roi_folder=folder,
+                    is_folder_batch=True,
+                )
+                res1 = process_single_stack(stack1_path, cfg)
+                res2 = process_single_stack(stack2_path, cfg)
+                win._on_stack_processed(res1)
+                win._on_stack_processed(res2)
+                app.processEvents()
+
+                self.assertIsNotNone(win.summary_table_widget)
+                assert win.summary_table_widget is not None
+                # 1 row for cell_alpha (ROI 1) + 2 rows for cell_beta (ROI 1, ROI 2)
+                self.assertEqual(win.summary_table_widget.table.rowCount(), 3)
+
+                # Switch to Results tab so we verify clicking rows stays on Results tab
+                win.tabs.setCurrentWidget(win.summary_table_widget)
+                app.processEvents()
+
+                # Initially displayed canvas is still cell_alpha (16x16)
+                self.assertEqual(win.stack.stem, "cell_alpha")
+                self.assertEqual(win.filename_label.text(), "cell_alpha")
+                self.assertEqual(win.intensity_im.get_array().shape, (16, 16))
+                self.assertEqual(win.thrsh_im.get_array().shape, (16, 16))
+
+                # Click row 2 -> cell_beta, ROI 2 (24x20)
+                win.summary_table_widget.table.selectRow(2)
+                app.processEvents()
+                self.assertIs(win.tabs.currentWidget(), win.summary_table_widget)
+                self.assertEqual(win.open_mode, "Open folder")
+                self.assertEqual(len(win.filelist), 2)
+                self.assertEqual(win.stack.stem, "cell_beta")
+                self.assertEqual(win.datastack.stem, "cell_beta")
+                self.assertEqual(win.filename_label.text(), "cell_beta")
+                self.assertEqual(win._highlighted_roi_indx, 2)
+                self.assertEqual(win.intensity_im.get_array().shape, (24, 20))
+                self.assertEqual(win.thrsh_im.get_array().shape, (24, 20))
+                self.assertEqual(len(win.datastack.rois), 2)
+
+                # Click row 1 -> cell_beta, ROI 1 (same stack, updates ROI highlight)
+                win.summary_table_widget.table.selectRow(1)
+                app.processEvents()
+                self.assertEqual(win.stack.stem, "cell_beta")
+                self.assertEqual(win._highlighted_roi_indx, 1)
+
+                # Simulate LRU cache eviction for cell_alpha and click row 0 -> reloads from disk
+                win._results_stack_cache.pop(stack1_path, None)
+                win.summary_table_widget.table.selectRow(0)
+                app.processEvents()
+                self.assertEqual(win.stack.stem, "cell_alpha")
+                self.assertEqual(win.datastack.stem, "cell_alpha")
+                self.assertEqual(win.filename_label.text(), "cell_alpha")
+                self.assertEqual(win._highlighted_roi_indx, 1)
+                self.assertEqual(win.intensity_im.get_array().shape, (16, 16))
+                self.assertEqual(win.thrsh_im.get_array().shape, (16, 16))
+                self.assertEqual(len(win.datastack.rois), 1)
         finally:
             win.close()
 

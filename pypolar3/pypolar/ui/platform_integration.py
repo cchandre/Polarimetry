@@ -819,7 +819,7 @@ def show_update_dialog(parent: Any) -> None:
             self.result_ready.emit(latest, err)
 
     if hasattr(parent, "_update_status_bar"):
-        parent._update_status_bar("Checking for PyPOLAR updates...")
+        parent._update_status_bar("Checking for PyPOLAR updates")
 
     worker = _UpdateCheckWorker(parent)
 
@@ -916,25 +916,25 @@ def setup_menubar(window: Any) -> None:
         return menu.addAction(ic, text) if ic is not None else menu.addAction(text)
 
     file_menu = menubar.addMenu("&File")
-    act_open_file = _add(file_menu, "Open File...", "photo_fill")
+    act_open_file = _add(file_menu, "Open File", "photo_fill")
     act_open_file.setShortcut("Ctrl+O")
     act_open_file.triggered.connect(lambda: window.open_file_action("Open file"))
 
-    act_open_folder = _add(file_menu, "Open Folder...", "folder_open")
+    act_open_folder = _add(file_menu, "Open Folder", "folder_open")
     act_open_folder.setShortcut("Ctrl+Shift+O")
     act_open_folder.triggered.connect(lambda: window.open_file_action("Open folder"))
 
-    act_open_fig = _add(file_menu, "Open Figure (.pyfig)...", "imagesmode")
+    act_open_fig = _add(file_menu, "Open Figure (.pyfig)", "imagesmode")
     act_open_fig.triggered.connect(lambda: window.open_file_action("Open figure"))
 
     window.recent_menu = file_menu.addMenu("Open Recent")
     rebuild_recent_menu(window, ())
 
     file_menu.addSeparator()
-    _add(file_menu, "Save Analysis Parameters (.json)...", "save").triggered.connect(
+    _add(file_menu, "Save Analysis Parameters (.json)", "save").triggered.connect(
         window.save_preset_dialog
     )
-    _add(file_menu, "Load Analysis Parameters (.json)...", "folder_open").triggered.connect(
+    _add(file_menu, "Load Analysis Parameters (.json)", "folder_open").triggered.connect(
         window.load_preset_dialog
     )
 
@@ -961,20 +961,20 @@ def setup_menubar(window: Any) -> None:
         lambda _c=False: window.add_roi_callback()
     )
     window._populate_roi_shape_submenu(sel_menu)
-    _add(sel_menu, "Specify...", "build").triggered.connect(
+    _add(sel_menu, "Specify", "build").triggered.connect(
         lambda _c=False: window.roi_specify_callback()
     )
     sel_menu.addSeparator()
-    _add(sel_menu, "Rotate...", "clockwise").triggered.connect(
+    _add(sel_menu, "Rotate", "clockwise").triggered.connect(
         lambda _c=False: window.roi_rotate_dialog_callback()
     )
-    _add(sel_menu, "Translate...", "pan").triggered.connect(
+    _add(sel_menu, "Translate", "pan").triggered.connect(
         lambda _c=False: window.roi_translate_dialog_callback()
     )
-    _add(sel_menu, "Scale...", "crop").triggered.connect(
+    _add(sel_menu, "Scale", "crop").triggered.connect(
         lambda _c=False: window.roi_scale_dialog_callback()
     )
-    _add(sel_menu, "Enlarge / Shrink...", "zoom").triggered.connect(
+    _add(sel_menu, "Enlarge / Shrink", "zoom").triggered.connect(
         lambda _c=False: window.roi_enlarge_dialog_callback()
     )
     sel_menu.addSeparator()
@@ -997,7 +997,7 @@ def setup_menubar(window: Any) -> None:
     sel_menu.addAction("Select None").triggered.connect(
         lambda _c=False: window.roi_set_all_selected(False)
     )
-    _add(sel_menu, "Export ImageJ (.zip / .roi)...", "open_in_new").triggered.connect(
+    _add(sel_menu, "Export ImageJ (.zip / .roi)", "open_in_new").triggered.connect(
         lambda _c=False: window.roi_export_imagej_callback()
     )
     _add(sel_menu, "Delete All ROIs", "delete_forever").triggered.connect(
@@ -1059,10 +1059,10 @@ def setup_menubar(window: Any) -> None:
     act_live_fit.triggered.connect(window.toggle_live_fit_inspector)
     window._act_live_fit = act_live_fit
 
-    _add(tools_menu, "Colorbars...", "palette").triggered.connect(
+    _add(tools_menu, "Colorbars", "palette").triggered.connect(
         lambda _c=False: window.open_colorbar_generator()
     )
-    act_calib = _add(tools_menu, "1PF Calibration...", "construction")
+    act_calib = _add(tools_menu, "1PF Calibration", "construction")
     act_calib.triggered.connect(
         lambda _c=False: window.calibration_procedure_callback()
     )
@@ -1086,7 +1086,7 @@ def setup_menubar(window: Any) -> None:
         lambda: open_web(f"{URL_WIKI}/Tutorials")
     )
     help_menu.addSeparator()
-    _add(help_menu, "Check for Updates...", "download").triggered.connect(
+    _add(help_menu, "Check for Updates", "download").triggered.connect(
         lambda: show_update_dialog(window)
     )
     _add(help_menu, "About PyPOLAR", "blur_circular").triggered.connect(

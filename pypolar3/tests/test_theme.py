@@ -2264,7 +2264,7 @@ class TestTheme(unittest.TestCase):
 
             action_texts = [t for t, _ in captured_actions]
             self.assertIn("ROI #1 Options", action_texts)
-            self.assertIn("Specify...", action_texts)
+            self.assertIn("Specify", action_texts)
 
             # Triggering roi_specify_callback(roi) updates target_roi in place on accept
             def _accept_with_new_size(dlg_self):

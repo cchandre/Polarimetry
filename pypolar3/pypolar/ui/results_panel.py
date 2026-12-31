@@ -68,6 +68,7 @@ class SummaryTableWidget(QWidget):
 
     status_message = Signal(str)
     row_selected = Signal(str, str)
+    results_cleared = Signal()
 
     def __init__(
         self,
@@ -81,6 +82,8 @@ class SummaryTableWidget(QWidget):
         self._initial_dir_provider = initial_dir_provider
         self._headers: List[str] = []
         self._rows: List[List[Any]] = []
+        self._row_stack_paths: List[Optional[Path]] = []
+        self._active_row_stack_path: Optional[Path] = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 14)
@@ -88,36 +91,43 @@ class SummaryTableWidget(QWidget):
 
         top = QHBoxLayout()
         top.setSpacing(8)
-        self._summary_label = QLabel(
-            "Run Analysis to populate per-ROI / per-stack statistics.", self
-        )
-        self._summary_label.setObjectName("MutedLabel")
-        top.addWidget(self._summary_label, stretch=1)
 
         self.copy_all_btn = QPushButton("Copy Table", self)
         self.copy_all_btn.setIcon(icons.get("copy_table", size=18))
         self.copy_all_btn.setToolTip(
             "Copy all summary rows as tab-separated text (paste directly into Excel / Sheets)"
         )
-        self.copy_all_btn.clicked.connect(self.copy_all_to_clipboard)
+        self.copy_all_btn.clicked.connect(lambda _c=False: self.copy_all_to_clipboard())
         top.addWidget(self.copy_all_btn)
 
         self.copy_sel_btn = QPushButton("Copy Selected", self)
         self.copy_sel_btn.setIcon(icons.get("copy_selected", size=18))
         self.copy_sel_btn.setToolTip("Copy only highlighted table rows to clipboard")
-        self.copy_sel_btn.clicked.connect(self.copy_selected_to_clipboard)
+        self.copy_sel_btn.clicked.connect(
+            lambda _c=False: self.copy_selected_to_clipboard()
+        )
         top.addWidget(self.copy_sel_btn)
 
-        self.export_csv_btn = QPushButton("Export CSV...", self)
+        self.export_csv_btn = QPushButton("Export CSV", self)
         self.export_csv_btn.setIcon(icons.get("save", size=18))
         self.export_csv_btn.setToolTip("Save the displayed summary statistics table to a .csv file")
-        self.export_csv_btn.clicked.connect(self.export_csv)
+        self.export_csv_btn.clicked.connect(lambda _c=False: self.export_csv())
         top.addWidget(self.export_csv_btn)
 
+        top.addStretch(1)
+
+        self.delete_sel_btn = QPushButton("Delete Selected", self)
+        self.delete_sel_btn.setIcon(icons.get("delete", size=18))
+        self.delete_sel_btn.setToolTip(
+            "Delete highlighted summary row(s) from the table (Delete / Backspace)"
+        )
+        self.delete_sel_btn.clicked.connect(lambda _c=False: self.delete_selected_rows())
+        top.addWidget(self.delete_sel_btn)
+
         self.clear_btn = QPushButton("Clear", self)
-        self.clear_btn.setIcon(icons.get("delete", size=18))
+        self.clear_btn.setIcon(icons.get("delete_forever", size=18))
         self.clear_btn.setToolTip("Clear all summary rows")
-        self.clear_btn.clicked.connect(self.clear_results)
+        self.clear_btn.clicked.connect(lambda _c=False: self.clear_results())
         top.addWidget(self.clear_btn)
         layout.addLayout(top)
 
@@ -131,6 +141,8 @@ class SummaryTableWidget(QWidget):
             QHeaderView.ResizeMode.ResizeToContents
         )
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
+        self.table.cellClicked.connect(self._on_cell_clicked)
+        self.table.installEventFilter(self)
 
         # Welcoming empty state shown until analysis produces summary rows
         self._empty_state = QFrame(self)
@@ -169,34 +181,96 @@ class SummaryTableWidget(QWidget):
         layout.addWidget(self._content_stack, stretch=1)
         self._update_button_states()
 
+    def _selected_row_indices(self) -> List[int]:
+        sel_model = self.table.selectionModel()
+        if sel_model is None:
+            return []
+        rows = {
+            idx.row()
+            for idx in sel_model.selectedIndexes()
+            if 0 <= idx.row() < len(self._rows)
+        }
+        return sorted(rows)
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if obj is self.table and event.type() == QEvent.Type.KeyPress:
+            key = getattr(event, "key", lambda: None)()
+            if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+                if self.delete_selected_rows() > 0:
+                    return True
+        return super().eventFilter(obj, event)
+
     def _update_button_states(self) -> None:
         has_rows = bool(self._rows)
+        has_selection = bool(self._selected_row_indices())
         self.copy_all_btn.setEnabled(has_rows)
         self.copy_sel_btn.setEnabled(has_rows)
         self.export_csv_btn.setEnabled(has_rows)
+        self.delete_sel_btn.setEnabled(has_selection)
         self.clear_btn.setEnabled(has_rows)
 
     def clear_results(self) -> None:
         self._headers = []
         self._rows = []
+        self._row_stack_paths = []
+        self._active_row_stack_path = None
         self.table.clear()
         self.table.setRowCount(0)
         self.table.setColumnCount(0)
         self._content_stack.setCurrentWidget(self._empty_state)
-        self._summary_label.setText(
-            "Run Analysis to populate per-ROI / per-stack statistics."
-        )
         self._update_button_states()
         self.row_selected.emit("", "")
+        self.results_cleared.emit()
 
-    def _on_selection_changed(self) -> None:
-        sel_rows = sorted(
-            {idx.row() for idx in self.table.selectionModel().selectedRows()}
-        )
-        if not sel_rows or not self._headers:
+    def delete_selected_rows(self) -> int:
+        """Delete currently highlighted row(s) from the table and return how many were removed."""
+        sel_rows = self._selected_row_indices()
+        if not sel_rows:
+            return 0
+        for row_idx in reversed(sel_rows):
+            del self._rows[row_idx]
+            if row_idx < len(self._row_stack_paths):
+                del self._row_stack_paths[row_idx]
+            self.table.removeRow(row_idx)
+        removed = len(sel_rows)
+        if not self._rows:
+            self._headers = []
+            self._row_stack_paths = []
+            self._active_row_stack_path = None
+            self.table.clear()
+            self.table.setRowCount(0)
+            self.table.setColumnCount(0)
+            self._content_stack.setCurrentWidget(self._empty_state)
+            self.row_selected.emit("", "")
+            self.results_cleared.emit()
+        else:
+            self._active_row_stack_path = None
+            self.table.clearSelection()
+            self.row_selected.emit("", "")
+        self._update_button_states()
+        self.status_message.emit(f"Deleted {removed} summary row(s)")
+        return removed
+
+    def selected_stack_path(self) -> Optional[Path]:
+        """Return the source TIFF path associated with the active/selected row, if known."""
+        if self._active_row_stack_path is not None:
+            return self._active_row_stack_path
+        sel_rows = self._selected_row_indices()
+        if not sel_rows:
+            return None
+        row = sel_rows[0]
+        if 0 <= row < len(self._row_stack_paths):
+            return self._row_stack_paths[row]
+        return None
+
+    def _emit_row_selected(self, row: int) -> None:
+        if not (0 <= row < self.table.rowCount()) or not self._headers:
+            self._active_row_stack_path = None
             self.row_selected.emit("", "")
             return
-        row = sel_rows[0]
+        self._active_row_stack_path = (
+            self._row_stack_paths[row] if row < len(self._row_stack_paths) else None
+        )
         name_col = next(
             (i for i, h in enumerate(self._headers) if h.strip().lower() in ("name", "file")),
             0,
@@ -212,22 +286,41 @@ class SummaryTableWidget(QWidget):
             roi_item.text().strip() if roi_item is not None else "",
         )
 
+    def _on_cell_clicked(self, row: int, _col: int) -> None:
+        self._emit_row_selected(row)
+
+    def _on_selection_changed(self) -> None:
+        sel_rows = self._selected_row_indices()
+        self._update_button_states()
+        if not sel_rows or not self._headers:
+            self._active_row_stack_path = None
+            self.row_selected.emit("", "")
+            return
+        self._emit_row_selected(sel_rows[0])
+
     def append_results(
-        self, headers: Sequence[str], rows: Sequence[Sequence[Any]]
+        self,
+        headers: Sequence[str],
+        rows: Sequence[Sequence[Any]],
+        *,
+        stack_path: Optional[Path] = None,
     ) -> None:
         """Append ``rows`` (resetting columns if the method/header schema changed)."""
         hdr_list = list(headers)
         if self._headers != hdr_list:
             self._headers = hdr_list
             self._rows = []
+            self._row_stack_paths = []
             self.table.clear()
             self.table.setRowCount(0)
             self.table.setColumnCount(len(hdr_list))
             self.table.setHorizontalHeaderLabels(hdr_list)
 
+        resolved_path = Path(stack_path) if stack_path is not None else None
         for row in rows:
             row_vals = list(row)
             self._rows.append(row_vals)
+            self._row_stack_paths.append(resolved_path)
             r_idx = self.table.rowCount()
             self.table.insertRow(r_idx)
             for c_idx, val in enumerate(row_vals):
@@ -244,9 +337,6 @@ class SummaryTableWidget(QWidget):
         self.table.resizeColumnsToContents()
         if self._rows:
             self._content_stack.setCurrentWidget(self.table)
-        self._summary_label.setText(
-            f"{len(self._rows)} result row(s) across {len(self._headers)} columns"
-        )
         self._update_button_states()
 
     def copy_all_to_clipboard(self) -> None:
@@ -263,9 +353,7 @@ class SummaryTableWidget(QWidget):
     def copy_selected_to_clipboard(self) -> None:
         if not self._rows:
             return
-        sel_rows = sorted(
-            {idx.row() for idx in self.table.selectionModel().selectedRows()}
-        )
+        sel_rows = self._selected_row_indices()
         if not sel_rows:
             self.copy_all_to_clipboard()
             return
