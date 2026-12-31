@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from dataclasses import replace
 import math
 import sys
 from pathlib import Path
@@ -11,7 +12,12 @@ from typing import Any, List, Optional, Sequence, Tuple
 
 from pypolar.config import POLARIMETRY_METHODS, __version__, __version_date__
 from pypolar.core.analysis import build_summary_rows
-from pypolar.core.batch import BatchJobConfig, ProcessedStackResult, run_batch_sequence
+from pypolar.core.batch import (
+    BatchJobConfig,
+    ProcessedStackResult,
+    process_single_stack,
+    validate_batch_matching_files,
+)
 from pypolar.core.calibration import Calibration
 from pypolar.core.presets import AnalysisPreset, load_preset, save_preset
 from pypolar.core.registration import build_4polar_order_map
@@ -121,6 +127,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Spatial binning width and height in pixels.",
     )
     parser.add_argument(
+        "--bin-filter",
+        choices=["box", "gaussian"],
+        help="Spatial smoothing kernel for --bin ('box' uniform or isotropic 'gaussian').",
+    )
+    parser.add_argument(
+        "--poisson-irls",
+        action="store_true",
+        help="Refine harmonic fits via vectorized Poisson IRLS (MLE) for low-photon stacks.",
+    )
+    parser.add_argument(
+        "--gain",
+        type=float,
+        help="Camera gain (e-/ADU) used to normalize Poisson chi-squared goodness-of-fit.",
+    )
+    parser.add_argument(
         "--calibration",
         metavar="PATH_OR_LABEL",
         help="Calibration file path (.mat / .txt) or built-in label.",
@@ -154,6 +175,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--excel", action="store_true", help="Export summary .xlsx workbook.")
     parser.add_argument("--gif", action="store_true", help="Export raw stack .gif movie.")
     parser.add_argument(
+        "--figures",
+        nargs="+",
+        choices=["composite", "sticks", "histogram", "intensity"],
+        help="Headlessly export selected figure types (composite, sticks, histogram, intensity).",
+    )
+    parser.add_argument(
+        "--figure-format",
+        choices=[".pdf", ".png", ".jpeg", ".tif", ".tif (ImageJ)", ".pyfig"],
+        help="Output format for --figures export (overrides preset figure_extension).",
+    )
+    parser.add_argument(
+        "--continue-on-error",
+        action="store_true",
+        help="Log failing stacks and continue processing remaining files in the batch.",
+    )
+    parser.add_argument(
         "--summary-csv",
         metavar="FILE.csv",
         help="Write combined per-stack / per-ROI summary statistics to a CSV file.",
@@ -179,6 +216,15 @@ def _build_preset_from_args(args: argparse.Namespace) -> AnalysisPreset:
     if args.bin is not None:
         preset.bin_width = max(1, int(args.bin[0]))
         preset.bin_height = max(1, int(args.bin[1]))
+    if args.bin_filter:
+        preset.bin_filter = args.bin_filter
+    if args.poisson_irls:
+        preset.poisson_irls = True
+    if args.gain is not None:
+        gain_val = float(args.gain)
+        if not math.isfinite(gain_val) or gain_val <= 0.0:
+            raise ValueError(f"Invalid --gain value {args.gain!r}: must be positive and finite.")
+        preset.gain = gain_val
     if args.ilow is not None:
         num_val, auto_method = parse_ilow_spec(args.ilow)
         if auto_method is not None:
@@ -213,6 +259,12 @@ def _build_preset_from_args(args: argparse.Namespace) -> AnalysisPreset:
         preset.export_excel = True
     if args.gif:
         preset.export_gif = True
+    if args.figures:
+        fig_order = ("composite", "sticks", "histogram", "intensity")
+        chosen = {f.lower() for f in args.figures}
+        preset.save_figures = tuple(name in chosen for name in fig_order)  # type: ignore[assignment]
+    if args.figure_format:
+        preset.figure_extension = args.figure_format
     return preset
 
 
@@ -328,7 +380,7 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         beads_name=str(registration.get("name_beads", "")) if registration else "",
     )
     if resolved_polar_order:
-        params.polar_order = resolved_polar_order
+        params = replace(params, polar_order=resolved_polar_order)
     config = BatchJobConfig(
         params=params,
         analysis_option=preset.analysis_option,
@@ -359,11 +411,124 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         is_folder_batch=len(files) > 1,
     )
 
+    missing_matches = validate_batch_matching_files(files, config)
+    if missing_matches and not args.continue_on_error:
+        print("Error: Missing matching mask/ROI file(s):", file=sys.stderr)
+        for msg in missing_matches:
+            print(f"  - {msg}", file=sys.stderr)
+        return 2
+
+    save_any_figures = any(preset.save_figures)
     summary_headers: List[str] = []
     summary_rows: List[List[Any]] = []
 
-    def _on_result(idx: int, total: int, result: ProcessedStackResult) -> None:
-        nonlocal summary_headers
+    def _export_headless_figures(result: ProcessedStackResult) -> None:
+        import matplotlib
+
+        matplotlib.use("Agg", force=False)
+        from pypolar.plotting.figures import (
+            PlotOptions,
+            plot_composite,
+            plot_histogram,
+            plot_intensity,
+            plot_sticks,
+        )
+
+        opts = PlotOptions(
+            figsize=(5.5, 5.5),
+            contrast=1.0,
+            figure_rotation=preset.figure_rotation,
+            colorblind=preset.colorblind,
+            show_axes=preset.show_axes,
+            show_colorbar=preset.show_colorbar,
+            show_scale_bar=preset.show_scale_bar,
+            pixel_size_nm=float(preset.pixel_size),
+            scale_bar_length_um=preset.scale_bar_length_um,
+            scale_bar_location=preset.scale_bar_location,
+            scale_bar_color=preset.scale_bar_color,
+            nbins=preset.histo_nbins,
+            step_x=preset.stick_x,
+            step_y=preset.stick_y,
+            figure_extension=preset.figure_extension,
+        )
+        default_bounds = {
+            "Rho": (0.0, 180.0),
+            "Rho_contour": (0.0, 180.0),
+            "Rho_angle": (0.0, 180.0),
+            "Psi": (40.0, 180.0),
+            "Psi_contour": (40.0, 180.0),
+            "Eta": (0.0, 90.0),
+            "Eta_contour": (0.0, 90.0),
+            "S2": (0.0, 1.0),
+            "S2_contour": (0.0, 1.0),
+            "S4": (-1.0, 1.0),
+            "S4_contour": (-1.0, 1.0),
+            "S_SHG": (-1.0, 1.0),
+            "S_SHG_contour": (-1.0, 1.0),
+        }
+        save_comp, save_sticks, save_hist, save_int = preset.save_figures
+        if save_int:
+            plot_intensity(
+                result.datastack,
+                opts,
+                show_ui=False,
+                save_to_disk=True,
+                edge_contours=result.edge_contours,
+            )
+        for var in result.datastack.vars:
+            vmin, vmax = default_bounds.get(var.name, (0.0, 180.0))
+            if save_comp:
+                plot_composite(
+                    var, result.datastack, vmin, vmax, opts, show_ui=False, save_to_disk=True
+                )
+            if save_sticks:
+                plot_sticks(
+                    var, result.datastack, vmin, vmax, opts, show_ui=False, save_to_disk=True
+                )
+            if save_hist:
+                if result.per_roi and result.datastack.rois:
+                    for roi in result.datastack.rois:
+                        if roi.get("select"):
+                            plot_histogram(
+                                var,
+                                result.datastack,
+                                result.roi_map,
+                                vmin,
+                                vmax,
+                                opts,
+                                show_ui=False,
+                                save_to_disk=True,
+                                roi=roi,
+                            )
+                else:
+                    plot_histogram(
+                        var,
+                        result.datastack,
+                        result.roi_map,
+                        vmin,
+                        vmax,
+                        opts,
+                        show_ui=False,
+                        save_to_disk=True,
+                        roi=None,
+                    )
+
+    completed = 0
+    failed = 0
+    total = len(files)
+    for idx, stack_file in enumerate(files, start=1):
+        try:
+            result = process_single_stack(stack_file, config)
+            if save_any_figures:
+                _export_headless_figures(result)
+        except Exception as exc:
+            failed += 1
+            print(f"Error [{idx}/{total}] {stack_file.name}: {exc}", file=sys.stderr)
+            if not args.continue_on_error:
+                return 1
+            continue
+
+        completed += 1
         eff_params = result.params or params
         headers, rows = build_summary_rows(
             result.datastack, result.roi_map, eff_params, per_roi=result.per_roi
@@ -376,12 +541,6 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
                 f"[{idx}/{total}] {result.datastack.name} "
                 f"({len(rows)} row(s), ILow={eff_params.ilow:.1f}, dark={eff_params.dark:.1f})"
             )
-
-    try:
-        completed, _cancelled = run_batch_sequence(files, config, on_result=_on_result)
-    except Exception as exc:
-        print(f"Error: Batch analysis failed: {exc}", file=sys.stderr)
-        return 1
 
     if args.summary_csv and summary_headers:
         out_csv = Path(args.summary_csv).expanduser()
@@ -398,8 +557,9 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
             print(f"Saved summary statistics ({len(summary_rows)} rows) to {out_csv}")
 
     if not args.quiet:
-        print(f"Completed headless batch analysis of {completed}/{len(files)} stack(s).")
-    return 0
+        suffix = f" ({failed} failed)" if failed else ""
+        print(f"Completed headless batch analysis of {completed}/{total} stack(s){suffix}.")
+    return 1 if failed else 0
 
 
 def should_use_cli(argv: Sequence[str]) -> bool:

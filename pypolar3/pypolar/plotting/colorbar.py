@@ -224,6 +224,10 @@ def build_colorbar_figure(
 
     lim_lo, lim_hi = spec.allowed_bounds()
     vmin_check, vmax_check = spec.effective_range()
+    if vmin_check >= vmax_check:
+        raise ValueError(
+            f"Value range minimum ({vmin_check:g}) must be strictly less than maximum ({vmax_check:g})."
+        )
     if vmin_check < lim_lo or vmax_check > lim_hi:
         raise ValueError(
             f"Value range [{vmin_check:g}, {vmax_check:g}] for {spec.variable!r} "

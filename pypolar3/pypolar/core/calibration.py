@@ -77,6 +77,7 @@ class Calibration:
         self.name: str = " "
         self.offset_default: int = 0
         self.RhoPsi: Optional[np.ndarray] = None
+        self.RhoCosSinPsi: Optional[np.ndarray] = None
         self.xy: Optional[Tuple[np.ndarray, np.ndarray]] = None
         self.Kmat: Optional[np.ndarray] = None
         self.invKmat: Optional[np.ndarray] = None
@@ -203,16 +204,13 @@ class Calibration:
             variable_names=list(self.TARGET_VARIABLES),
             squeeze_me=True,
         )
-        self.RhoPsi = np.moveaxis(
-            np.stack(
-                (
-                    np.array(disk["RoTest"], dtype=np.float64),
-                    np.array(disk["PsiTest"], dtype=np.float64),
-                )
-            ),
-            0,
-            -1,
-        )
+        rho_deg = np.array(disk["RoTest"], dtype=np.float64)
+        psi_deg = np.array(disk["PsiTest"], dtype=np.float64)
+        self.RhoPsi = np.moveaxis(np.stack((rho_deg, psi_deg)), 0, -1)
+        # Precompute branch-cut-free axial representation (cos 2*rho, sin 2*rho, psi)
+        # so bilinear interpolation never averages across the 0/180 deg seam.
+        rad2 = np.deg2rad(2.0 * rho_deg)
+        self.RhoCosSinPsi = np.stack((np.cos(rad2), np.sin(rad2), psi_deg), axis=-1)
         grid = np.linspace(-1.0, 1.0, int(disk["NbMapValues"]), dtype=np.float64)
         self.xy = (grid, grid)
         self.name = disk_file.stem

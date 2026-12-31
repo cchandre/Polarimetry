@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import chain
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.interpolate import interpn
-from scipy.ndimage import uniform_filter
+from scipy.ndimage import distance_transform_edt, gaussian_filter, uniform_filter
 from scipy.signal import savgol_filter
 
 from pypolar.config import DEFAULT_CHI2_THRESHOLD
@@ -36,14 +35,26 @@ class AnalysisParams:
     beads_name: str = ""
     contrast_threshold: float = 0.04
     sigma: float = 1.6
+    bin_filter: str = "box"
+    poisson_irls: bool = False
+    gain: float = 1.0
 
 
-def bin_field(field: np.ndarray, bin_shape: Sequence[int]) -> np.ndarray:
-    """Apply a spatial uniform filter to a 3D ``(nangle, H, W)`` stack when needed."""
+def bin_field(
+    field: np.ndarray,
+    bin_shape: Sequence[int],
+    *,
+    filter_mode: str = "box",
+) -> np.ndarray:
+    """Apply a spatial boxcar or isotropic Gaussian filter to a 3D ``(nangle, H, W)`` stack."""
     bw, bh = int(bin_shape[0]), int(bin_shape[1])
-    if bw > 1 or bh > 1:
-        return uniform_filter(field, size=(1, bh, bw), mode="reflect")
-    return field
+    if bw <= 1 and bh <= 1:
+        return field
+    if str(filter_mode).strip().lower() == "gaussian":
+        sigma_y = max(0.0, 0.5 * (bh - 1))
+        sigma_x = max(0.0, 0.5 * (bw - 1))
+        return gaussian_filter(field, sigma=(0.0, sigma_y, sigma_x), mode="reflect")
+    return uniform_filter(field, size=(1, bh, bw), mode="reflect")
 
 
 def _fill_polygon_mask(shape: Tuple[int, int], vertices: np.ndarray) -> np.ndarray:
@@ -126,11 +137,12 @@ def get_slice_roi(
 def smooth_contours(
     contours: Sequence[np.ndarray], min_length: int, window_length: int
 ) -> List[np.ndarray]:
-    """Filter contours by minimum length and smooth them with a Savitzky-Golay filter."""
+    """Filter contours by minimum length and smooth them with a Savitzky-Golay filter.
+
+    Closed contours (endpoints within 2 px) use periodic ``mode='wrap'`` to avoid
+    flattening tangents at the closure point; open contours use ``mode='nearest'``.
+    """
     smoothed: List[np.ndarray] = []
-    # Savitzky-Golay requires an odd window_length > polyorder (3), but scipy
-    # also supports even windows in newer versions; keep exact behavior while
-    # ensuring window_length is at least 5 and does not exceed contour length.
     for contour in contours:
         if len(contour) >= min_length:
             pts = np.asarray(contour, dtype=float).reshape((-1, 2))
@@ -138,8 +150,16 @@ def smooth_contours(
             if win % 2 == 0:
                 win -= 1
             if win >= 5:
+                is_closed = (
+                    len(pts) >= 5
+                    and float(np.linalg.norm(pts[0] - pts[-1])) <= 1.5
+                )
                 pts = savgol_filter(
-                    pts, window_length=win, polyorder=3, mode="nearest", axis=0
+                    pts,
+                    window_length=win,
+                    polyorder=3,
+                    mode="wrap" if is_closed else "nearest",
+                    axis=0,
                 )
             smoothed.append(pts)
     return smoothed
@@ -151,7 +171,11 @@ def compute_contour_orientation_map(
     distance: int,
     layer_width: int,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Map contour tangent angles into a band of pixels around each contour.
+    """Map nearest-contour tangent angles into an exact Euclidean distance band.
+
+    Uses ``scipy.ndimage.distance_transform_edt`` in a single ``O(H * W)`` pass
+    so convex regions have zero pixel gaps and concave/intersecting contours
+    assign every pixel the tangent of its exact nearest contour point.
 
     Parameters
     ----------
@@ -160,34 +184,159 @@ def compute_contour_orientation_map(
     shape:
         Image ``(height, width)``.
     distance:
-        Offset distance (pixels) from the contour.
+        Inner Euclidean distance (pixels) from the contour.
     layer_width:
-        Width (pixels) of the analysis band on each side of the contour.
+        Width (pixels) of the analysis band beyond ``distance``.
     """
     height, width = shape
     rho_ct = np.full(shape, np.nan, dtype=float)
     x_ct = np.full(shape, np.nan, dtype=float)
     y_ct = np.full(shape, np.nan, dtype=float)
 
-    offsets = list(
-        chain(
-            range(-distance - layer_width, -distance + 1),
-            range(distance, distance + layer_width + 1),
-        )
-    )
+    seed_mask = np.zeros(shape, dtype=bool)
+    cos2_sum = np.zeros(shape, dtype=float)
+    sin2_sum = np.zeros(shape, dtype=float)
+
     for contour in contours:
-        angle, normal = angle_edge(contour)
-        for offset in offsets:
-            shift_x = np.clip(
-                np.rint(contour[:, 0] + offset * normal[:, 0]), 0, width - 1
-            ).astype(int)
-            shift_y = np.clip(
-                np.rint(contour[:, 1] + offset * normal[:, 1]), 0, height - 1
-            ).astype(int)
-            rho_ct[shift_y, shift_x] = angle
-            x_ct[shift_y, shift_x] = shift_x
-            y_ct[shift_y, shift_x] = shift_y
+        pts = np.asarray(contour, dtype=float).reshape((-1, 2))
+        if len(pts) < 2:
+            continue
+        angles, _ = angle_edge(pts)
+        cx = np.clip(np.rint(pts[:, 0]), 0, width - 1).astype(int)
+        cy = np.clip(np.rint(pts[:, 1]), 0, height - 1).astype(int)
+        rad2 = np.deg2rad(2.0 * angles)
+        np.add.at(cos2_sum, (cy, cx), np.cos(rad2))
+        np.add.at(sin2_sum, (cy, cx), np.sin(rad2))
+        seed_mask[cy, cx] = True
+
+    if not np.any(seed_mask):
+        return rho_ct, x_ct, y_ct
+
+    seed_angles = np.full(shape, np.nan, dtype=float)
+    seed_angles[seed_mask] = (
+        0.5 * np.rad2deg(np.arctan2(sin2_sum[seed_mask], cos2_sum[seed_mask]))
+    ) % 180.0
+
+    dist_map, nearest_idx = distance_transform_edt(
+        ~seed_mask, return_distances=True, return_indices=True
+    )
+    d_min = max(0.0, float(distance))
+    d_max = max(d_min, float(distance + layer_width))
+    band = (dist_map >= d_min) & (dist_map <= d_max)
+    if np.any(band):
+        ny_idx = nearest_idx[0][band]
+        nx_idx = nearest_idx[1][band]
+        rho_ct[band] = seed_angles[ny_idx, nx_idx]
+        yy, xx = np.indices(shape, dtype=float)
+        x_ct[band] = xx[band]
+        y_ct[band] = yy[band]
     return rho_ct, x_ct, y_ct
+
+
+def _refine_harmonic_poisson_irls(
+    field: np.ndarray,
+    field_fit: np.ndarray,
+    alpha_rad: np.ndarray,
+    has_fourth: bool,
+    *,
+    n_iters: int = 3,
+) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], np.ndarray]:
+    """Refine harmonic Fourier coefficients via vectorized Poisson IRLS (MLE).
+
+    Solves weighted least squares with inverse-variance weights ``w_k = 1 / I_hat_k``
+    per pixel across ``n_iters`` iterations, initialized from the closed-form OLS
+    projection. Pixels where IRLS produces non-positive intensities retain their
+    OLS fit cleanly.
+    """
+    nangle, h, w = field.shape
+    cols = [
+        np.ones(nangle, dtype=np.float64),
+        np.cos(2.0 * alpha_rad),
+        np.sin(2.0 * alpha_rad),
+    ]
+    if has_fourth:
+        cols.extend([np.cos(4.0 * alpha_rad), np.sin(4.0 * alpha_rad)])
+    X = np.column_stack(cols)  # (K, P)
+    p_dim = X.shape[1]
+
+    y_flat = field.reshape(nangle, -1)  # (K, M)
+    fit_flat = field_fit.reshape(nangle, -1).copy()  # (K, M)
+    active = np.all(np.isfinite(y_flat), axis=0) & (np.mean(y_flat, axis=0) > 0.0)
+    if not np.any(active):
+        a0 = np.mean(field, axis=0)
+        a0 = np.where(a0 == 0, np.nan, a0)
+        e2 = np.exp(2j * alpha_rad)
+        a2 = divide_ext((2.0 / nangle) * np.einsum("ijk,i...->jk", field, e2), a0)
+        a4 = (
+            divide_ext((2.0 / nangle) * np.einsum("ijk,i...->jk", field, e2**2), a0)
+            if has_fourth
+            else None
+        )
+        return a0, a2, a4, field_fit
+
+    Y = y_flat[:, active]  # (K, M_act)
+    mu = np.maximum(fit_flat[:, active], 1.0)
+    eye_reg = 1e-12 * np.eye(p_dim, dtype=np.float64)
+    coeffs: Optional[np.ndarray] = None
+
+    for _ in range(max(1, int(n_iters))):
+        weights = 1.0 / np.maximum(mu, 1e-3)  # (K, M_act)
+        # Normal equations: (X^T W X) c = X^T W y
+        A = np.einsum("kp,km,kq->mpq", X, weights, X) + eye_reg
+        b = np.einsum("kp,km->mp", X, weights * Y)
+        try:
+            cand = np.linalg.solve(A, b[..., np.newaxis])[..., 0]  # (M_act, P)
+        except np.linalg.LinAlgError:
+            break
+        cand_mu = X @ cand.T  # (K, M_act)
+        ok = np.all(np.isfinite(cand_mu) & (cand_mu > 0.0), axis=0) & (cand[:, 0] > 0.0)
+        if not np.any(ok):
+            break
+        if coeffs is None:
+            coeffs = np.full((Y.shape[1], p_dim), np.nan, dtype=np.float64)
+        coeffs[ok] = cand[ok]
+        mu[:, ok] = cand_mu[:, ok]
+
+    # Build output maps, falling back to OLS wherever IRLS did not converge positively
+    e2 = np.exp(2j * alpha_rad)
+    a0_ols = np.mean(field, axis=0)
+    a0_ols = np.where(a0_ols == 0, np.nan, a0_ols)
+    a2_ols = divide_ext((2.0 / nangle) * np.einsum("ijk,i...->jk", field, e2), a0_ols)
+    a4_ols = (
+        divide_ext((2.0 / nangle) * np.einsum("ijk,i...->jk", field, e2**2), a0_ols)
+        if has_fourth
+        else None
+    )
+
+    if coeffs is None:
+        return a0_ols, a2_ols, a4_ols, field_fit
+
+    good_act = np.all(np.isfinite(coeffs), axis=1) & (coeffs[:, 0] > 0.0)
+    if not np.any(good_act):
+        return a0_ols, a2_ols, a4_ols, field_fit
+
+    active_indices = np.flatnonzero(active)
+    good_indices = active_indices[good_act]
+    c_good = coeffs[good_act]
+
+    a0_flat = a0_ols.reshape(-1).copy()
+    a2_flat = a2_ols.reshape(-1).copy()
+    a0_flat[good_indices] = c_good[:, 0]
+    a2_flat[good_indices] = (c_good[:, 1] + 1j * c_good[:, 2]) / c_good[:, 0]
+
+    a4_out: Optional[np.ndarray] = None
+    if has_fourth and a4_ols is not None:
+        a4_flat = a4_ols.reshape(-1).copy()
+        a4_flat[good_indices] = (c_good[:, 3] + 1j * c_good[:, 4]) / c_good[:, 0]
+        a4_out = a4_flat.reshape(h, w)
+
+    fit_flat[:, good_indices] = X @ c_good.T
+    return (
+        a0_flat.reshape(h, w),
+        a2_flat.reshape(h, w),
+        a4_out,
+        fit_flat.reshape(nangle, h, w),
+    )
 
 
 def _compute_harmonic_fit(
@@ -197,11 +346,21 @@ def _compute_harmonic_fit(
     polar_dir: str,
     offset_angle: float,
     chi2threshold: float,
+    *,
+    poisson_irls: bool = False,
+    irls_iters: int = 3,
+    gain: float = 1.0,
 ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], np.ndarray, np.ndarray, np.ndarray]:
-    """Perform 2nd- (and for nonlinear methods 4th-) harmonic Fourier projection."""
+    """Perform 2nd- (and for nonlinear methods 4th-) harmonic Fourier projection.
+
+    Optionally refines coefficients with vectorized Poisson IRLS (``poisson_irls=True``)
+    for shot-noise-limited low-photon stacks and scales Pearson ``chi2`` by ``gain``
+    (e-/ADU).
+    """
     polardir = -1 if polar_dir == "clockwise" else 1
     alpha = polardir * np.linspace(0, 180, nangle, endpoint=False) + offset_angle
-    e2 = np.exp(2j * np.deg2rad(alpha))
+    alpha_rad = np.deg2rad(alpha)
+    e2 = np.exp(2j * alpha_rad)
     a0 = np.mean(field, axis=0)
     a0 = np.where(a0 == 0, np.nan, a0)
 
@@ -209,17 +368,24 @@ def _compute_harmonic_fit(
     field_fit = a0 + (a2 * e2.conj()[:, np.newaxis, np.newaxis]).real
     a2 = divide_ext(a2, a0)
 
+    has_fourth = method in ("CARS", "SRS", "SHG", "2PF")
     a4: Optional[np.ndarray] = None
-    if method in ("CARS", "SRS", "SHG", "2PF"):
+    if has_fourth:
         e4 = e2**2
         a4 = (2.0 / nangle) * np.einsum("ijk,i...->jk", field, e4)
         field_fit += (a4[np.newaxis] * e4.conj()[:, np.newaxis, np.newaxis]).real
         a4 = divide_ext(a4, a0)
 
+    if poisson_irls:
+        a0, a2, a4, field_fit = _refine_harmonic_poisson_irls(
+            field, field_fit, alpha_rad, has_fourth, n_iters=irls_iters
+        )
+
+    eff_gain = float(gain) if np.isfinite(gain) and gain > 0.0 else 1.0
     valid_mask = np.all((field_fit > 0) & np.isfinite(field_fit), axis=0)
     with np.errstate(divide="ignore", invalid="ignore"):
-        chi2 = np.mean((field - field_fit) ** 2 / field_fit, axis=0)
-    fit_mask = valid_mask & (chi2 <= chi2threshold) & (chi2 > 0)
+        chi2 = eff_gain * np.mean((field - field_fit) ** 2 / field_fit, axis=0)
+    fit_mask = valid_mask & (chi2 <= chi2threshold) & (chi2 >= 0)
     return a0, a2, a4, field_fit, chi2, fit_mask
 
 
@@ -236,6 +402,8 @@ def compute_fields(
     rotation: float = 0.0,
     for_calib: bool = False,
     chi2threshold: float = DEFAULT_CHI2_THRESHOLD,
+    poisson_irls: bool = False,
+    gain: float = 1.0,
 ) -> DataStack:
     """Compute polarimetry observable maps (Rho, Psi, Eta, S2, S4, S_SHG) in-place.
 
@@ -295,6 +463,8 @@ def compute_fields(
             polar_dir,
             offset_angle,
             chi2threshold,
+            poisson_irls=poisson_irls,
+            gain=gain,
         )
         mask &= fit_mask
     elif method.startswith("4POLAR"):
@@ -308,17 +478,19 @@ def compute_fields(
             )
         is_3d = "3D" in method
         mat = np.einsum("ij,j...->i...", calibration.invKmat, field)
-        s = mat[0] + mat[1] + (mat[2] if is_3d else 0.0)
-        s_safe = np.where(s == 0, np.nan, s)
-        pxy = (mat[0] - mat[1]) / s_safe
-        puv = (2.0 * mat[3 if is_3d else 2]) / s_safe
-        if is_3d:
-            pzz = mat[2] / s_safe
-            lam = (1.0 - (pzz + np.sqrt(puv**2 + pxy**2))) / 2.0
-        else:
-            pzz = None
-            p2d = np.sqrt(puv**2 + pxy**2)
-            lam = (1.0 - p2d) / (3.0 - p2d)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            s = mat[0] + mat[1] + (mat[2] if is_3d else 0.0)
+            s_safe = np.where(s == 0, np.nan, s)
+            pxy = (mat[0] - mat[1]) / s_safe
+            puv = (2.0 * mat[3 if is_3d else 2]) / s_safe
+            if is_3d:
+                pzz = mat[2] / s_safe
+                lam = (1.0 - (pzz + np.sqrt(puv**2 + pxy**2))) / 2.0
+            else:
+                pzz = None
+                p2d = np.sqrt(puv**2 + pxy**2)
+                denom_2d = 3.0 - p2d
+                lam = np.where(denom_2d == 0, np.nan, (1.0 - p2d) / denom_2d)
         a0 = np.mean(field, axis=0)
         a0 = np.where(a0 == 0, np.nan, a0)
     else:
@@ -330,13 +502,29 @@ def compute_fields(
         assert a2 is not None
         coords = a2[mask].view(float).reshape(-1, 2)
         if coords.size > 0:
-            rho, psi = interpn(
+            # Interpolate (cos 2*rho, sin 2*rho, psi) to avoid branch-cut averaging
+            # artifacts across the rho = 0 / 180 deg discontinuity.
+            rho_cs_psi = getattr(calibration, "RhoCosSinPsi", None)
+            if rho_cs_psi is None:
+                rho_grid = np.asarray(calibration.RhoPsi[..., 0], dtype=np.float64)
+                psi_grid = np.asarray(calibration.RhoPsi[..., 1], dtype=np.float64)
+                rad2 = np.deg2rad(2.0 * rho_grid)
+                rho_cs_psi = np.stack((np.cos(rad2), np.sin(rad2), psi_grid), axis=-1)
+            cos2, sin2, psi = interpn(
                 calibration.xy,
-                calibration.RhoPsi,
+                rho_cs_psi,
                 coords,
                 bounds_error=False,
                 fill_value=np.nan,
             ).T
+            with np.errstate(invalid="ignore"):
+                rho = (0.5 * np.rad2deg(np.arctan2(sin2, cos2))) % 180.0
+                valid_vec = (
+                    np.isfinite(cos2)
+                    & np.isfinite(sin2)
+                    & (np.hypot(cos2, sin2) > 1e-6)
+                )
+            rho = np.where(valid_vec, rho, np.nan)
             ixgrid = mask.nonzero()
             rho_.values[ixgrid] = rho
             finite_rho = np.isfinite(rho_.values)
@@ -438,9 +626,9 @@ def compute_fields(
         field[:, ~mask] = np.nan
         field_fit[:, ~mask] = np.nan
         chi2[~mask] = np.nan
-        datastack.field = field
-        datastack.field_fit = field_fit
-        datastack.chi2 = chi2
+        datastack.field = field.astype(np.float32, copy=False)
+        datastack.field_fit = field_fit.astype(np.float32, copy=False)
+        datastack.chi2 = chi2.astype(np.float32, copy=False)
 
     return datastack
 

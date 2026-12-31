@@ -100,7 +100,12 @@ class Stack:
         return uniform_filter(intensity, size=(bh, bw), mode="reflect")
 
     def compute_dark(self, size_cell: int = DEFAULT_DARK_CELL_SIZE) -> float:
-        """Estimate the dark background level from the darkest image cell."""
+        """Estimate the dark background level from the darkest image cell across all angles.
+
+        Uses the angle-averaged intensity per cell (avoiding bias from structures
+        polarized along angle 0) and the median of non-zero pixels inside the
+        darkest cell (robust to hot pixels and cosmic rays).
+        """
         if self.values.size == 0:
             return 0.0
         cell = min(size_cell, self.height, self.width)
@@ -109,9 +114,8 @@ class Stack:
         ny, nx = self.height // cell, self.width // cell
         view = self.values[:, : ny * cell, : nx * cell]
         blocks = view.reshape(self.nangle, ny, cell, nx, cell)
-        first_angle_blocks = blocks[0]
-        masked_blocks = np.ma.masked_equal(first_angle_blocks, 0)
-        m_im_cg = masked_blocks.mean(axis=(1, 3))
+        masked_blocks = np.ma.masked_equal(blocks, 0)
+        m_im_cg = masked_blocks.mean(axis=(0, 2, 4))
         if np.ma.is_masked(m_im_cg) and m_im_cg.count() == 0:
             return 0.0
         ind_i, ind_j = np.unravel_index(int(np.argmin(m_im_cg)), m_im_cg.shape)
@@ -119,7 +123,7 @@ class Stack:
         final_mask = np.ma.masked_equal(darkest_block_all_angles, 0)
         if final_mask.count() == 0:
             return 0.0
-        return float(final_mask.mean())
+        return float(np.ma.median(final_mask))
 
 
 class DataStack:

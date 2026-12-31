@@ -317,7 +317,11 @@ def process_single_stack(
             )
         field[[1, 2]] = field[[2, 1]]
 
-    field = bin_field(field, (params.bin_width, params.bin_height))
+    field = bin_field(
+        field,
+        (params.bin_width, params.bin_height),
+        filter_mode=params.bin_filter,
+    )
 
     # Optional edge contours
     contours = (
@@ -354,6 +358,9 @@ def process_single_stack(
         beads_name=params.beads_name,
         contrast_threshold=params.contrast_threshold,
         sigma=params.sigma,
+        bin_filter=params.bin_filter,
+        poisson_irls=params.poisson_irls,
+        gain=params.gain,
     )
 
     compute_fields(
@@ -368,6 +375,8 @@ def process_single_stack(
         reference_angle=run_params.reference_angle,
         rotation=run_params.stick_rotation,
         for_calib=False,
+        poisson_irls=run_params.poisson_irls,
+        gain=run_params.gain,
     )
 
     # Headless data exports (safe off the GUI thread)

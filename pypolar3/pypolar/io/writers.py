@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import csv
-import pickle
+import io
+import json
+import logging
+import os
 import re
+import tempfile
+import zipfile
 from collections import defaultdict
 from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-import joblib
 import numpy as np
 import roifile
 import tifffile
@@ -18,7 +22,7 @@ from PIL import Image
 from scipy.io import loadmat, savemat
 from scipy.ndimage import rotate
 
-from pypolar.config import MERGEABLE_VARIABLES
+from pypolar.config import MERGEABLE_VARIABLES, __version__
 from pypolar.core.analysis import (
     AnalysisParams,
     compute_statistics_row,
@@ -28,6 +32,64 @@ from pypolar.core.analysis import (
 from pypolar.core.math_utils import adjust, clamp_crop_limits
 from pypolar.core.models import DataStack, Stack, Variable
 
+logger = logging.getLogger(__name__)
+
+PYROI_FORMAT = "pypolar-pyroi"
+PYREG_FORMAT = "pypolar-pyreg"
+
+
+def _atomic_write_bytes(target: Path, data: bytes, prefix: str = ".pypolar_tmp_") -> Path:
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(target.parent),
+            prefix=prefix,
+            suffix=target.suffix,
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(data)
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return target
+
+
+def _serialize_roi_entry(roi: Dict[str, Any], default_indx: int) -> Dict[str, Any]:
+    verts = roi.get("vertices")
+    verts_list = (
+        np.asarray(verts, dtype=float).tolist() if verts is not None else [[], []]
+    )
+    lbl = roi.get("label")
+    lbl_list = list(lbl) if isinstance(lbl, (tuple, list)) else None
+    raw_ilow = roi.get("ILow", "")
+    ilow_val: Any = (
+        raw_ilow if isinstance(raw_ilow, (int, float)) else str(raw_ilow or "")
+    )
+    entry: Dict[str, Any] = {
+        "indx": int(roi.get("indx", default_indx)),
+        "label": lbl_list,
+        "vertices": verts_list,
+        "ILow": ilow_val,
+        "label 1": str(roi.get("label 1", "")),
+        "label 2": str(roi.get("label 2", "")),
+        "label 3": str(roi.get("label 3", "")),
+        "select": bool(roi.get("select", True)),
+    }
+    if "shape" in roi and roi["shape"] is not None:
+        entry["shape"] = str(roi["shape"])
+    if "angle" in roi and roi["angle"] is not None:
+        entry["angle"] = float(roi["angle"])
+    return entry
+
 
 def save_mask_png(array: np.ndarray, file: Path) -> None:
     """Save a non-empty uint8 mask array as a ``.png`` file."""
@@ -36,10 +98,25 @@ def save_mask_png(array: np.ndarray, file: Path) -> None:
 
 
 def save_rois_pyroi(rois: Sequence[Dict[str, Any]], file: Path) -> None:
-    """Serialize ROIs to a ``.pyroi`` pickle file."""
-    if any(rois):
-        with Path(file).with_suffix(".pyroi").open("wb") as fh:
-            pickle.dump(list(rois), fh, protocol=pickle.HIGHEST_PROTOCOL)
+    """Serialize ROIs atomically to a portable JSON ``.pyroi`` file."""
+    valid_rois = [r for r in rois if r]
+    if not valid_rois:
+        return
+    payload = {
+        "format": PYROI_FORMAT,
+        "format_version": 1,
+        "pypolar_version": __version__,
+        "rois": [
+            _serialize_roi_entry(r, idx)
+            for idx, r in enumerate(valid_rois, start=1)
+        ],
+    }
+    out_path = Path(file).with_suffix(".pyroi")
+    _atomic_write_bytes(
+        out_path,
+        (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+        prefix=".pyroi_tmp_",
+    )
 
 
 def roi_pypolar_to_imagej(
@@ -97,9 +174,36 @@ def save_rois_imagej(
 
 
 def save_registration(registration: Dict[str, Any], file: Path) -> None:
-    """Save a 4POLAR registration dictionary to a ``.pyreg`` file."""
-    with Path(file).with_suffix(".pyreg").open("wb") as fh:
-        joblib.dump(registration, fh)
+    """Save a 4POLAR registration dictionary atomically as a portable ZIP ``.pyreg`` file."""
+    out_path = Path(file).with_suffix(".pyreg")
+    centers = np.asarray(registration["centers"], dtype=np.float64)
+    homographies = [
+        np.asarray(h, dtype=np.float64) for h in registration["homographies"]
+    ]
+    manifest: Dict[str, Any] = {
+        "format": PYREG_FORMAT,
+        "format_version": 1,
+        "pypolar_version": __version__,
+        "name_beads": str(registration.get("name_beads", "")),
+        "radius": int(np.asarray(registration["radius"]).item()),
+        "homography_count": len(homographies),
+    }
+    arrays: Dict[str, np.ndarray] = {"centers": centers}
+    for idx, h in enumerate(homographies):
+        arrays[f"homography_{idx}"] = h
+
+    npz_buf = io.BytesIO()
+    np.savez(npz_buf, **arrays)
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(
+        zip_buf, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6
+    ) as zf:
+        zf.writestr(
+            "manifest.json",
+            json.dumps(manifest, indent=2, ensure_ascii=False).encode("utf-8"),
+        )
+        zf.writestr("arrays.npz", npz_buf.getvalue())
+    _atomic_write_bytes(out_path, zip_buf.getvalue(), prefix=".pyreg_tmp_")
 
 
 def save_figure(fig: Any, file: Path, extension: str) -> None:
@@ -238,8 +342,8 @@ def save_stack_mat(
         "polarimetry": method,
         "file": str(datastack.file),
         "date": date.today().strftime("%B %d, %Y"),
-        "X": datastack.xmap[std_filter].astype(np.uint16),
-        "Y": datastack.ymap[std_filter].astype(np.uint16),
+        "X": datastack.xmap[std_filter].astype(np.uint32),
+        "Y": datastack.ymap[std_filter].astype(np.uint32),
     }
 
     ct_filter: Optional[np.ndarray] = None
@@ -247,8 +351,8 @@ def save_stack_mat(
         rho_ct = datastack.get_var("Rho_contour")
         if rho_ct is not None:
             ct_filter = mask & np.isfinite(rho_ct.values)
-            payload["X_contour"] = datastack.xct[ct_filter].astype(np.uint16)
-            payload["Y_contour"] = datastack.yct[ct_filter].astype(np.uint16)
+            payload["X_contour"] = datastack.xct[ct_filter].astype(np.uint32)
+            payload["Y_contour"] = datastack.yct[ct_filter].astype(np.uint32)
 
     for var in datastack.vars:
         if "_contour" in var.name:
@@ -319,13 +423,13 @@ def append_stats_excel(
         worksheet.title = safe_title
         worksheet.append(expected_header)
 
-    if per_roi:
-        for roi in datastack.rois:
-            if roi.get("select"):
-                row, _ = compute_statistics_row(
-                    datastack, roi_map, params, roi=roi
-                )
-                worksheet.append(row)
+    selected_rois = [roi for roi in datastack.rois if roi.get("select")]
+    if per_roi and selected_rois:
+        for roi in selected_rois:
+            row, _ = compute_statistics_row(
+                datastack, roi_map, params, roi=roi
+            )
+            worksheet.append(row)
     else:
         row, _ = compute_statistics_row(datastack, roi_map, params, roi=None)
         worksheet.append(row)
@@ -432,10 +536,17 @@ def merge_mat_files(
     for mat_file in sorted(folder.glob("*.mat")):
         if mat_file.name.startswith(".") or mat_file.name.endswith("_ConcatHisto.mat"):
             continue
-        tempdata = loadmat(str(mat_file))
+        try:
+            tempdata = loadmat(str(mat_file))
+        except Exception as exc:
+            logger.warning("Skipping unreadable .mat file '%s': %s", mat_file.name, exc)
+            continue
         for var, vals in tempdata.items():
             if var in goodvars:
-                flat_vals = np.asarray(vals, dtype=float).ravel()
+                try:
+                    flat_vals = np.asarray(vals, dtype=float).ravel()
+                except (TypeError, ValueError):
+                    continue
                 if var not in data:
                     vars_collected.append(var)
                 data[var].extend(flat_vals.tolist())
@@ -465,28 +576,32 @@ def merge_csv_files(folder: Path) -> Tuple[Dict[str, np.ndarray], List[str]]:
     file_rows_list: List[Tuple[List[str], np.ndarray]] = []
     common_vars: Optional[set] = None
     for csv_file in csv_files:
-        with csv_file.open("r", encoding="utf-8", newline="") as fh:
-            reader = csv.reader(fh)
-            next(reader, None)  # skip metadata header line
-            var_names = next(reader, None)
-            rows = list(reader)
-            if not (var_names and rows):
-                continue
-            valid_vars = set(var_names) & goodvars
-            if not valid_vars:
-                continue
-            try:
-                arr = np.array(rows, dtype=float)
-            except ValueError:
-                continue
-            if arr.ndim != 2 or arr.shape[1] != len(var_names):
-                continue
-            file_rows_list.append((var_names, arr))
-            common_vars = (
-                valid_vars
-                if common_vars is None
-                else common_vars.intersection(valid_vars)
-            )
+        try:
+            with csv_file.open("r", encoding="utf-8", newline="") as fh:
+                reader = csv.reader(fh)
+                next(reader, None)  # skip metadata header line
+                var_names = next(reader, None)
+                rows = list(reader)
+        except Exception as exc:
+            logger.warning("Skipping unreadable .csv file '%s': %s", csv_file.name, exc)
+            continue
+        if not (var_names and rows):
+            continue
+        valid_vars = set(var_names) & goodvars
+        if not valid_vars:
+            continue
+        try:
+            arr = np.array(rows, dtype=float)
+        except ValueError:
+            continue
+        if arr.ndim != 2 or arr.shape[1] != len(var_names):
+            continue
+        file_rows_list.append((var_names, arr))
+        common_vars = (
+            valid_vars
+            if common_vars is None
+            else common_vars.intersection(valid_vars)
+        )
 
     if not common_vars:
         return {}, []

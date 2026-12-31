@@ -130,7 +130,21 @@ def compute_scale_bar_spec(
     return (best_nm / float(pixel_size_nm), format_scale_bar_label(best_nm))
 
 
-def remove_scale_bar(ax: plt.Axes) -> bool:
+def _disconnect_scale_bar_callbacks(ax: plt.Axes) -> None:
+    cids = getattr(ax, "_pypolar_scalebar_cids", None)
+    if not cids:
+        return
+    callbacks = getattr(ax, "callbacks", None)
+    if callbacks is not None:
+        for cid in cids:
+            try:
+                callbacks.disconnect(cid)
+            except Exception:
+                pass
+    ax._pypolar_scalebar_cids = ()  # type: ignore[attr-defined]
+
+
+def remove_scale_bar(ax: plt.Axes, *, clear_config: bool = True) -> bool:
     """Remove any PyPOLAR scale bar previously attached to ``ax``."""
     removed = False
     existing = getattr(ax, "_pypolar_scalebar", None)
@@ -148,7 +162,30 @@ def remove_scale_bar(ax: plt.Axes) -> bool:
                 removed = True
             except (ValueError, NotImplementedError):
                 pass
+    if clear_config:
+        ax._pypolar_scalebar_cfg = None  # type: ignore[attr-defined]
+        _disconnect_scale_bar_callbacks(ax)
     return removed
+
+
+def refresh_scale_bar_if_attached(ax: plt.Axes) -> Optional[AnchoredSizeBar]:
+    """Recompute and redraw the calibrated scale bar on ``ax`` if one is active."""
+    cfg = getattr(ax, "_pypolar_scalebar_cfg", None)
+    if not cfg or getattr(ax, "_pypolar_scalebar_updating", False):
+        return None
+    pixel_size_nm, length_um, location, color = cfg
+    return apply_scale_bar(
+        ax,
+        show=True,
+        pixel_size_nm=pixel_size_nm,
+        length_um=length_um,
+        location=location,
+        color=color,
+    )
+
+
+def _on_scalebar_axes_limits_changed(ax: plt.Axes) -> None:
+    refresh_scale_bar_if_attached(ax)
 
 
 def apply_scale_bar(
@@ -160,57 +197,86 @@ def apply_scale_bar(
     location: str = "lower right",
     color: str = "white",
 ) -> Optional[AnchoredSizeBar]:
-    """Add, update, or remove a calibrated :class:`AnchoredSizeBar` on ``ax``."""
-    remove_scale_bar(ax)
-    if not show or pixel_size_nm <= 0:
-        return None
+    """Add, update, or remove a calibrated :class:`AnchoredSizeBar` on ``ax``.
 
-    x0, x1 = ax.get_xlim()
-    y0, y1 = ax.get_ylim()
-    width_px = abs(float(x1) - float(x0))
-    height_px = abs(float(y1) - float(y0))
-    spec = compute_scale_bar_spec(width_px, pixel_size_nm, length_um=length_um)
-    if spec is None:
-        return None
-    bar_px, label = spec
+    Automatically tracks ``xlim_changed`` / ``ylim_changed`` so interactive
+    toolbar zoom, pan, and Home reset always keep the scale bar calibrated to
+    the visible field of view.
+    """
+    if getattr(ax, "_pypolar_scalebar_updating", False):
+        return getattr(ax, "_pypolar_scalebar", None)
+    ax._pypolar_scalebar_updating = True  # type: ignore[attr-defined]
+    try:
+        if not show or pixel_size_nm <= 0:
+            remove_scale_bar(ax, clear_config=True)
+            return None
 
-    loc_norm = (location or "lower right").strip().lower()
-    if loc_norm not in SCALE_BAR_LOCATIONS:
-        loc_norm = "lower right"
-    fg_color = resolve_scale_bar_color(color)
-    r, g, b = to_rgb(fg_color)
-    luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
-    stroke_color = "#000000" if luminance > 0.45 else "#FFFFFF"
+        remove_scale_bar(ax, clear_config=False)
 
-    bar_height = max(0.6, 0.008 * height_px)
-    scalebar = AnchoredSizeBar(
-        ax.transData,
-        bar_px,
-        label,
-        loc=loc_norm,
-        pad=0.55,
-        borderpad=0.6,
-        sep=4,
-        frameon=False,
-        size_vertical=bar_height,
-        color=fg_color,
-        fontproperties=FontProperties(size=10, weight="bold"),
-        label_top=True,
-    )
-    scalebar.set_gid(_SCALE_BAR_GID)
-    scalebar.set_zorder(10)
-    txt = getattr(getattr(scalebar, "txt_label", None), "_text", None)
-    if txt is not None:
-        txt.set_path_effects(
-            [
-                patheffects.withStroke(
-                    linewidth=2.2, foreground=stroke_color, alpha=0.65
-                )
-            ]
+        x0, x1 = ax.get_xlim()
+        y0, y1 = ax.get_ylim()
+        width_px = abs(float(x1) - float(x0))
+        height_px = abs(float(y1) - float(y0))
+        spec = compute_scale_bar_spec(width_px, pixel_size_nm, length_um=length_um)
+        if spec is None:
+            return None
+        bar_px, label = spec
+
+        loc_norm = (location or "lower right").strip().lower()
+        if loc_norm not in SCALE_BAR_LOCATIONS:
+            loc_norm = "lower right"
+        fg_color = resolve_scale_bar_color(color)
+        r, g, b = to_rgb(fg_color)
+        luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        stroke_color = "#000000" if luminance > 0.45 else "#FFFFFF"
+
+        bar_height = max(0.6, 0.008 * height_px)
+        scalebar = AnchoredSizeBar(
+            ax.transData,
+            bar_px,
+            label,
+            loc=loc_norm,
+            pad=0.55,
+            borderpad=0.6,
+            sep=4,
+            frameon=False,
+            size_vertical=bar_height,
+            color=fg_color,
+            fontproperties=FontProperties(size=10, weight="bold"),
+            label_top=True,
         )
-    ax.add_artist(scalebar)
-    ax._pypolar_scalebar = scalebar  # type: ignore[attr-defined]
-    return scalebar
+        scalebar.set_gid(_SCALE_BAR_GID)
+        scalebar.set_zorder(10)
+        txt = getattr(getattr(scalebar, "txt_label", None), "_text", None)
+        if txt is not None:
+            txt.set_path_effects(
+                [
+                    patheffects.withStroke(
+                        linewidth=2.2, foreground=stroke_color, alpha=0.65
+                    )
+                ]
+            )
+        ax.add_artist(scalebar)
+        ax._pypolar_scalebar = scalebar  # type: ignore[attr-defined]
+        ax._pypolar_scalebar_cfg = (  # type: ignore[attr-defined]
+            float(pixel_size_nm),
+            float(length_um),
+            loc_norm,
+            color,
+        )
+        if not getattr(ax, "_pypolar_scalebar_cids", None):
+            callbacks = getattr(ax, "callbacks", None)
+            if callbacks is not None:
+                cid_x = callbacks.connect(
+                    "xlim_changed", _on_scalebar_axes_limits_changed
+                )
+                cid_y = callbacks.connect(
+                    "ylim_changed", _on_scalebar_axes_limits_changed
+                )
+                ax._pypolar_scalebar_cids = (cid_x, cid_y)  # type: ignore[attr-defined]
+        return scalebar
+    finally:
+        ax._pypolar_scalebar_updating = False  # type: ignore[attr-defined]
 
 
 def _apply_scale_bar_from_options(ax: plt.Axes, options: PlotOptions) -> None:

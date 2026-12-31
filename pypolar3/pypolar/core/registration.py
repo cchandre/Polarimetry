@@ -34,11 +34,15 @@ class RegistrationError(ValueError):
         *,
         reasons: Sequence[str] = (),
         suggestions: Sequence[str] = (),
+        partial_quads: Optional[Dict[int, Tuple[np.ndarray, float, float, np.ndarray]]] = None,
     ) -> None:
         self.summary = summary.strip()
         self.reasons: Tuple[str, ...] = tuple(r.strip() for r in reasons if r.strip())
         self.suggestions: Tuple[str, ...] = tuple(
             s.strip() for s in suggestions if s.strip()
+        )
+        self.partial_quads: Dict[int, Tuple[np.ndarray, float, float, np.ndarray]] = (
+            dict(partial_quads) if partial_quads else {}
         )
         super().__init__(self.format_message())
 
@@ -114,18 +118,38 @@ def registration_score(
 
 
 def _warp_perspective_image(
-    im: np.ndarray, homography: np.ndarray, shape: Tuple[int, int]
+    im: np.ndarray,
+    homography: np.ndarray,
+    shape: Tuple[int, int],
+    *,
+    interpolation: str = "linear",
 ) -> np.ndarray:
     """Warp ``im`` with 3x3 ``homography`` to output ``shape=(height, width)``.
 
     Uses ``cv2.warpPerspective`` when OpenCV is available, falling back to
-    SciPy ``map_coordinates`` for headless/test environments.
+    SciPy ``map_coordinates`` for headless/test environments. Supports
+    ``interpolation='linear'`` (fast, used during optimization) and
+    ``interpolation='cubic'`` (sharper, used for final 4POLAR intensity warping,
+    clamping negative overshoot to 0 for non-negative intensity images).
     """
     height, width = shape
+    use_cubic = str(interpolation).strip().lower() == "cubic"
+    non_negative = bool(
+        im.size > 0 and np.isfinite(im).any() and float(np.nanmin(im)) >= 0.0
+    )
     try:
         import cv2
 
-        return cv2.warpPerspective(im, np.asarray(homography, dtype=np.float64), (width, height))
+        flags = cv2.INTER_CUBIC if use_cubic else cv2.INTER_LINEAR
+        warped = cv2.warpPerspective(
+            im,
+            np.asarray(homography, dtype=np.float64),
+            (width, height),
+            flags=flags,
+        )
+        if use_cubic and non_negative and np.issubdtype(warped.dtype, np.floating):
+            warped = np.maximum(warped, 0.0)
+        return warped
     except ImportError:
         try:
             h_inv = np.linalg.inv(np.asarray(homography, dtype=np.float64))
@@ -139,10 +163,12 @@ def _warp_perspective_image(
         warped = map_coordinates(
             im.astype(np.float64),
             [src_y, src_x],
-            order=1,
+            order=3 if use_cubic else 1,
             mode="constant",
             cval=0.0,
         )
+        if use_cubic and non_negative:
+            warped = np.maximum(warped, 0.0)
         if np.issubdtype(im.dtype, np.integer):
             info = np.iinfo(im.dtype)
             return np.clip(warped, info.min, info.max).astype(im.dtype)
@@ -181,9 +207,17 @@ def evaluate_homography(
     return mand, pcc, warped
 
 
-def _perturb_homography(base_h: np.ndarray, delta: np.ndarray) -> np.ndarray:
-    """Apply an 8-DOF perturbation centered at image origin to ``base_h``."""
-    # Scale translation directly in pixels; scale linear & projective terms smoothly
+def _perturb_homography(
+    base_h: np.ndarray,
+    delta: np.ndarray,
+    center: Optional[Tuple[float, float]] = None,
+) -> np.ndarray:
+    """Apply an 8-DOF perturbation to ``base_h``, optionally pivoted at ``center``.
+
+    Centering the perturbation at ``(W/2, H/2)`` decouples scale, rotation, and
+    projective tilt from translation so derivative-free refinement converges
+    faster and more accurately.
+    """
     d_mat = np.array(
         [
             [1.0 + delta[2] * 1e-2, delta[3] * 1e-2, delta[0]],
@@ -192,10 +226,74 @@ def _perturb_homography(base_h: np.ndarray, delta: np.ndarray) -> np.ndarray:
         ],
         dtype=np.float64,
     )
+    if center is not None:
+        cx, cy = float(center[0]), float(center[1])
+        t_to_origin = np.array(
+            [[1.0, 0.0, -cx], [0.0, 1.0, -cy], [0.0, 0.0, 1.0]], dtype=np.float64
+        )
+        t_back = np.array(
+            [[1.0, 0.0, cx], [0.0, 1.0, cy], [0.0, 0.0, 1.0]], dtype=np.float64
+        )
+        d_mat = t_back @ d_mat @ t_to_origin
     h = d_mat @ base_h
     if abs(h[2, 2]) > 1e-12:
         h = h / h[2, 2]
     return h
+
+
+def _estimate_coarse_shift(
+    im: np.ndarray, ref_image: np.ndarray
+) -> Tuple[float, float]:
+    """Estimate coarse ``(dx, dy)`` pixel translation mapping ``im -> ref_image`` via FFT phase correlation."""
+    if im.shape != ref_image.shape or not np.any(im) or not np.any(ref_image):
+        return 0.0, 0.0
+    try:
+        from skimage.registration import phase_cross_correlation
+
+        shift_yx, _, _ = phase_cross_correlation(
+            ref_image.astype(np.float64),
+            im.astype(np.float64),
+            upsample_factor=1,
+            normalization=None,
+        )
+        dy, dx = float(shift_yx[0]), float(shift_yx[1])
+        max_shift = 0.35 * min(ref_image.shape[:2])
+        if not (np.isfinite(dx) and np.isfinite(dy)):
+            return 0.0, 0.0
+        if abs(dx) > max_shift or abs(dy) > max_shift:
+            return 0.0, 0.0
+        # Only accept coarse shift if it improves alignment over zero shift
+        h_zero = np.eye(3, dtype=np.float64)
+        h_shift = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy], [0.0, 0.0, 1.0]], dtype=np.float64)
+        _, p0, _ = evaluate_homography(im, ref_image, h_zero)
+        _, ps, _ = evaluate_homography(im, ref_image, h_shift)
+        if ps > p0 + 1e-3:
+            return dx, dy
+    except Exception:
+        pass
+    return 0.0, 0.0
+
+
+def _estimate_homography_robust(
+    src_pts: np.ndarray, dst_pts: np.ndarray
+) -> Optional[np.ndarray]:
+    """Estimate a 3x3 homography using ``USAC_MAGSAC`` when available, else ``RANSAC``."""
+    import cv2
+
+    magsac = getattr(cv2, "USAC_MAGSAC", None)
+    if magsac is not None:
+        try:
+            h_mat, _ = cv2.findHomography(src_pts, dst_pts, magsac, 3.0)
+            if h_mat is not None and np.all(np.isfinite(h_mat)):
+                return h_mat
+        except Exception:
+            pass
+    h_mat, _ = cv2.findHomography(src_pts, dst_pts, cv2.RANSAC)
+    return h_mat
+
+
+class _OptimizationCancelled(Exception):
+    """Internal sentinel raised inside SciPy objective callbacks on user cancel."""
 
 
 def refine_homography(
@@ -206,6 +304,7 @@ def refine_homography(
     weight_manders: float = 0.5,
     weight_pearson: float = 0.5,
     maxiter: int = 80,
+    should_cancel: Optional[Callable[[], bool]] = None,
 ) -> Tuple[np.ndarray, float, float, np.ndarray]:
     """Refine a 3x3 homography to maximize combined Pearson and Manders coefficients.
 
@@ -225,6 +324,8 @@ def refine_homography(
     best_score = registration_score(
         best_m, best_p, weight_manders=weight_manders, weight_pearson=weight_pearson
     )
+    if should_cancel is not None and should_cancel():
+        return best_h, best_m, best_p, best_warped
 
     # Optional Stage 2a: OpenCV ECC sub-pixel homography warm start
     # Note: findTransformECC(template=ref, input=im) solves the inverse warp (ref -> im).
@@ -269,14 +370,20 @@ def refine_homography(
         # ECC may fail to converge on sparse/binary bead images or when cv2 is absent
         pass
 
-    # Stage 2b: Direct sub-pixel translation + affine/projective optimization
+    if should_cancel is not None and should_cancel():
+        return best_h, best_m, best_p, best_warped
+
+    # Stage 2b: Direct sub-pixel translation + centered affine/projective optimization
+    img_center = (0.5 * float(ref_image.shape[1]), 0.5 * float(ref_image.shape[0]))
     # Step 1: fast 2D translation polish (most residual error is sub-pixel shift)
     base_h = best_h.copy()
 
     def _obj_shift(xy: np.ndarray) -> float:
+        if should_cancel is not None and should_cancel():
+            raise _OptimizationCancelled()
         delta = np.zeros(8, dtype=np.float64)
         delta[0], delta[1] = xy[0], xy[1]
-        cand_h = _perturb_homography(base_h, delta)
+        cand_h = _perturb_homography(base_h, delta, center=img_center)
         m_val, p_val, _ = evaluate_homography(
             im, ref_image, cand_h, ref_mask=ref_mask
         )
@@ -285,16 +392,20 @@ def refine_homography(
         )
         return -score if np.isfinite(score) else 1e6
 
-    res_shift = minimize(
-        _obj_shift,
-        x0=np.zeros(2, dtype=np.float64),
-        method="Powell",
-        bounds=[(-6.0, 6.0), (-6.0, 6.0)],
-        options={"maxiter": max(15, maxiter // 2), "xtol": 1e-2, "ftol": 1e-4},
-    )
+    try:
+        res_shift = minimize(
+            _obj_shift,
+            x0=np.zeros(2, dtype=np.float64),
+            method="Powell",
+            bounds=[(-6.0, 6.0), (-6.0, 6.0)],
+            options={"maxiter": max(15, maxiter // 2), "xtol": 1e-2, "ftol": 1e-4},
+        )
+    except _OptimizationCancelled:
+        return best_h, best_m, best_p, best_warped
+
     delta_shift = np.zeros(8, dtype=np.float64)
     delta_shift[0], delta_shift[1] = res_shift.x[0], res_shift.x[1]
-    cand_h = _perturb_homography(base_h, delta_shift)
+    cand_h = _perturb_homography(base_h, delta_shift, center=img_center)
     m_c, p_c, w_c = evaluate_homography(im, ref_image, cand_h, ref_mask=ref_mask)
     s_c = registration_score(
         m_c, p_c, weight_manders=weight_manders, weight_pearson=weight_pearson
@@ -308,11 +419,16 @@ def refine_homography(
             s_c,
         )
 
-    # Step 2: full 8-DOF homography refinement around the translation-polished pose
+    if should_cancel is not None and should_cancel():
+        return best_h, best_m, best_p, best_warped
+
+    # Step 2: full 8-DOF centered homography refinement around the translation-polished pose
     base_h2 = best_h.copy()
 
     def _obj_full(delta: np.ndarray) -> float:
-        cand = _perturb_homography(base_h2, delta)
+        if should_cancel is not None and should_cancel():
+            raise _OptimizationCancelled()
+        cand = _perturb_homography(base_h2, delta, center=img_center)
         m_val, p_val, _ = evaluate_homography(
             im, ref_image, cand, ref_mask=ref_mask
         )
@@ -331,14 +447,18 @@ def refine_homography(
         (-3.0, 3.0),  # h20 perspective (*1e-5)
         (-3.0, 3.0),  # h21 perspective (*1e-5)
     ]
-    res_full = minimize(
-        _obj_full,
-        x0=np.zeros(8, dtype=np.float64),
-        method="Powell",
-        bounds=bounds_full,
-        options={"maxiter": maxiter, "xtol": 1e-2, "ftol": 1e-4},
-    )
-    cand_h2 = _perturb_homography(base_h2, res_full.x)
+    try:
+        res_full = minimize(
+            _obj_full,
+            x0=np.zeros(8, dtype=np.float64),
+            method="Powell",
+            bounds=bounds_full,
+            options={"maxiter": maxiter, "xtol": 1e-2, "ftol": 1e-4},
+        )
+    except _OptimizationCancelled:
+        return best_h, best_m, best_p, best_warped
+
+    cand_h2 = _perturb_homography(base_h2, res_full.x, center=img_center)
     m_2, p_2, w_2 = evaluate_homography(im, ref_image, cand_h2, ref_mask=ref_mask)
     s_2 = registration_score(
         m_2, p_2, weight_manders=weight_manders, weight_pearson=weight_pearson
@@ -590,8 +710,9 @@ def compute_quadrant_alignment(
     manders: List[float] = []
     pearson: List[float] = []
     failure_reasons: List[str] = []
+    partial_quads: Dict[int, Tuple[np.ndarray, float, float, np.ndarray]] = {}
 
-    for q_name, im in zip(QUADRANT_NAMES[1:], quadrant_images[1:]):
+    for q_idx, (q_name, im) in enumerate(zip(QUADRANT_NAMES[1:], quadrant_images[1:])):
         kp = sift.detect(im, None)
         if not kp:
             failure_reasons.append(
@@ -600,17 +721,26 @@ def compute_quadrant_alignment(
             )
             continue
         points = np.unique(np.asarray([pt.pt for pt in kp]), axis=0)
-        matched_p, matched_p0 = find_matches(points, points0)
+        # Pre-align with FFT phase cross-correlation so shifts > 10 px match reliably
+        coarse_dx, coarse_dy = _estimate_coarse_shift(im, ref)
+        if coarse_dx != 0.0 or coarse_dy != 0.0:
+            shift_vec = np.array([coarse_dx, coarse_dy], dtype=np.float64)
+            matched_shifted, matched_p0 = find_matches(points + shift_vec, points0)
+            matched_p = matched_shifted - shift_vec
+            if len(matched_p) < 4:
+                matched_p, matched_p0 = find_matches(points, points0)
+        else:
+            matched_p, matched_p0 = find_matches(points, points0)
         if len(matched_p) < 4:
             failure_reasons.append(
                 f"Quadrant {q_name}: only {len(matched_p)} matched bead keypoint(s) "
                 f"(need at least 4; detected {len(points0)} in UL and {len(points)} in {q_name})."
             )
             continue
-        homography, _ = cv2.findHomography(matched_p, matched_p0, cv2.RANSAC)
+        homography = _estimate_homography_robust(matched_p, matched_p0)
         if homography is None:
             failure_reasons.append(
-                f"Quadrant {q_name}: RANSAC homography estimation failed from "
+                f"Quadrant {q_name}: robust homography estimation failed from "
                 f"{len(matched_p)} matched keypoints (points may be collinear or too noisy)."
             )
             continue
@@ -624,6 +754,7 @@ def compute_quadrant_alignment(
                 im, ref, homography, ref_mask=ref_mask
             )
 
+        partial_quads[q_idx] = (homography, m_val, p_val, im_reg)
         homographies.append(homography)
         manders.append(m_val)
         pearson.append(p_val)
@@ -638,6 +769,7 @@ def compute_quadrant_alignment(
                 "Or click 'Change' to lower contrastThreshold or adjust sigma manually.",
                 "Verify that the beads image contains at least 4 sharp, well-separated beads visible in every quadrant.",
             ],
+            partial_quads=partial_quads,
         )
 
     registration = {
@@ -699,8 +831,6 @@ def optimize_quadrant_alignment(
     history: List[Dict[str, float]] = []
     failure_samples: List[str] = []
 
-    import cv2
-
     for step_idx, (ct, sg) in enumerate(grid_pairs, start=1):
         if should_cancel is not None and should_cancel():
             break
@@ -711,60 +841,42 @@ def optimize_quadrant_alignment(
                 f"Searching SIFT parameters ({step_idx}/{len(grid_pairs)}): "
                 f"contrast={ct:.3f}, sigma={sg:.2f}",
             )
+        # Single-pass SIFT + RANSAC per (ct, sg): compute_quadrant_alignment
+        # evaluates all 3 quadrants once and attaches any partial successes onto
+        # RegistrationError.partial_quads so we never re-run SIFT on failures.
         try:
-            cand = compute_quadrant_alignment(
+            res = compute_quadrant_alignment(
                 quadrant_images,
-                beads_stem=beads_stem,
-                radius=radius,
-                centers=centers,
-                contrast_threshold=ct,
-                sigma=sg,
+                beads_stem,
+                radius,
+                centers,
+                ct,
+                sg,
                 refine=False,
             )
         except Exception as exc:
-            msg = str(exc).strip()
-            if msg and msg not in failure_samples and len(failure_samples) < 4:
-                failure_samples.append(msg)
-            # Salvage any individual quadrants that do align at this (ct, sg)
-            try:
-                sift = cv2.SIFT_create(contrastThreshold=float(ct), sigma=float(sg))
-                kp0 = sift.detect(ref, None)
-            except Exception:
-                kp0 = None
-            if not kp0:
-                continue
-            points0 = np.unique(np.asarray([kp.pt for kp in kp0]), axis=0)
-            for q_idx in range(3):
-                im_q = quadrant_images[q_idx + 1]
-                try:
-                    kp = sift.detect(im_q, None)
-                    if not kp:
-                        continue
-                    points = np.unique(np.asarray([pt.pt for pt in kp]), axis=0)
-                    matched_p, matched_p0 = find_matches(points, points0)
-                    if len(matched_p) < 4:
-                        continue
-                    h_q, _ = cv2.findHomography(matched_p, matched_p0, cv2.RANSAC)
-                    if h_q is None:
-                        continue
-                    m_val, p_val, warped_q = evaluate_homography(
-                        im_q, ref, h_q, ref_mask=ref_mask
+            if isinstance(exc, RegistrationError):
+                for reason in exc.reasons:
+                    if reason not in failure_samples and len(failure_samples) < 4:
+                        failure_samples.append(reason)
+                for q_idx, (h_q, m_val, p_val, warped_q) in exc.partial_quads.items():
+                    q_score = registration_score(
+                        m_val,
+                        p_val,
+                        weight_manders=weight_manders,
+                        weight_pearson=weight_pearson,
                     )
-                except Exception:
-                    continue
-                q_score = registration_score(
-                    m_val,
-                    p_val,
-                    weight_manders=weight_manders,
-                    weight_pearson=weight_pearson,
-                )
-                prev = best_per_quad[q_idx]
-                if prev is None or q_score > prev[0]:
-                    best_per_quad[q_idx] = (q_score, h_q, m_val, p_val, warped_q)
+                    prev = best_per_quad[q_idx]
+                    if prev is None or q_score > prev[0]:
+                        best_per_quad[q_idx] = (q_score, h_q, m_val, p_val, warped_q)
+            else:
+                msg = str(exc).strip()
+                if msg and msg not in failure_samples and len(failure_samples) < 4:
+                    failure_samples.append(msg)
             continue
 
-        min_m = float(np.amin(cand.manders))
-        min_p = float(np.amin(cand.pearson))
+        min_m = float(np.amin(res.manders))
+        min_p = float(np.amin(res.pearson))
         global_score = registration_score(
             min_m, min_p, weight_manders=weight_manders, weight_pearson=weight_pearson
         )
@@ -782,21 +894,18 @@ def optimize_quadrant_alignment(
             best_ct, best_sigma = float(ct), float(sg)
 
         for q_idx in range(3):
-            h_q = cand.registration["homographies"][q_idx]
-            m_val = float(cand.manders[q_idx])
-            p_val = float(cand.pearson[q_idx])
+            h_q = res.registration["homographies"][q_idx]
+            m_q = res.manders[q_idx]
+            p_q = res.pearson[q_idx]
             q_score = registration_score(
-                m_val,
-                p_val,
-                weight_manders=weight_manders,
-                weight_pearson=weight_pearson,
+                m_q, p_q, weight_manders=weight_manders, weight_pearson=weight_pearson
             )
             prev = best_per_quad[q_idx]
             if prev is None or q_score > prev[0]:
-                warped_q = _warp_perspective_image(
-                    quadrant_images[q_idx + 1], h_q, ref.shape
+                _, _, warped_q = evaluate_homography(
+                    quadrant_images[q_idx + 1], ref, h_q, ref_mask=ref_mask
                 )
-                best_per_quad[q_idx] = (q_score, h_q, m_val, p_val, warped_q)
+                best_per_quad[q_idx] = (q_score, h_q, m_q, p_q, warped_q)
 
     if any(entry is None for entry in best_per_quad):
         missing_quads = [
@@ -843,6 +952,7 @@ def optimize_quadrant_alignment(
                 h_init,
                 weight_manders=weight_manders,
                 weight_pearson=weight_pearson,
+                should_cancel=should_cancel,
             )
             any_refined = True
             final_homographies.append(h_ref)
@@ -880,8 +990,22 @@ def slice_4polar_stack(
 ) -> Stack:
     """Slice a single-frame 4POLAR camera image into a 4-channel registered stack."""
     radius = int(np.asarray(registration["radius"]).item())
-    centers = registration["centers"]
-    homographies = registration["homographies"]
+    centers = np.asarray(registration["centers"])
+    homographies = list(registration["homographies"])
+    if centers.shape != (4, 2):
+        raise ValueError(
+            f"Invalid 4POLAR registration centers shape {centers.shape}; expected (4, 2)."
+        )
+    if len(homographies) != 3:
+        raise ValueError(
+            f"Invalid 4POLAR registration: expected 3 homographies, got {len(homographies)}."
+        )
+    if stack.nangle > 1:
+        logger.warning(
+            "4POLAR stack '%s' has %d frames; slicing frame 0 only.",
+            stack.name,
+            stack.nangle,
+        )
 
     sliced = Stack(stack.file)
     sliced.display = stack.display
@@ -902,7 +1026,9 @@ def slice_4polar_stack(
         raw_quads.append(quad)
 
     registered_quads = [raw_quads[0]] + [
-        _warp_perspective_image(im, h, (sliced.height, sliced.width))
+        _warp_perspective_image(
+            im, h, (sliced.height, sliced.width), interpolation="cubic"
+        )
         for im, h in zip(raw_quads[1:], homographies)
     ]
     for idx in range(sliced.nangle):

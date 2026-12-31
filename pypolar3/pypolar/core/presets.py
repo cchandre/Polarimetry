@@ -76,6 +76,9 @@ class AnalysisPreset:
     removed_intensity: float = 0.0
     bin_width: int = 1
     bin_height: int = 1
+    bin_filter: str = "box"
+    poisson_irls: bool = False
+    gain: float = 1.0
     polar_dir: str = "clockwise"
     offset_angle: float = 0.0
     manual_offset_angle: bool = False
@@ -159,6 +162,12 @@ class AnalysisPreset:
         if sb_loc not in ("lower right", "lower left", "upper right", "upper left"):
             sb_loc = d.scale_bar_location
         sb_color = _str("scale_bar_color", d.scale_bar_color).strip() or d.scale_bar_color
+        bin_filter = _str("bin_filter", d.bin_filter).strip().lower()
+        if bin_filter not in ("box", "gaussian"):
+            bin_filter = d.bin_filter
+        gain_val = _to_float(data.get("gain"), d.gain)
+        if gain_val <= 0.0:
+            gain_val = d.gain
 
         return cls(
             name=_str("name", d.name),
@@ -173,6 +182,9 @@ class AnalysisPreset:
             bin_height=_to_int(
                 data.get("bin_height"), d.bin_height, min_val=1, max_val=20
             ),
+            bin_filter=bin_filter,
+            poisson_irls=_to_bool(data.get("poisson_irls"), d.poisson_irls),
+            gain=gain_val,
             polar_dir=polar_dir,
             offset_angle=_to_float(data.get("offset_angle"), d.offset_angle),
             manual_offset_angle=_to_bool(
@@ -237,6 +249,9 @@ class AnalysisPreset:
             removed_intensity=self.removed_intensity,
             bin_width=self.bin_width,
             bin_height=self.bin_height,
+            bin_filter=self.bin_filter,
+            poisson_irls=self.poisson_irls,
+            gain=self.gain,
             stick_rotation=self.stick_rotation,
             figure_rotation=self.figure_rotation,
             reference_angle=self.reference_angle,

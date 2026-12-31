@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import csv
+import io
+import json
 import pickle
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -23,10 +26,19 @@ def load_tiff_stack(file: Path, default_dark: Optional[float] = None) -> Stack:
     matching PyPOLAR's original normalization behavior.
     """
     file = Path(file)
+    is_rgb_tiff: Optional[bool] = None
     try:
         import tifffile
 
-        arr = np.asarray(tifffile.imread(str(file)))
+        with tifffile.TiffFile(str(file)) as tf:
+            arr = np.asarray(tf.asarray())
+            if tf.pages:
+                first_page = tf.pages[0]
+                is_rgb_tiff = (
+                    first_page.photometric == tifffile.PHOTOMETRIC.RGB
+                    and int(getattr(first_page, "samplesperpixel", 1)) in (3, 4)
+                    and len(tf.pages) == 1
+                )
     except Exception:
         import cv2
 
@@ -38,9 +50,14 @@ def load_tiff_stack(file: Path, default_dark: Optional[float] = None) -> Stack:
     if arr.ndim == 2:
         arr = arr[np.newaxis, :, :]
     elif arr.ndim == 3:
-        # Detect single-frame RGB/RGBA TIFF (H, W, 3/4) vs (nangle, H, W)
-        if arr.shape[2] in (3, 4) and arr.shape[0] > 4 and arr.shape[1] > 4:
-            # Convert RGB/RGBA luminance to single-frame grayscale stack
+        # Collapse true RGB/RGBA single-frame TIFFs to luminance without corrupting
+        # 3- or 4-angle monochrome polarization stacks.
+        collapse_rgb = (
+            is_rgb_tiff
+            if is_rgb_tiff is not None
+            else (arr.shape[2] in (3, 4) and arr.shape[0] > 4 and arr.shape[1] > 4)
+        )
+        if collapse_rgb and arr.shape[2] in (3, 4):
             rgb = arr[..., :3].astype(np.float64)
             arr = (0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2])[
                 np.newaxis, :, :
@@ -238,13 +255,54 @@ def load_mask_file(
     return load_mask_from_file(resolved)
 
 
+def _deserialize_roi_entry(raw: Dict[str, Any], default_indx: int) -> Dict[str, Any]:
+    verts = np.asarray(raw.get("vertices", [[], []]), dtype=float)
+    raw_lbl = raw.get("label")
+    if isinstance(raw_lbl, (list, tuple)) and len(raw_lbl) >= 2:
+        lbl = (float(raw_lbl[0]), float(raw_lbl[1]))
+    elif verts.ndim == 2 and verts.shape[0] >= 2 and verts.shape[1] >= 1:
+        lbl = (float(verts[0, 0]), float(verts[1, 0]))
+    else:
+        lbl = (0.0, 0.0)
+    raw_ilow = raw.get("ILow", "")
+    ilow_val: Any = (
+        raw_ilow if isinstance(raw_ilow, (int, float)) else str(raw_ilow or "")
+    )
+    entry: Dict[str, Any] = {
+        "indx": int(raw.get("indx", default_indx)),
+        "label": lbl,
+        "vertices": verts,
+        "ILow": ilow_val,
+        "label 1": str(raw.get("label 1", "")),
+        "label 2": str(raw.get("label 2", "")),
+        "label 3": str(raw.get("label 3", "")),
+        "select": bool(raw.get("select", True)),
+    }
+    if "shape" in raw and raw["shape"] is not None:
+        entry["shape"] = str(raw["shape"])
+    if "angle" in raw and raw["angle"] is not None:
+        entry["angle"] = float(raw["angle"])
+    return entry
+
+
 def load_rois_from_file(file: Path) -> List[Dict[str, Any]]:
-    """Load ROIs from a ``.pyroi``, ImageJ ``.zip``, or ImageJ ``.roi`` file."""
+    """Load ROIs from a ``.pyroi`` (JSON or legacy pickle), ImageJ ``.zip``, or ``.roi`` file."""
     file = Path(file)
     suffix = file.suffix.lower()
     if suffix == ".pyroi":
-        with file.open("rb") as fh:
-            return list(pickle.load(fh))
+        raw_bytes = file.read_bytes()
+        stripped = raw_bytes.lstrip()
+        if stripped.startswith((b"{", b"[")):
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+            raw_list = parsed.get("rois", []) if isinstance(parsed, dict) else parsed
+            if not isinstance(raw_list, list):
+                raise ValueError(f"Invalid JSON ROI payload in '{file.name}'.")
+            return [
+                _deserialize_roi_entry(item, idx)
+                for idx, item in enumerate(raw_list, start=1)
+                if isinstance(item, dict)
+            ]
+        return list(pickle.loads(raw_bytes))
     if suffix == ".zip":
         rois_imagej = roifile.roiread(file)
         if not isinstance(rois_imagej, list):
@@ -348,8 +406,35 @@ def load_pyfig(
 
 
 def load_registration(file: Path) -> Dict[str, Any]:
-    """Load a 4POLAR ``.pyreg`` registration file saved with ``joblib``."""
-    with Path(file).open("rb") as fh:
+    """Load a 4POLAR ``.pyreg`` registration file (v3 ZIP container or legacy ``joblib``)."""
+    path = Path(file)
+    with path.open("rb") as fh:
+        magic = fh.read(4)
+    if magic == b"PK\x03\x04":
+        with zipfile.ZipFile(path, mode="r") as zf:
+            if "manifest.json" in zf.namelist():
+                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                if manifest.get("format") == "pypolar-pyreg":
+                    arrays: Dict[str, np.ndarray] = {}
+                    if "arrays.npz" in zf.namelist():
+                        with np.load(
+                            io.BytesIO(zf.read("arrays.npz")), allow_pickle=False
+                        ) as npz:
+                            for key in npz.files:
+                                arrays[key] = npz[key]
+                    h_count = int(manifest.get("homography_count", 0))
+                    homographies = [
+                        arrays[f"homography_{idx}"]
+                        for idx in range(h_count)
+                        if f"homography_{idx}" in arrays
+                    ]
+                    return {
+                        "name_beads": str(manifest.get("name_beads", "")),
+                        "radius": int(manifest["radius"]),
+                        "centers": arrays["centers"],
+                        "homographies": homographies,
+                    }
+    with path.open("rb") as fh:
         return joblib.load(fh)
 
 

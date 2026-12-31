@@ -6,7 +6,6 @@ import copy
 import logging
 import math
 import sys
-import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -17,7 +16,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.backend_bases import MouseEvent
 from matplotlib.figure import Figure
-from mpl_toolkits.axes_grid1 import make_axes_locatable
 from PySide6.QtCore import QEvent, QLocale, QObject, QPoint, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import (
     QActionGroup,
@@ -77,14 +75,9 @@ from pypolar.config import (
 )
 from pypolar.core.analysis import (
     AnalysisParams,
-    bin_field,
     build_summary_rows,
-    compute_contour_orientation_map,
-    compute_fields,
     compute_roi_map,
-    compute_statistics_row,
     get_slice_roi,
-    smooth_contours,
 )
 from pypolar.core.batch import (
     BatchJobConfig,
@@ -121,7 +114,6 @@ from pypolar.core.models import (
     DataStack,
     Stack,
     Variable,
-    resolve_colormap,
 )
 from pypolar.core.registration import (
     AlignmentResult,
@@ -133,7 +125,6 @@ from pypolar.core.registration import (
     slice_4polar_stack,
 )
 from pypolar.core.thresholding import compute_auto_threshold
-from pypolar.io.pyfig import build_figure_from_pyfig_spec, load_pyfig_payload
 from pypolar.io.readers import (
     classify_dropped_paths,
     list_tiff_files,
@@ -146,16 +137,12 @@ from pypolar.io.readers import (
     load_tiff_stack,
 )
 from pypolar.io.writers import (
-    append_stats_excel,
     merge_csv_files,
     merge_mat_files,
     save_figure,
     save_mask_png,
     save_registration,
     save_rois_imagej,
-    save_stack_csv,
-    save_stack_gif,
-    save_stack_mat,
 )
 from pypolar.plotting.figures import (
     SCALE_BAR_COLORS,
@@ -165,16 +152,13 @@ from pypolar.plotting.figures import (
     apply_figure_theme,
     apply_matplotlib_theme,
     apply_scale_bar,
-    build_sticks_collection,
     canvas_xy_to_pixel,
-    extract_pixel_modulation,
     fit_axes_to_image,
     plot_composite,
     plot_histogram,
     plot_individual_fit,
     plot_intensity,
     plot_sticks,
-    update_histogram_bins_on_figures,
 )
 from pypolar.plotting.links import FigureLinkManager
 from pypolar.plotting.toolbar import (
@@ -194,7 +178,14 @@ from pypolar.theme import (
     normalize_theme_mode,
 )
 from pypolar.ui.colorbar_dialog import ColorbarDialog
+from pypolar.ui.edge_mixin import EdgeDetectionMixin
+from pypolar.ui.figure_actions_mixin import FigureActionsMixin
 from pypolar.ui.fit_inspector import LiveFitInspectorDialog
+from pypolar.ui.live_fit_mixin import (
+    LiveFitMixin,
+    _LiveFitCanvasEventFilter,
+    _qt_event_to_axes_data,
+)
 from pypolar.ui.dialogs import (
     CalibrationDialog,
     CalibrationMatrixDialog,
@@ -273,62 +264,7 @@ def _configure_matplotlib() -> None:
     plt.ion()
 
 
-class _LiveFitCanvasEventFilter(QObject):
-    """Qt-level double-click filter on Matplotlib canvases for reliable locking on macOS/Qt6."""
-
-    def __init__(
-        self,
-        ax: plt.Axes,
-        canvas: Any,
-        on_double_click: Any,
-        parent: Optional[QObject] = None,
-    ) -> None:
-        super().__init__(parent)
-        self._ax = ax
-        self._canvas = canvas
-        self._on_double_click = on_double_click
-
-    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
-        if (
-            obj is self._canvas
-            and event.type() == QEvent.Type.MouseButtonDblClick
-            and getattr(event, "button", lambda: None)() == Qt.MouseButton.LeftButton
-        ):
-            coords = _qt_event_to_axes_data(self._canvas, self._ax, event)
-            if coords is not None:
-                self._on_double_click(self._ax, self._canvas, coords[0], coords[1])
-        return False
-
-
-def _qt_event_to_axes_data(
-    canvas: Any, ax: plt.Axes, event: Any
-) -> Optional[Tuple[float, float]]:
-    """Map a Qt ``QMouseEvent`` on ``canvas`` into ``(x, y)`` data coordinates on ``ax``."""
-    try:
-        pos = event.position() if hasattr(event, "position") else event.pos()
-        if hasattr(canvas, "mouseEventCoords"):
-            x_px, y_px = canvas.mouseEventCoords(pos)
-        else:
-            dpr = float(
-                getattr(canvas, "device_pixel_ratio", 0.0)
-                or (
-                    canvas.devicePixelRatioF()
-                    if hasattr(canvas, "devicePixelRatioF")
-                    else 1.0
-                )
-                or 1.0
-            )
-            fig_h = float(canvas.figure.bbox.height)
-            x_px = float(pos.x()) * dpr
-            y_px = fig_h - float(pos.y()) * dpr
-        if not ax.bbox.contains(x_px, y_px):
-            return None
-        x_data, y_data = ax.transData.inverted().transform((x_px, y_px))
-        if not (np.isfinite(x_data) and np.isfinite(y_data)):
-            return None
-        return float(x_data), float(y_data)
-    except Exception:
-        return None
+MAX_BATCH_DOCKED_FIGURES: int = 24
 
 
 class _ClampedDoubleValidator(QDoubleValidator):
@@ -565,7 +501,7 @@ def _wrap_vertical_scroll(
     return scroll, content, layout
 
 
-class Polarimetry(QMainWindow):
+class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWindow):
     """Main PyPOLAR PySide6 window for polarization-resolved microscopy analysis."""
 
     __version__ = __version__
@@ -623,6 +559,8 @@ class Polarimetry(QMainWindow):
         self._live_fit_crosshairs: Dict[int, Tuple[Any, Any, Any]] = {}
         self._live_fit_last_click: Optional[Tuple[int, float, float, float]] = None
         self._live_fit_locked_at: float = 0.0
+        self._live_fit_last_hover_px: Optional[Tuple[int, int, int]] = None
+        self._live_fit_last_redraw_at: float = 0.0
         self._bg_watermark: Optional[np.ndarray] = None
         self.theme_mode: str = active_theme_mode()
         self._font_family: str = font_family
@@ -637,6 +575,7 @@ class Polarimetry(QMainWindow):
         self._reg_worker: Optional[RegistrationOptimizeWorker] = None
         self._batch_errors: List[str] = []
         self._batch_is_folder: bool = False
+        self._batch_docked_capped: bool = False
         self._cid1: Optional[int] = None
         self._cid2: Optional[int] = None
         self._cid3: Optional[int] = None
@@ -3522,66 +3461,6 @@ class Polarimetry(QMainWindow):
                 self.docked_figures_widget.deleteLater()
                 self.docked_figures_widget = None
 
-    def _on_figure_undocked(
-        self, fig: Any, canvas_widget: PyPOLARCanvasWidget, title: str
-    ) -> UndockedFigureWindow:
-        """Host an undocked figure in a live standalone window tracked by PyPOLAR."""
-        win = UndockedFigureWindow(
-            fig,
-            canvas_widget,
-            title,
-            icons=self.icons,
-            on_redock=self._on_figure_redocked,
-        )
-        win.closed.connect(self._on_undocked_window_closed)
-        self._undocked_figure_windows.append(win)
-        win.show()
-        win.raise_()
-        win.activateWindow()
-        self._update_status_bar(f"Undocked '{title}'")
-        return win
-
-    def _on_figure_redocked(self, win: UndockedFigureWindow) -> None:
-        """Return an undocked figure and its live canvas back into the Figures tab."""
-        if win in self._undocked_figure_windows:
-            self._undocked_figure_windows.remove(win)
-        if not self.dock_figures_checkbox.isChecked():
-            self.dock_figures_checkbox.setChecked(True)
-        elif self.docked_figures_widget is None:
-            self._sync_figures_tab(True)
-        if self.docked_figures_widget is not None:
-            self.docked_figures_widget.add_figure(
-                win.figure, win.title, canvas_widget=win.canvas_widget
-            )
-            self.tabs.setCurrentWidget(self.docked_figures_widget)
-        self._update_status_bar(f"Redocked '{win.title}'")
-
-    def _on_undocked_window_closed(self, win: UndockedFigureWindow) -> None:
-        if win in self._undocked_figure_windows:
-            self._undocked_figure_windows.remove(win)
-        if getattr(win, "was_redocked", False):
-            return
-        self.figure_links.unregister_figure(win.figure)
-        self._prune_live_inspector_figure(win.figure)
-
-    def close_all_figures(self) -> None:
-        self._detach_live_inspector_hooks()
-        plt.close("all")
-        if self.docked_figures_widget is not None:
-            self.docked_figures_widget.clear_figures()
-        for win in list(self._undocked_figure_windows):
-            try:
-                win.close()
-            except RuntimeError:
-                pass
-        self._undocked_figure_windows.clear()
-        if self._colorbar_dialog is not None:
-            self._colorbar_dialog.close_colorbar_windows()
-        self._detach_live_inspector_hooks()
-        if self._live_fit_inspector is not None:
-            self._live_fit_inspector.clear_display()
-        self.figure_links.clear()
-
     def collect_analysis_preset(self, name: str = "PyPOLAR Parameters") -> AnalysisPreset:
         """Snapshot the active GUI configuration into a shareable :class:`AnalysisPreset`."""
         try:
@@ -4113,438 +3992,6 @@ class Polarimetry(QMainWindow):
         )
 
     # ------------------------------------------------------------------
-    # Edge Detection Tab & Contours
-    # ------------------------------------------------------------------
-
-    def edge_button_callback(self) -> None:
-        if not hasattr(self, "stack"):
-            self.edge_button.setChecked(False)
-            return
-        if hasattr(self, "edge_contours"):
-            self._remove_edge_detection()
-            return
-
-        blue_accent = get_palette(self.theme_mode).blue[0]
-        choice = prompt_action(
-            self,
-            message="Select the source image for edge detection:",
-            button_labels=("Download Mask", "Compute from Threshold", "Cancel"),
-            title="Edge Detection",
-            pixmap=self.icons.pixmap("multiline_chart", color=blue_accent, size=34),
-            primary_label="",
-            button_icons={
-                "Download Mask": self.icons.get("mask", color=blue_accent, size=18),
-                "Compute from Threshold": self.icons.get(
-                    "threshold", color=blue_accent, size=18
-                ),
-                "Cancel": self.icons.get("close", color=blue_accent, size=18),
-            },
-        )
-        if choice == "Download Mask":
-            selected, _ = QFileDialog.getOpenFileName(
-                self,
-                "Select a Mask File",
-                str(self.initial_dir()),
-                "PNG files (*.png)",
-            )
-            if not selected:
-                self.edge_button.setChecked(False)
-                return
-            try:
-                raw_bytes = np.fromfile(selected, dtype=np.uint8)
-                mask_img = (
-                    cv2.imdecode(raw_bytes, cv2.IMREAD_GRAYSCALE)
-                    if raw_bytes.size > 0
-                    else None
-                )
-            except OSError:
-                mask_img = None
-            if mask_img is None:
-                self.edge_button.setChecked(False)
-                prompt_action(
-                    self,
-                    f"Could not read mask image '{Path(selected).name}'.",
-                    ("OK",),
-                    title="Invalid Mask File",
-                    pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
-                )
-                return
-            self.edge_method = "download"
-            self.edge_mask = mask_img
-            self._insert_edge_detection_tab()
-            self.compute_edges()
-            self.edge_button.setChecked(True)
-        elif choice == "Compute from Threshold":
-            self.edge_method = "compute"
-            self._insert_edge_detection_tab()
-            self.compute_edges()
-            self.edge_button.setChecked(True)
-        else:
-            self.edge_button.setChecked(False)
-
-    def _update_tab_bar_accent(self, index: Optional[int] = None) -> None:
-        """Render the Edge Detection tab in blue when selected and other tabs in orange."""
-        if not hasattr(self, "tabs"):
-            return
-        idx = self.tabs.currentIndex() if index is None else index
-        is_edge = (
-            self._edge_tab_widget is not None
-            and 0 <= idx < self.tabs.count()
-            and self.tabs.widget(idx) is self._edge_tab_widget
-        )
-        tab_bar = self.tabs.tabBar()
-        target = "blue" if is_edge else "orange"
-        if tab_bar.property("accent") != target:
-            tab_bar.setProperty("accent", target)
-            tab_bar.style().unpolish(tab_bar)
-            tab_bar.style().polish(tab_bar)
-            tab_bar.update()
-
-    def _remove_edge_detection(self, *, from_window_close: bool = False) -> None:
-        spin_attrs = (
-            "canny_low_spin",
-            "canny_high_spin",
-            "canny_len_spin",
-            "canny_smooth_spin",
-            "layer_dist_spin",
-            "layer_width_spin",
-        )
-        for attr in spin_attrs:
-            sp = getattr(self, attr, None)
-            if sp is not None:
-                try:
-                    sp.blockSignals(True)
-                except RuntimeError:
-                    pass
-
-        edge_widget = self._edge_tab_widget
-        self._edge_tab_widget = None
-        if self._edge_undocked_window is not None:
-            win = self._edge_undocked_window
-            self._edge_undocked_window = None
-            win._redocking = True  # type: ignore[attr-defined]
-            win.takeCentralWidget()
-            if not from_window_close:
-                win.close()
-            win.deleteLater()
-        if edge_widget is not None:
-            idx = self.tabs.indexOf(edge_widget)
-            if idx >= 0:
-                self.tabs.removeTab(idx)
-            edge_widget.setParent(None)
-            edge_widget.deleteLater()
-
-        for attr in (
-            "edge_contours",
-            "edge_method",
-            "edge_mask",
-            *spin_attrs,
-        ):
-            if hasattr(self, attr):
-                delattr(self, attr)
-        self._edge_dock_btn = None
-        self._edge_close_btn = None
-        self.edge_button.setChecked(False)
-        self._update_tab_bar_accent()
-        self.ontab_thrsh()
-
-    def _update_edge_dock_button(self) -> None:
-        """Refresh the Edge Detection undock/redock icon and tooltip for current dock state & theme."""
-        if self._edge_dock_btn is None:
-            return
-        blue_accent = get_palette(self.theme_mode).blue[0]
-        if self._edge_undocked_window is not None:
-            self._edge_dock_btn.setIcon(
-                self.icons.get("dock_in", color=blue_accent, size=16)
-            )
-            self._edge_dock_btn.setToolTip("Redock Edge Detection into a tab")
-        else:
-            self._edge_dock_btn.setIcon(
-                self.icons.get("open_in_new", color=blue_accent, size=16)
-            )
-            self._edge_dock_btn.setToolTip(
-                "Undock Edge Detection into a separate window"
-            )
-
-    def toggle_edge_detection_dock(self) -> None:
-        """Undock Edge Detection into a window when docked, or redock it as a tab."""
-        if self._edge_undocked_window is not None:
-            self.redock_edge_detection()
-        else:
-            self.undock_edge_detection()
-
-    def undock_edge_detection(self) -> Optional[QMainWindow]:
-        """Detach the Edge Detection tab into a standalone floating window."""
-        if self._edge_tab_widget is None:
-            return None
-        if self._edge_undocked_window is not None:
-            self._edge_undocked_window.raise_()
-            self._edge_undocked_window.activateWindow()
-            return self._edge_undocked_window
-
-        was_current = self.tabs.currentWidget() is self._edge_tab_widget
-        idx = self.tabs.indexOf(self._edge_tab_widget)
-        if idx >= 0:
-            self.tabs.removeTab(idx)
-        if was_current and self.tabs.count() > 1:
-            self.tabs.setCurrentIndex(1)
-
-        owner = self
-
-        class _UndockedEdgeDetectionWindow(QMainWindow):
-            def __init__(self, widget: QWidget, parent: Optional[QWidget] = None) -> None:
-                super().__init__(parent)
-                self._redocking: bool = False
-                self.setWindowTitle("Edge Detection — PyPOLAR")
-                self.setMinimumSize(360, 240)
-                self.resize(660, 305)
-                self.setCentralWidget(widget)
-                widget.show()
-                install_close_shortcut(self)
-
-            def closeEvent(self, event: Any) -> None:
-                if not self._redocking and owner._edge_undocked_window is self:
-                    owner._remove_edge_detection(from_window_close=True)
-                super().closeEvent(event)
-
-        win = _UndockedEdgeDetectionWindow(self._edge_tab_widget, parent=self)
-        self._edge_undocked_window = win
-        self._update_edge_dock_button()
-        self._update_tab_bar_accent()
-        win.show()
-        win.raise_()
-        win.activateWindow()
-        return win
-
-    def redock_edge_detection(self) -> bool:
-        """Return an undocked Edge Detection window back into the main tab bar."""
-        if self._edge_undocked_window is None or self._edge_tab_widget is None:
-            return False
-        win = self._edge_undocked_window
-        self._edge_undocked_window = None
-        win._redocking = True  # type: ignore[attr-defined]
-        widget = win.takeCentralWidget() or self._edge_tab_widget
-        win.close()
-        win.deleteLater()
-
-        insert_pos = max(0, self.tabs.count() - 1)
-        self.tabs.insertTab(insert_pos, widget, "Edge Detection")
-        self.tabs.setCurrentIndex(insert_pos)
-        widget.show()
-        self._update_edge_dock_button()
-        self._update_tab_bar_accent()
-        return True
-
-    def _insert_edge_detection_tab(self) -> None:
-        if self._edge_tab_widget is not None:
-            if self._edge_undocked_window is not None:
-                self._edge_undocked_window.raise_()
-                self._edge_undocked_window.activateWindow()
-            return
-        scroll, grid = self._build_scrollable_grid_tab()
-        scroll.setObjectName("EdgeDetectionTab")
-        container = scroll.widget()
-        blue_accent = get_palette(self.theme_mode).blue[0]
-
-        edge_card = CardFrame(
-            "Canny Edge Detection", parent=container, accent_variant="blue"
-        )
-        edge_form = QFormLayout()
-        edge_form.setSpacing(10)
-        edge_form.setLabelAlignment(
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-        )
-        edge_tooltips = (
-            "Set the high threshold first to establish your anchors: adjust it until the main structures you care about appear without background noise cluttering the image.",
-            "Set the low threshold second to close the gaps: lower it to reconnect broken segments of those existing contours, stopping just before edges start bleeding into nearby noise.",
-            "Minimum length for a contour",
-            "Number of neighboring contour pixels used for local smoothing",
-        )
-        self.canny_high_spin = QSpinBox(edge_card)
-        self.canny_high_spin.setRange(1, 255)
-        self.canny_high_spin.setValue(100)
-        self.canny_high_spin.setToolTip(edge_tooltips[0])
-
-        self.canny_low_spin = QSpinBox(edge_card)
-        self.canny_low_spin.setRange(0, 99)
-        self.canny_low_spin.setValue(60)
-        self.canny_low_spin.setToolTip(edge_tooltips[1])
-
-        def _on_canny_high_changed(hi_val: int) -> None:
-            if (
-                self._edge_tab_widget is None
-                or not hasattr(self, "canny_high_spin")
-                or not hasattr(self, "canny_low_spin")
-            ):
-                return
-            hi_clamped = max(1, min(255, int(hi_val)))
-            if hi_clamped != hi_val:
-                self.canny_high_spin.blockSignals(True)
-                self.canny_high_spin.setValue(hi_clamped)
-                self.canny_high_spin.blockSignals(False)
-            max_low = hi_clamped - 1
-            self.canny_low_spin.blockSignals(True)
-            self.canny_low_spin.setMaximum(max_low)
-            if self.canny_low_spin.value() > max_low:
-                self.canny_low_spin.setValue(max_low)
-            self.canny_low_spin.blockSignals(False)
-            self.compute_edges()
-
-        def _on_canny_low_changed(lo_val: int) -> None:
-            if (
-                self._edge_tab_widget is None
-                or not hasattr(self, "canny_high_spin")
-                or not hasattr(self, "canny_low_spin")
-            ):
-                return
-            max_low = max(0, self.canny_high_spin.value() - 1)
-            if lo_val > max_low:
-                self.canny_low_spin.blockSignals(True)
-                self.canny_low_spin.setValue(max_low)
-                self.canny_low_spin.blockSignals(False)
-            self.compute_edges()
-
-        self.canny_high_spin.valueChanged.connect(_on_canny_high_changed)
-        self.canny_low_spin.valueChanged.connect(_on_canny_low_changed)
-
-        self.canny_len_spin = QSpinBox(edge_card)
-        self.canny_len_spin.setRange(5, 10000)
-        self.canny_len_spin.setValue(100)
-        self.canny_len_spin.setToolTip(edge_tooltips[2])
-        self.canny_len_spin.valueChanged.connect(self.compute_edges)
-
-        self.canny_smooth_spin = QSpinBox(edge_card)
-        self.canny_smooth_spin.setRange(5, 500)
-        self.canny_smooth_spin.setValue(20)
-        self.canny_smooth_spin.setToolTip(edge_tooltips[3])
-        self.canny_smooth_spin.valueChanged.connect(self.compute_edges)
-
-        edge_top_bar = QWidget(container)
-        edge_top_bar.setObjectName("EdgeDetectionActionBar")
-        edge_top_bar.setStyleSheet(
-            "QWidget#EdgeDetectionActionBar { background: transparent; }"
-        )
-        edge_bar_layout = QHBoxLayout(edge_top_bar)
-        edge_bar_layout.setContentsMargins(0, 0, 0, 0)
-        edge_bar_layout.setSpacing(6)
-        edge_bar_layout.addStretch(1)
-
-        dock_edge_btn = IconToolButton(
-            self.icons.get("open_in_new", color=blue_accent, size=16),
-            tooltip="Undock Edge Detection into a separate window",
-            parent=edge_top_bar,
-            variant="ghost-icon",
-            size=26,
-        )
-        dock_edge_btn.setIconSize(QSize(14, 14))
-        dock_edge_btn.clicked.connect(self.toggle_edge_detection_dock)
-        self._edge_dock_btn = dock_edge_btn
-        edge_bar_layout.addWidget(dock_edge_btn)
-
-        close_edge_btn = IconToolButton(
-            self.icons.get("close", color=blue_accent, size=16),
-            tooltip="Deactivate edge detection and close",
-            parent=edge_top_bar,
-            variant="ghost-icon",
-            size=26,
-        )
-        close_edge_btn.setIconSize(QSize(14, 14))
-        close_edge_btn.clicked.connect(self._remove_edge_detection)
-        self._edge_close_btn = close_edge_btn
-        edge_bar_layout.addWidget(close_edge_btn)
-        grid.addWidget(edge_top_bar, 0, 0, 1, 2)
-
-        layer_card = CardFrame(
-            "Analysis Layer",
-            parent=container,
-            accent_variant="blue",
-        )
-
-        edge_labels = (
-            QLabel("High threshold:", edge_card),
-            QLabel("Low threshold:", edge_card),
-            QLabel("Minimum length (px):", edge_card),
-            QLabel("Smoothing window (px):", edge_card),
-        )
-        for lbl, tip in zip(edge_labels, edge_tooltips):
-            lbl.setToolTip(tip)
-        layer_labels = (
-            QLabel("Distance from contour (px):", layer_card),
-            QLabel("Layer width (px):", layer_card),
-        )
-        all_labels = edge_labels + layer_labels
-        shared_label_w = max(lbl.sizeHint().width() for lbl in all_labels) + 8
-        for lbl in all_labels:
-            lbl.setMinimumWidth(shared_label_w)
-
-        edge_form.addRow(edge_labels[0], self.canny_high_spin)
-        edge_form.addRow(edge_labels[1], self.canny_low_spin)
-        edge_form.addRow(edge_labels[2], self.canny_len_spin)
-        edge_form.addRow(edge_labels[3], self.canny_smooth_spin)
-        edge_card.body_layout.addLayout(edge_form)
-        edge_card.body_layout.addStretch(1)
-        grid.addWidget(edge_card, 1, 0)
-
-        layer_form = QFormLayout()
-        layer_form.setSpacing(10)
-        layer_form.setLabelAlignment(
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-        )
-        self.layer_dist_spin = QSpinBox(layer_card)
-        self.layer_dist_spin.setRange(0, 500)
-        self.layer_dist_spin.setValue(0)
-        self.layer_width_spin = QSpinBox(layer_card)
-        self.layer_width_spin.setRange(1, 500)
-        self.layer_width_spin.setValue(10)
-        layer_form.addRow(layer_labels[0], self.layer_dist_spin)
-        layer_form.addRow(layer_labels[1], self.layer_width_spin)
-        layer_card.body_layout.addLayout(layer_form)
-        layer_card.body_layout.addStretch(1)
-        grid.addWidget(layer_card, 1, 1)
-        grid.setRowStretch(2, 1)
-
-        self._edge_tab_widget = scroll
-        insert_pos = max(0, self.tabs.count() - 1)
-        self.tabs.insertTab(insert_pos, scroll, "Edge Detection")
-        self._update_tab_bar_accent()
-
-    def compute_edges(self, *_args: Any) -> None:
-        if (
-            not hasattr(self, "stack")
-            or not hasattr(self, "edge_method")
-            or self._edge_tab_widget is None
-        ):
-            return
-        min_len = int(self.canny_len_spin.value())
-        win_len = int(self.canny_smooth_spin.value())
-        if self.edge_method == "compute":
-            field = self.stack.intensity.copy()
-            field[field <= self._current_ilow_float()] = 0
-            peak = float(np.amax(field))
-            field_u8 = (
-                (field / peak * 255).astype(np.uint8)
-                if peak > 0
-                else np.zeros_like(field, dtype=np.uint8)
-            )
-            blurred = cv2.GaussianBlur(field_u8, (5, 5), 0)
-            edges = cv2.Canny(
-                image=blurred,
-                threshold1=float(self.canny_low_spin.value()),
-                threshold2=float(self.canny_high_spin.value()),
-            )
-            raw_contours, _ = cv2.findContours(
-                edges, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE
-            )
-            self.edge_contours = smooth_contours(raw_contours, min_len, win_len)
-            self.ontab_thrsh()
-        elif self.edge_method == "download" and getattr(self, "edge_mask", None) is not None:
-            raw_contours, _ = cv2.findContours(
-                self.edge_mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE
-            )
-            self.edge_contours = smooth_contours(raw_contours, min_len, win_len)
-            self.ontab_thrsh()
-
-    # ------------------------------------------------------------------
     # Secondary Dialogs
     # ------------------------------------------------------------------
 
@@ -4667,280 +4114,6 @@ class Polarimetry(QMainWindow):
 
     # ------------------------------------------------------------------
     # Live Figure Updates
-    # ------------------------------------------------------------------
-
-    def _all_output_figures(self) -> List[Any]:
-        figs = [
-            mgr.canvas.figure
-            for mgr in _pylab_helpers.Gcf.get_all_fig_managers()
-            if getattr(mgr, "canvas", None) is not None
-        ]
-        if self.docked_figures_widget is not None:
-            figs.extend(self.docked_figures_widget.figures)
-        figs.extend(win.figure for win in self._undocked_figure_windows)
-        return figs
-
-    @staticmethod
-    def _figure_title(fig: Any) -> str:
-        docked_title = getattr(fig, "docked_title", None)
-        if docked_title:
-            return str(docked_title)
-        mgr = getattr(getattr(fig, "canvas", None), "manager", None)
-        return mgr.get_window_title() if mgr is not None else ""
-
-    def _is_target_figure(self, fig: Any) -> bool:
-        title = self._figure_title(fig)
-        return (
-            hasattr(self, "datastack") and self.datastack.stem in title
-        ) or self.open_mode == "Open figure"
-
-    def add_axes_on_all_figures(self) -> None:
-        show_axes = self.add_axes_checkbox.isChecked()
-        for fig in self._all_output_figures():
-            if not getattr(fig, "axes", None):
-                continue
-            fig_type = getattr(fig, "type", None)
-            if not self._is_target_figure(fig):
-                continue
-            if fig_type in ("Composite", "Sticks", "Intensity"):
-                fig.axes[0].axis(show_axes)
-                fig.canvas.draw_idle()
-            elif fig_type == "Histogram":
-                p = get_palette(self.theme_mode)
-                fig.axes[0]._pypolar_show_axes = show_axes  # type: ignore[attr-defined]
-                fig.axes[0].tick_params(
-                    colors=p.text_primary,
-                    labelcolor=p.text_primary if show_axes else p.figure_bg,
-                )
-                fig.canvas.draw_idle()
-            spec = getattr(fig, "_pypolar_spec", None)
-            if spec is not None:
-                spec.options["show_axes"] = show_axes
-
-    def colorbar_on_all_figures(self) -> None:
-        show_cb = self.colorbar_checkbox.isChecked()
-        for fig in self._all_output_figures():
-            if not getattr(fig, "axes", None):
-                continue
-            fig_type = getattr(fig, "type", None)
-            if fig_type not in ("Composite", "Sticks", "Intensity"):
-                continue
-            if not self._is_target_figure(fig):
-                continue
-            spec = getattr(fig, "_pypolar_spec", None)
-            if show_cb:
-                if len(fig.axes) < 2:
-                    has_contours = hasattr(self, "edge_contours") or bool(
-                        getattr(spec, "edge_contours", None)
-                    )
-                    if fig_type == "Composite" and len(fig.axes[0].images) >= 2:
-                        cax = make_axes_locatable(fig.axes[0]).append_axes(
-                            "right", size="7%", pad="2%"
-                        )
-                        fig.colorbar(fig.axes[0].images[1], cax=cax)
-                    elif (
-                        fig_type == "Sticks"
-                        or (fig_type == "Intensity" and has_contours)
-                    ) and fig.axes[0].collections:
-                        cax = make_axes_locatable(fig.axes[0]).append_axes(
-                            "right", size="7%", pad="2%"
-                        )
-                        fig.colorbar(fig.axes[0].collections[0], cax=cax)
-                    apply_figure_theme(fig, self.theme_mode)
-            elif len(fig.axes) >= 2:
-                fig.axes[1].remove()
-            if spec is not None:
-                spec.options["show_colorbar"] = show_cb
-            fig.canvas.draw_idle()
-
-    def _on_scale_bar_toggled(self, checked: bool) -> None:
-        self.scale_bar_length_spin.setEnabled(checked)
-        self.scale_bar_loc_combo.setEnabled(checked)
-        self.scale_bar_color_combo.setEnabled(checked)
-        self.scale_bar_on_all_figures()
-        if checked and self.pixel_size_spin.value() <= 0:
-            self._update_status_bar(
-                "Scale bar enabled — enter pixel size in px (nm) on the Intensity tab to display calibrated scale bars."
-            )
-
-    def _update_intensity_tab_scale_bar(self, *, redraw: bool = True) -> None:
-        if not (hasattr(self, "intensity_axis") and hasattr(self, "scale_bar_checkbox")):
-            return
-        opts = self._current_plot_options()
-        has_image = hasattr(self, "stack") or hasattr(self, "datastack")
-        apply_scale_bar(
-            self.intensity_axis,
-            show=bool(opts.show_scale_bar and has_image),
-            pixel_size_nm=opts.pixel_size_nm,
-            length_um=opts.scale_bar_length_um,
-            location=opts.scale_bar_location,
-            color=opts.scale_bar_color,
-        )
-        if redraw and hasattr(self, "intensity_canvas_widget"):
-            self.intensity_canvas_widget.canvas.draw_idle()
-
-    def scale_bar_on_all_figures(self, *_args: Any) -> None:
-        if not hasattr(self, "scale_bar_checkbox"):
-            return
-        opts = self._current_plot_options()
-        self._update_intensity_tab_scale_bar(redraw=True)
-        for fig in self._all_output_figures():
-            fig_type = getattr(fig, "type", None)
-            if fig_type not in ("Composite", "Sticks", "Intensity") or not fig.axes:
-                continue
-            if not self._is_target_figure(fig):
-                continue
-            spec = getattr(fig, "_pypolar_spec", None)
-            px_nm = opts.pixel_size_nm
-            if px_nm <= 0 and spec is not None:
-                px_nm = float(spec.options.get("pixel_size_nm", 0.0) or 0.0)
-            apply_scale_bar(
-                fig.axes[0],
-                show=opts.show_scale_bar,
-                pixel_size_nm=px_nm,
-                length_um=opts.scale_bar_length_um,
-                location=opts.scale_bar_location,
-                color=opts.scale_bar_color,
-            )
-            if spec is not None:
-                spec.options["show_scale_bar"] = bool(opts.show_scale_bar)
-                spec.options["pixel_size_nm"] = float(px_nm)
-                spec.options["scale_bar_length_um"] = float(opts.scale_bar_length_um)
-                spec.options["scale_bar_location"] = str(opts.scale_bar_location)
-                spec.options["scale_bar_color"] = str(opts.scale_bar_color)
-            fig.canvas.draw_idle()
-
-    def _refresh_variable_swatches(self) -> None:
-        cb_flag = self.colorblind_checkbox.isChecked()
-        for swatch, pair in getattr(self, "variable_swatches", ()):
-            swatch.set_colormap(pair[1] if cb_flag else pair[0])
-
-    def colorblind_on_all_figures(self) -> None:
-        cb_flag = self.colorblind_checkbox.isChecked()
-        self._refresh_variable_swatches()
-        for fig in self._all_output_figures():
-            if not getattr(fig, "axes", None):
-                continue
-            title = self._figure_title(fig)
-            fig_type = getattr(fig, "type", None)
-            spec = getattr(fig, "_pypolar_spec", None)
-            if self._is_target_figure(fig):
-                var_name = getattr(fig, "var", "") or ""
-                var = (
-                    self.datastack.get_var(var_name)
-                    if hasattr(self, "datastack") and self.datastack.stem in title
-                    else None
-                )
-                if var is None and var_name:
-                    var = Variable(var_name)
-                cmap = var.get_colormap(cb_flag) if var is not None else None
-                has_contours = hasattr(self, "edge_contours") or bool(
-                    getattr(spec, "edge_contours", None)
-                )
-                if (
-                    fig_type == "Composite"
-                    and cmap is not None
-                    and len(fig.axes[0].images) >= 2
-                ):
-                    fig.axes[0].images[1].set_cmap(cmap)
-                elif (
-                    fig_type == "Sticks"
-                    or (fig_type == "Intensity" and has_contours)
-                ) and fig.axes[0].collections:
-                    target_cmap = (
-                        cmap
-                        if cmap is not None
-                        else (resolve_colormap(COLORWHEEL_TOKEN) if cb_flag else "hsv")
-                    )
-                    for coll in fig.axes[0].collections:
-                        coll.set_cmap(target_cmap)
-                    first_coll = fig.axes[0].collections[0]
-                    for ax_ in fig.canvas.figure.get_axes():
-                        if hasattr(ax_, "_colorbar"):
-                            ax_._colorbar.update_normal(first_coll)
-                elif fig_type == "Histogram" and cmap is not None:
-                    ax = fig.axes[0]
-                    vmin, vmax = (
-                        np.rad2deg(ax.get_xlim())
-                        if ax.name == "polar"
-                        else ax.get_xlim()
-                    )
-                    vmin_, vmax_ = (
-                        (0.0, 180.0)
-                        if var is not None and var.name.startswith("Rho")
-                        else (vmin, vmax)
-                    )
-                    norm = mpl.colors.Normalize(vmin=vmin_, vmax=vmax_)
-                    patches = ax.patches
-                    bins = np.linspace(vmin, vmax, len(patches) + 1)
-                    centers = (bins[:-1] + bins[1:]) / 2
-                    for color, patch in zip(cmap(norm(centers)), patches):
-                        patch.set_facecolor(color)
-                if spec is not None:
-                    spec.options["colorblind"] = bool(cb_flag)
-            if title.startswith("Disk Cone") and len(fig.axes) >= 2:
-                fig.axes[0].images[0].set_cmap(
-                    resolve_colormap(COLORWHEEL_TOKEN) if cb_flag else "hsv"
-                )
-                fig.axes[1].images[0].set_cmap("viridis" if cb_flag else "jet")
-            fig.canvas.draw_idle()
-
-    def update_histogram_bins(self) -> None:
-        ds = getattr(self, "datastack", None)
-        if ds is not None or self.open_mode == "Open figure":
-            update_histogram_bins_on_figures(
-                ds,
-                nbins=int(self.histo_nbins_spin.value()),
-                colorblind=self.colorblind_checkbox.isChecked(),
-                figures=self._all_output_figures(),
-                include_standalone=(self.open_mode == "Open figure"),
-            )
-
-    def pixelsperstick_spinbox_callback(self) -> None:
-        opts = self._current_plot_options()
-        for fig in self._all_output_figures():
-            if not getattr(fig, "axes", None):
-                continue
-            if getattr(fig, "type", None) != "Sticks":
-                continue
-            title = self._figure_title(fig)
-            spec = getattr(fig, "_pypolar_spec", None)
-            matches_live = hasattr(self, "datastack") and self.datastack.stem in title
-            if matches_live:
-                var = self.datastack.get_var(getattr(fig, "var", "") or "")
-                if var is None or var.indx < 0 or var.indx >= len(self.variable_checks):
-                    continue
-                ds_for_sticks = self.datastack
-                _, vmin, vmax = self.get_variable(var.indx)
-                rot = opts.figure_rotation
-            elif self.open_mode == "Open figure" and spec is not None and spec.var_values is not None:
-                ds_for_sticks = spec.make_datastack()
-                var = ds_for_sticks.get_var(spec.var_name or "")
-                if var is None or not ds_for_sticks.vars:
-                    continue
-                vmin, vmax = spec.vmin, spec.vmax
-                rot = float(spec.options.get("figure_rotation", 0.0))
-            else:
-                continue
-            ax = fig.axes[0]
-            for coll in list(ax.collections):
-                coll.remove()
-            sticks = build_sticks_collection(
-                var,
-                ds_for_sticks,
-                step_x=opts.step_x,
-                step_y=opts.step_y,
-                rotation=rot,
-                colorblind=opts.colorblind,
-            )
-            sticks.set_clim([vmin, vmax])
-            ax.add_collection(sticks)
-            if spec is not None:
-                spec.options["step_x"] = int(opts.step_x)
-                spec.options["step_y"] = int(opts.step_y)
-                spec.options["colorblind"] = bool(opts.colorblind)
-            fig.canvas.draw_idle()
-
     # ------------------------------------------------------------------
     # Method, Calibration, File & Option Callbacks
     # ------------------------------------------------------------------
@@ -5149,85 +4322,6 @@ class Polarimetry(QMainWindow):
             self.ontab_thrsh(update=False)
         if record_folder:
             self._record_recent_path(folder)
-
-    def _open_pyfig_file(self, file: Path) -> None:
-        try:
-            spec, legacy_fig = load_pyfig_payload(file)
-        except Exception as exc:
-            logger.warning("Failed to open saved figure %s: %s", file, exc)
-            prompt_action(
-                self,
-                f"Could not open figure '{file.name}':\n\n{exc}",
-                ("OK",),
-                title="Open Figure Failed",
-                pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
-            )
-            return
-
-        self.open_mode = "Open figure"
-        self.last_opened_dir = file.parent
-        self._set_open_combo_mode("Open figure")
-        docked = self.dock_figures_checkbox.isChecked()
-
-        if spec is not None:
-            try:
-                fig, title = build_figure_from_pyfig_spec(
-                    spec,
-                    docked=docked,
-                    link_manager=self.figure_links,
-                    theme_mode=self.theme_mode,
-                )
-            except Exception as exc:
-                logger.warning("Failed to reconstruct figure %s: %s", file, exc)
-                prompt_action(
-                    self,
-                    f"Could not reconstruct figure '{file.name}':\n\n{exc}",
-                    ("OK",),
-                    title="Open Figure Failed",
-                    pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
-                )
-                return
-
-            if docked:
-                self._sync_figures_tab(True)
-                if self.docked_figures_widget is not None:
-                    self.docked_figures_widget.add_figure(fig, title)
-                    self.tabs.setCurrentWidget(self.docked_figures_widget)
-            else:
-                fig.show()
-        else:
-            fig = legacy_fig
-            raw_title = getattr(fig, "docked_title", None)
-            if raw_title:
-                title = str(raw_title)
-            else:
-                parts = [
-                    str(p)
-                    for p in (getattr(fig, "var", None), getattr(fig, "type", None))
-                    if p
-                ]
-                title = " ".join(parts) or file.stem
-            fig.docked_title = title  # type: ignore[attr-defined]
-            apply_figure_theme(fig, self.theme_mode)
-            mgr = getattr(getattr(fig, "canvas", None), "manager", None)
-            if docked and mgr is None:
-                self._sync_figures_tab(True)
-                if self.docked_figures_widget is not None:
-                    self.docked_figures_widget.add_figure(fig, title)
-                    self.tabs.setCurrentWidget(self.docked_figures_widget)
-            elif mgr is not None:
-                mgr.set_window_title(title)
-                fig.show()
-            else:
-                canvas_widget = PyPOLARCanvasWidget(
-                    fig, tab_title=title, hud_position="bottom-right"
-                )
-                self._on_figure_undocked(fig, canvas_widget, title)
-
-        if self.crop_window is not None:
-            self.crop_window.sync_to_image_size(reset_values=True)
-        self._record_recent_path(file)
-        self._update_status_bar(f"Opened figure: {file.name}")
 
     def open_file_action(self, mode: str) -> None:
         if mode == "Open file":
@@ -8475,436 +7569,6 @@ class Polarimetry(QMainWindow):
                 pass
         canvas.draw_idle()
 
-    def _sync_live_inspector_toggle_state(self, active: bool) -> None:
-        if hasattr(self, "live_inspector_btn"):
-            self.live_inspector_btn.blockSignals(True)
-            self.live_inspector_btn.setChecked(active)
-            self.live_inspector_btn.blockSignals(False)
-        if hasattr(self, "_act_live_fit"):
-            self._act_live_fit.blockSignals(True)
-            self._act_live_fit.setChecked(active)
-            self._act_live_fit.blockSignals(False)
-
-    def _detach_live_inspector_hooks(self) -> None:
-        for canvas, cid in self._live_fit_cids:
-            try:
-                canvas.mpl_disconnect(cid)
-            except Exception:
-                pass
-        self._live_fit_cids.clear()
-        for canvas, ev_filter in self._live_fit_event_filters:
-            try:
-                canvas.removeEventFilter(ev_filter)
-            except Exception:
-                pass
-            try:
-                ev_filter.deleteLater()
-            except RuntimeError:
-                pass
-        self._live_fit_event_filters.clear()
-        for canvas, vline, hline in list(self._live_fit_crosshairs.values()):
-            for line in (vline, hline):
-                try:
-                    line.remove()
-                except Exception:
-                    pass
-            try:
-                canvas.draw_idle()
-            except Exception:
-                pass
-        self._live_fit_crosshairs.clear()
-        self._live_fit_last_click = None
-        self._live_fit_locked_at = 0.0
-
-    def _prune_live_inspector_figure(self, fig: Any) -> None:
-        """Remove Live Fit Inspector hooks and crosshair handles for a closed ``fig``."""
-        canvas = getattr(fig, "canvas", None)
-        remaining_cids: List[Tuple[Any, int]] = []
-        for c, cid in self._live_fit_cids:
-            if canvas is not None and c is canvas:
-                try:
-                    c.mpl_disconnect(cid)
-                except Exception:
-                    pass
-            else:
-                remaining_cids.append((c, cid))
-        self._live_fit_cids = remaining_cids
-
-        remaining_filters: List[Tuple[Any, QObject]] = []
-        for c, ev_filter in self._live_fit_event_filters:
-            if canvas is not None and c is canvas:
-                try:
-                    c.removeEventFilter(ev_filter)
-                except Exception:
-                    pass
-                try:
-                    ev_filter.deleteLater()
-                except RuntimeError:
-                    pass
-            else:
-                remaining_filters.append((c, ev_filter))
-        self._live_fit_event_filters = remaining_filters
-
-        fig_ax_ids = {id(ax) for ax in getattr(fig, "axes", ())}
-        for ax_id in list(self._live_fit_crosshairs.keys()):
-            c, vline, hline = self._live_fit_crosshairs[ax_id]
-            if ax_id in fig_ax_ids or (canvas is not None and c is canvas):
-                for line in (vline, hline):
-                    try:
-                        line.remove()
-                    except Exception:
-                        pass
-                self._live_fit_crosshairs.pop(ax_id, None)
-        if self._live_fit_last_click is not None and self._live_fit_last_click[0] in fig_ax_ids:
-            self._live_fit_last_click = None
-        if (
-            self._live_fit_inspector is not None
-            and self._live_fit_inspector.isVisible()
-        ):
-            self._update_status_bar()
-
-    def _update_live_inspector_crosshair(
-        self,
-        ax: plt.Axes,
-        x: float,
-        y: float,
-        *,
-        locked: bool = False,
-    ) -> None:
-        """Position and style the live inspector crosshair on ``ax`` (hiding others)."""
-        target_id = id(ax)
-        color = ORANGE[0] if locked else "w"
-        lw = 1.3 if locked else 1.0
-        alpha = 0.95 if locked else 0.85
-
-        for ax_id, (canvas, vline, hline) in list(self._live_fit_crosshairs.items()):
-            try:
-                if ax_id == target_id:
-                    vline.set_data([x, x], ax.get_ylim())
-                    hline.set_data(ax.get_xlim(), [y, y])
-                    for line in (vline, hline):
-                        line.set_color(color)
-                        line.set_linewidth(lw)
-                        line.set_alpha(alpha)
-                        line.set_visible(True)
-                    canvas.draw_idle()
-                elif vline.get_visible() or hline.get_visible():
-                    vline.set_visible(False)
-                    hline.set_visible(False)
-                    canvas.draw_idle()
-            except RuntimeError:
-                self._live_fit_crosshairs.pop(ax_id, None)
-
-    def _hide_live_inspector_crosshair(self, ax: plt.Axes) -> None:
-        ax_id = id(ax)
-        entry = self._live_fit_crosshairs.get(ax_id)
-        if entry is None:
-            return
-        canvas, vline, hline = entry
-        if vline.get_visible() or hline.get_visible():
-            vline.set_visible(False)
-            hline.set_visible(False)
-            try:
-                canvas.draw_idle()
-            except RuntimeError:
-                self._live_fit_crosshairs.pop(ax_id, None)
-
-    def _on_live_inspector_lock_changed(self, locked: bool) -> None:
-        color = ORANGE[0] if locked else "w"
-        lw = 1.3 if locked else 1.0
-        alpha = 0.95 if locked else 0.85
-        for ax_id, (canvas, vline, hline) in list(self._live_fit_crosshairs.items()):
-            if vline.get_visible() or hline.get_visible():
-                for line in (vline, hline):
-                    line.set_color(color)
-                    line.set_linewidth(lw)
-                    line.set_alpha(alpha)
-                try:
-                    canvas.draw_idle()
-                except RuntimeError:
-                    self._live_fit_crosshairs.pop(ax_id, None)
-
-    def _attach_live_inspector_hooks(self) -> int:
-        """Bind hover, leave, crosshair, and click-lock hooks on open Composite figures."""
-        self._detach_live_inspector_hooks()
-        hooked = 0
-        for fig in self._all_output_figures():
-            if getattr(fig, "type", None) != "Composite" or not fig.axes:
-                continue
-            if hasattr(self, "datastack") and not self._is_target_figure(fig):
-                continue
-            ax = fig.axes[0]
-            canvas = getattr(fig, "canvas", None)
-            if canvas is None:
-                continue
-            vline = mpl.lines.Line2D(
-                [], [], lw=1.0, color="w", alpha=0.85, zorder=15, visible=False
-            )
-            hline = mpl.lines.Line2D(
-                [], [], lw=1.0, color="w", alpha=0.85, zorder=15, visible=False
-            )
-            ax.add_line(vline)
-            ax.add_line(hline)
-            self._live_fit_crosshairs[id(ax)] = (canvas, vline, hline)
-
-            cid_move = canvas.mpl_connect(
-                "motion_notify_event",
-                lambda ev, a=ax, c=canvas: self._on_live_inspector_motion(ev, a, c),
-            )
-            cid_click = canvas.mpl_connect(
-                "button_press_event",
-                lambda ev, a=ax, c=canvas: self._on_live_inspector_click(ev, a, c),
-            )
-            cid_leave = canvas.mpl_connect(
-                "axes_leave_event",
-                lambda ev, a=ax: self._on_live_inspector_leave(ev, a),
-            )
-            cid_close = canvas.mpl_connect(
-                "close_event",
-                lambda _ev, f=fig: self._prune_live_inspector_figure(f),
-            )
-            self._live_fit_cids.append((canvas, cid_move))
-            self._live_fit_cids.append((canvas, cid_click))
-            self._live_fit_cids.append((canvas, cid_leave))
-            self._live_fit_cids.append((canvas, cid_close))
-            if hasattr(canvas, "installEventFilter"):
-                ev_filter = _LiveFitCanvasEventFilter(
-                    ax,
-                    canvas,
-                    self._lock_live_inspector_at,
-                    parent=self,
-                )
-                canvas.installEventFilter(ev_filter)
-                self._live_fit_event_filters.append((canvas, ev_filter))
-            hooked += 1
-        return hooked
-
-    def _update_live_inspector_availability(self, method: str) -> None:
-        """Enable Live Fit Inspector only when the active method is ``1PF``."""
-        enabled = method == "1PF"
-        if hasattr(self, "live_inspector_btn"):
-            self.live_inspector_btn.setEnabled(enabled)
-        if hasattr(self, "_act_live_fit"):
-            self._act_live_fit.setEnabled(enabled)
-        if not enabled:
-            self.toggle_live_fit_inspector(False)
-
-    def toggle_live_fit_inspector(self, checked: Optional[bool] = None) -> None:
-        """Show or hide the floating Live Fit Inspector and bind Composite hover hooks."""
-        currently_open = (
-            self._live_fit_inspector is not None
-            and self._live_fit_inspector.isVisible()
-        )
-        target_open = (not currently_open) if checked is None else bool(checked)
-        if target_open and self.method_combo.currentText() != "1PF":
-            self._sync_live_inspector_toggle_state(False)
-            return
-        if not target_open:
-            self._detach_live_inspector_hooks()
-            if self._live_fit_inspector is not None:
-                self._live_fit_inspector.blockSignals(True)
-                self._live_fit_inspector.close()
-                self._live_fit_inspector.blockSignals(False)
-            self._sync_live_inspector_toggle_state(False)
-            self._update_status_bar()
-            return
-
-        if self._live_fit_inspector is None:
-            self._live_fit_inspector = LiveFitInspectorDialog(
-                self.icons,
-                parent=self,
-            )
-            self._live_fit_inspector.closed.connect(self._on_live_inspector_closed)
-            self._live_fit_inspector.lock_switch.toggled.connect(
-                self._on_live_inspector_lock_changed
-            )
-
-        self._live_fit_inspector.apply_theme_palette()
-        hooked = self._attach_live_inspector_hooks()
-        if hooked == 0:
-            self._live_fit_inspector.clear_display(
-                "Open a Composite figure (Run Analysis) and hover over it to inspect I(\u03B1) vs. fit"
-            )
-        self._live_fit_inspector.show()
-        self._live_fit_inspector.raise_()
-        self._sync_live_inspector_toggle_state(True)
-        self._update_status_bar()
-
-    def _on_live_inspector_closed(self) -> None:
-        if self._live_fit_inspector is not None:
-            self._live_fit_inspector.hide()
-        self._detach_live_inspector_hooks()
-        self._sync_live_inspector_toggle_state(False)
-        self._update_status_bar()
-
-    def _extract_hover_modulation(
-        self, x_disp: float, y_disp: float
-    ) -> Tuple[Tuple[int, int], Any]:
-        fig_rot = float(self.figure_rotation_spin.value())
-        ix, iy = canvas_xy_to_pixel(
-            x_disp,
-            y_disp,
-            self.datastack.width,
-            self.datastack.height,
-            figure_rotation=fig_rot,
-        )
-        data = extract_pixel_modulation(
-            self.datastack,
-            ix,
-            iy,
-            polar_dir=self.polar_dir_value,
-            offset_angle=float(self.offset_angle_spin.value()),
-            figure_rotation=fig_rot,
-        )
-        return (ix, iy), data
-
-    def _on_live_inspector_leave(self, event: Any, ax: plt.Axes) -> None:
-        if (
-            self._live_fit_inspector is None
-            or not self._live_fit_inspector.isVisible()
-            or self._live_fit_inspector.is_locked
-            or getattr(event, "inaxes", None) not in (ax, None)
-        ):
-            return
-        self._hide_live_inspector_crosshair(ax)
-
-    @staticmethod
-    def _is_canvas_nav_mode_active(canvas: Any) -> bool:
-        """Return ``True`` when the figure toolbar has Zoom or Pan active."""
-        if canvas is None:
-            return False
-        toolbars = []
-        tb = getattr(canvas, "toolbar", None)
-        if tb is not None:
-            toolbars.append(tb)
-        mgr_tb = getattr(getattr(canvas, "manager", None), "toolbar", None)
-        if mgr_tb is not None and mgr_tb is not tb:
-            toolbars.append(mgr_tb)
-        for toolbar in toolbars:
-            mode = getattr(toolbar, "mode", None)
-            if mode is not None:
-                mode_name = getattr(mode, "name", None)
-                if mode_name is not None:
-                    if str(mode_name).upper() != "NONE":
-                        return True
-                elif isinstance(mode, str):
-                    if mode.strip() and mode.strip().upper() != "NONE":
-                        return True
-                elif bool(mode):
-                    return True
-            actions = getattr(toolbar, "_actions", None) or {}
-            for key in ("zoom", "pan"):
-                act = actions.get(key)
-                if act is not None and callable(getattr(act, "isChecked", None)):
-                    try:
-                        if act.isChecked():
-                            return True
-                    except RuntimeError:
-                        pass
-        return False
-
-    def _lock_live_inspector_at(
-        self, ax: plt.Axes, canvas: Any, x_disp: float, y_disp: float
-    ) -> bool:
-        """Lock the Live Fit Inspector onto ``(x_disp, y_disp)`` on ``ax`` if valid."""
-        if (
-            self._live_fit_inspector is None
-            or not self._live_fit_inspector.isVisible()
-            or self._cid1 is not None
-            or not hasattr(self, "datastack")
-            or self._is_canvas_nav_mode_active(canvas)
-        ):
-            return False
-        cursor_xy, data = self._extract_hover_modulation(x_disp, y_disp)
-        self._live_fit_last_click = None
-        if data is None:
-            self._live_fit_inspector.lock_switch.setChecked(False)
-            self._live_fit_inspector.update_pixel(
-                None, cursor_xy=cursor_xy, force=True
-            )
-            self._update_live_inspector_crosshair(ax, x_disp, y_disp, locked=False)
-            return False
-        self._live_fit_inspector.update_pixel(data, cursor_xy=cursor_xy, force=True)
-        self._live_fit_inspector.lock_switch.setChecked(True)
-        self._live_fit_locked_at = time.monotonic()
-        self._update_live_inspector_crosshair(ax, x_disp, y_disp, locked=True)
-        return True
-
-    def _on_live_inspector_motion(
-        self, event: MouseEvent, ax: plt.Axes, canvas: Any = None
-    ) -> None:
-        if (
-            self._live_fit_inspector is None
-            or not self._live_fit_inspector.isVisible()
-            or self._live_fit_inspector.is_locked
-            or self._cid1 is not None
-            or not hasattr(self, "datastack")
-            or event.inaxes != ax
-            or event.xdata is None
-            or event.ydata is None
-        ):
-            return
-        target_canvas = (
-            canvas
-            if canvas is not None
-            else getattr(getattr(ax, "figure", None), "canvas", None)
-        )
-        if self._is_canvas_nav_mode_active(target_canvas):
-            self._hide_live_inspector_crosshair(ax)
-            return
-        x_disp, y_disp = float(event.xdata), float(event.ydata)
-        self._update_live_inspector_crosshair(ax, x_disp, y_disp, locked=False)
-        cursor_xy, data = self._extract_hover_modulation(x_disp, y_disp)
-        self._live_fit_inspector.update_pixel(data, cursor_xy=cursor_xy)
-
-    def _on_live_inspector_click(
-        self, event: MouseEvent, ax: plt.Axes, canvas: Any
-    ) -> None:
-        if (
-            self._live_fit_inspector is None
-            or not self._live_fit_inspector.isVisible()
-            or self._cid1 is not None
-            or not hasattr(self, "datastack")
-            or event.button != 1
-            or event.inaxes != ax
-            or event.xdata is None
-            or event.ydata is None
-        ):
-            return
-        if self._is_canvas_nav_mode_active(canvas):
-            return
-        now = time.monotonic()
-        x_disp, y_disp = float(event.xdata), float(event.ydata)
-        is_double_click = bool(getattr(event, "dblclick", False))
-        if not is_double_click and self._live_fit_last_click is not None:
-            last_ax_id, last_t, last_x, last_y = self._live_fit_last_click
-            x0, x1 = ax.get_xlim()
-            y0, y1 = ax.get_ylim()
-            tol = max(6.0, 0.05 * max(abs(x1 - x0), abs(y1 - y0)))
-            if (
-                last_ax_id == id(ax)
-                and (now - last_t) <= 1.0
-                and math.hypot(x_disp - last_x, y_disp - last_y) <= tol
-            ):
-                is_double_click = True
-
-        if is_double_click:
-            self._lock_live_inspector_at(ax, canvas, x_disp, y_disp)
-            return
-
-        # Ignore a trailing press right after Qt double-click locked the inspector
-        if self._live_fit_inspector.is_locked and (now - self._live_fit_locked_at) < 0.35:
-            return
-
-        self._live_fit_last_click = (id(ax), now, x_disp, y_disp)
-        if self._live_fit_inspector.is_locked:
-            cursor_xy, data = self._extract_hover_modulation(x_disp, y_disp)
-            self._live_fit_inspector.lock_switch.setChecked(False)
-            self._update_live_inspector_crosshair(ax, x_disp, y_disp, locked=False)
-            self._live_fit_inspector.update_pixel(
-                data, cursor_xy=cursor_xy, force=True
-            )
-
     # ------------------------------------------------------------------
     # Mask Export, Data Merging, Analysis & Output
     # ------------------------------------------------------------------
@@ -9241,7 +7905,7 @@ class Polarimetry(QMainWindow):
 
         self._batch_errors = []
         self._batch_is_folder = is_folder
-        self.tabs.setCurrentIndex(0)
+        self._batch_docked_capped = False
 
         config = self._build_batch_config(is_folder_batch=is_folder)
         if is_folder:
@@ -9338,10 +8002,6 @@ class Polarimetry(QMainWindow):
         self._analysis_worker = None
         self._set_analysis_running_ui(False)
 
-        if self._batch_is_folder and self.filelist:
-            self.open_file(self.filelist[0])
-            self.initialize()
-
         if cancelled:
             msg = f"Analysis cancelled ({completed} of {total} stacks completed)."
             self._update_status_bar(msg)
@@ -9366,10 +8026,18 @@ class Polarimetry(QMainWindow):
                 pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
             )
         elif self._batch_is_folder:
-            self._update_status_bar(f"Completed batch analysis of {total} stacks.")
+            cap_note = (
+                f" Displayed preview figures were capped at {MAX_BATCH_DOCKED_FIGURES}; "
+                "all requested files were saved to disk."
+                if self._batch_docked_capped
+                else ""
+            )
+            self._update_status_bar(
+                f"Completed batch analysis of {total} stacks.{cap_note}"
+            )
             prompt_action(
                 self,
-                message=f"Finished analyzing all {total} stacks.",
+                message=f"Finished analyzing all {total} stacks.{cap_note}",
                 button_labels=("OK",),
                 title="Batch Complete",
                 pixmap=self.icons.pixmap("check_circle", color=ORANGE[0], size=34),
@@ -9377,81 +8045,14 @@ class Polarimetry(QMainWindow):
         else:
             self._update_status_bar(f"Analysis complete for {self.datastack.name}.")
 
-    def analyze_stack(
-        self, datastack: DataStack, for_calib: bool = False
-    ) -> Optional[List[List[Any]]]:
-        if not datastack.rois:
-            self.per_roi_check.setChecked(False)
-        params = self.current_analysis_params()
-        roi_map, mask = compute_roi_map(
-            datastack,
-            self.get_mask(datastack),
-            params.ilow,
-            self.per_roi_check.isChecked(),
-        )
-        datastack.dark = params.dark
-        datastack.method = params.method
-
-        field = np.maximum(
-            self.stack.values.astype(float) - (params.dark + params.removed_intensity),
-            0.0,
-        )
-        if params.method == "CARS":
-            field = np.sqrt(field)
-        elif params.method.startswith("4POLAR"):
-            field[[1, 2]] = field[[2, 1]]
-
-        calibration = (
-            self.CD
-            if params.method in ("1PF", "4POLAR 2D", "4POLAR 3D")
-            else None
-        )
-        field = bin_field(field, (params.bin_width, params.bin_height))
-
-        edge_contours_map: Optional[np.ndarray] = None
-        if hasattr(self, "edge_contours"):
-            edge_contours_map, datastack.xct, datastack.yct = (
-                compute_contour_orientation_map(
-                    self.edge_contours,
-                    (self.stack.height, self.stack.width),
-                    distance=int(self.layer_dist_spin.value()),
-                    layer_width=int(self.layer_width_spin.value()),
-                )
-            )
-
-        global_mask = np.any(mask, axis=0) if mask.ndim == 3 else mask
-        datastack = compute_fields(
-            field,
-            datastack,
-            global_mask,
-            method=params.method,
-            polar_dir=params.polar_dir,
-            offset_angle=params.offset_angle,
-            calibration=calibration,
-            edge_contours=edge_contours_map,
-            reference_angle=params.reference_angle,
-            rotation=params.stick_rotation,
-            for_calib=for_calib,
-        )
-
-        if for_calib:
-            if self.per_roi_check.isChecked():
-                return [
-                    compute_statistics_row(
-                        datastack, roi_map, params, roi=roi, simplify=True
-                    )[0]
-                    for roi in datastack.rois
-                    if roi.get("select")
-                ]
-            return [
-                compute_statistics_row(
-                    datastack, roi_map, params, roi=None, simplify=True
-                )[0]
-            ]
-
-        self._plot_all_outputs(datastack, roi_map)
-        self._save_all_outputs(datastack, roi_map, params)
-        return None
+    def _can_show_more_batch_figures(self) -> bool:
+        """Return False during folder batches once open UI figures hit the memory cap."""
+        if not self._batch_is_folder:
+            return True
+        if len(self._all_output_figures()) >= MAX_BATCH_DOCKED_FIGURES:
+            self._batch_docked_capped = True
+            return False
+        return True
 
     def _plot_histos_for_var(
         self,
@@ -9463,13 +8064,14 @@ class Polarimetry(QMainWindow):
         display, vmin, vmax = self.get_variable(var.indx)
         if not display:
             return
-        show_ui = self.show_checks[2].isChecked()
+        want_show = self.show_checks[2].isChecked()
         save_disk = self.save_checks[2].isChecked()
         docked = self.dock_figures_checkbox.isChecked()
         created: List[Tuple[Any, str]] = []
         if self.per_roi_check.isChecked():
             for roi in datastack.rois:
                 if roi.get("select"):
+                    show_ui = want_show and self._can_show_more_batch_figures()
                     created.extend(
                         plot_histogram(
                             var,
@@ -9485,6 +8087,7 @@ class Polarimetry(QMainWindow):
                         )
                     )
         else:
+            show_ui = want_show and self._can_show_more_batch_figures()
             created.extend(
                 plot_histogram(
                     var,
@@ -9501,7 +8104,10 @@ class Polarimetry(QMainWindow):
             )
         if created and self.docked_figures_widget is not None:
             for fig, title in created:
-                self.docked_figures_widget.add_figure(fig, title)
+                if self._can_show_more_batch_figures():
+                    self.docked_figures_widget.add_figure(fig, title)
+                else:
+                    plt.close(fig)
 
     def _plot_all_outputs(
         self,
@@ -9520,10 +8126,11 @@ class Polarimetry(QMainWindow):
             else getattr(self, "edge_contours", None)
         )
         added_docked = 0
+        show_int = self.show_checks[3].isChecked() and self._can_show_more_batch_figures()
         res_int = plot_intensity(
             datastack,
             opts,
-            show_ui=self.show_checks[3].isChecked(),
+            show_ui=show_int,
             save_to_disk=self.save_checks[3].isChecked(),
             edge_contours=contours_to_plot,
             docked=docked,
@@ -9536,13 +8143,16 @@ class Polarimetry(QMainWindow):
             display, vmin, vmax = self.get_variable(var.indx)
             if not display:
                 continue
+            show_comp = (
+                self.show_checks[0].isChecked() and self._can_show_more_batch_figures()
+            )
             res_comp = plot_composite(
                 var,
                 datastack,
                 vmin,
                 vmax,
                 opts,
-                show_ui=self.show_checks[0].isChecked(),
+                show_ui=show_comp,
                 save_to_disk=self.save_checks[0].isChecked(),
                 docked=docked,
                 link_manager=self.figure_links,
@@ -9550,13 +8160,16 @@ class Polarimetry(QMainWindow):
             if res_comp is not None and self.docked_figures_widget is not None:
                 self.docked_figures_widget.add_figure(*res_comp)
                 added_docked += 1
+            show_sticks = (
+                self.show_checks[1].isChecked() and self._can_show_more_batch_figures()
+            )
             res_sticks = plot_sticks(
                 var,
                 datastack,
                 vmin,
                 vmax,
                 opts,
-                show_ui=self.show_checks[1].isChecked(),
+                show_ui=show_sticks,
                 save_to_disk=self.save_checks[1].isChecked(),
                 docked=docked,
                 link_manager=self.figure_links,
@@ -9577,79 +8190,6 @@ class Polarimetry(QMainWindow):
         ):
             self._attach_live_inspector_hooks()
             self._update_status_bar()
-
-    def _save_all_outputs(
-        self,
-        datastack: DataStack,
-        roi_map: np.ndarray,
-        params: AnalysisParams,
-    ) -> None:
-        has_edges = hasattr(self, "edge_contours")
-        save_csv_flag = self.extension_checks[0].isChecked()
-        save_mat_flag = self.extension_checks[1].isChecked()
-        per_roi = self.per_roi_check.isChecked()
-
-        if per_roi:
-            for roi in datastack.rois:
-                if roi.get("select"):
-                    if save_mat_flag:
-                        save_stack_mat(
-                            datastack,
-                            roi_map,
-                            params.method,
-                            has_edge_contours=has_edges,
-                            roi=roi,
-                        )
-                    if save_csv_flag:
-                        save_stack_csv(
-                            datastack,
-                            roi_map,
-                            params.method,
-                            has_edge_contours=has_edges,
-                            roi=roi,
-                        )
-        else:
-            if save_mat_flag:
-                save_stack_mat(
-                    datastack,
-                    roi_map,
-                    params.method,
-                    has_edge_contours=has_edges,
-                    roi=None,
-                )
-            if save_csv_flag:
-                save_stack_csv(
-                    datastack,
-                    roi_map,
-                    params.method,
-                    has_edge_contours=has_edges,
-                    roi=None,
-                )
-
-        if self.extension_checks[2].isChecked():
-            suffix = "_Stats_c.xlsx" if has_edges else "_Stats.xlsx"
-            if self.filelist:
-                excel_file = self.stack.folder / f"{self.stack.folder.stem}{suffix}"
-                title = self.stack.folder.stem
-            else:
-                excel_file = self.stack.file.with_name(f"{self.stack.stem}{suffix}")
-                title = self.stack.stem
-            append_stats_excel(
-                excel_file,
-                title,
-                datastack,
-                roi_map,
-                params,
-                per_roi=per_roi,
-            )
-
-        if self.extension_checks[3].isChecked():
-            save_stack_gif(
-                self.stack,
-                contrast=max(0.01, self.contrast_intensity_slider.value() / 100.0),
-                rotation=float(self.figure_rotation_spin.value()),
-                xylim=self.crop_limits,
-            )
 
     def _focus_is_editable_input(self) -> bool:
         focused = QApplication.focusWidget()

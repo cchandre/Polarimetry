@@ -110,6 +110,14 @@ class FigureLinkManager:
                         peer.set_ylim(ylim, emit=False)
                         changed = True
                     if changed:
+                        try:
+                            from pypolar.plotting.figures import (
+                                refresh_scale_bar_if_attached,
+                            )
+
+                            refresh_scale_bar_if_attached(peer)
+                        except Exception:
+                            pass
                         fig = getattr(peer, "figure", None)
                         canvas = getattr(fig, "canvas", None)
                         if canvas is not None:

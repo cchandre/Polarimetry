@@ -82,14 +82,19 @@ class TestMathUtils(unittest.TestCase):
     def test_angle_edge_horizontal_and_vertical(self) -> None:
         horiz = np.array([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]])
         angles, normals = angle_edge(horiz)
-        np.testing.assert_allclose(angles[:2], [0.0, 0.0], atol=1e-6)
-        np.testing.assert_allclose(normals[:2], [[0.0, -1.0], [0.0, -1.0]], atol=1e-6)
-        # Last duplicate diff should be zeroed cleanly (not uninitialized memory)
-        np.testing.assert_allclose(normals[2], [0.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(angles, [0.0, 0.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(
+            normals, [[0.0, -1.0], [0.0, -1.0], [0.0, -1.0]], atol=1e-6
+        )
+
+        # Degenerate zero-length contour produces clean zero normals
+        degen = np.array([[5.0, 5.0], [5.0, 5.0], [5.0, 5.0]])
+        _, degen_normals = angle_edge(degen)
+        np.testing.assert_allclose(degen_normals, np.zeros((3, 2)), atol=1e-6)
 
         vert = np.array([[0.0, 0.0], [0.0, 1.0], [0.0, 2.0]])
         angles_v, _ = angle_edge(vert)
-        np.testing.assert_allclose(angles_v[:2], [90.0, 90.0], atol=1e-6)
+        np.testing.assert_allclose(angles_v, [90.0, 90.0, 90.0], atol=1e-6)
 
     def test_find_matches_within_tolerance(self) -> None:
         a = np.array([[0.0, 0.0], [10.0, 10.0], [100.0, 100.0]])

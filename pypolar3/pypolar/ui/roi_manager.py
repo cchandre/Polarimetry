@@ -569,15 +569,38 @@ class ROIManager(QDialog):
             rotate_roi(roi, delta_deg)
         self.rois_changed.emit()
 
-    def save_rois(self) -> None:
+    def save_rois(self, file_path: Optional[Path] = None) -> Optional[Path]:
         if not self._rois:
-            return
+            return None
         self.sync_to_rois()
-        save_rois_pyroi(self._rois, self._default_save_file)
+        if file_path is None:
+            default_path = str(self._default_save_file.with_suffix(".pyroi"))
+            selected, _ = QFileDialog.getSaveFileName(
+                self,
+                "Save PyPOLAR ROIs",
+                default_path,
+                "PyPOLAR ROI Set (*.pyroi)",
+            )
+            if not selected:
+                return None
+            target = Path(selected)
+        else:
+            target = Path(file_path)
+        try:
+            save_rois_pyroi(self._rois, target)
+        except Exception as exc:
+            prompt_action(
+                self,
+                f"Could not save ROIs to '{target.name}':\n{exc}",
+                ("OK",),
+                title="Save ROIs Failed",
+            )
+            return None
+        return target.with_suffix(".pyroi")
 
-    def export_imagej_rois(self) -> None:
+    def export_imagej_rois(self) -> Optional[Path]:
         if not self._rois:
-            return
+            return None
         self.sync_to_rois()
         default_suffix = ".roi" if len(self._rois) == 1 else ".zip"
         default_path = str(self._default_save_file.with_suffix(default_suffix))
@@ -588,8 +611,17 @@ class ROIManager(QDialog):
             "ImageJ ROI Set (*.zip);;ImageJ Single ROI (*.roi)",
         )
         if not selected:
-            return
-        save_rois_imagej(self._rois, Path(selected))
+            return None
+        try:
+            return save_rois_imagej(self._rois, Path(selected))
+        except Exception as exc:
+            prompt_action(
+                self,
+                f"Could not export ImageJ ROIs:\n{exc}",
+                ("OK",),
+                title="Export ImageJ ROIs Failed",
+            )
+            return None
 
     def load_rois(self) -> None:
         selected, _ = QFileDialog.getOpenFileName(

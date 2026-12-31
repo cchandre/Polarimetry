@@ -736,14 +736,15 @@ def check_for_updates(current_version: str = __version__) -> Optional[str]:
     return latest
 
 
-def show_update_dialog(parent: Any) -> None:
-    """Check GitHub for a newer release and prompt the user."""
+def _present_update_result(
+    parent: Any, latest: Optional[str], error: Optional[str]
+) -> None:
+    """Display the update-check outcome dialog on the Qt main thread."""
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QPixmap
 
     from pypolar.ui.widgets import prompt_action
 
-    latest, error = query_latest_release()
     pixmap = QPixmap()
     for name in ("main_icon.icns", "icons/blur_circular-512.png"):
         candidate = PACKAGE_DIR / name
@@ -796,6 +797,41 @@ def show_update_dialog(parent: Any) -> None:
             title="Check for Updates",
             pixmap=pixmap,
         )
+
+
+def show_update_dialog(parent: Any) -> None:
+    """Check GitHub for a newer release asynchronously without blocking the UI thread."""
+    from PySide6.QtCore import QThread, Signal
+
+    existing = getattr(parent, "_update_check_worker", None)
+    if existing is not None:
+        try:
+            if existing.isRunning():
+                return
+        except RuntimeError:
+            pass
+
+    class _UpdateCheckWorker(QThread):
+        result_ready = Signal(object, object)
+
+        def run(self) -> None:
+            latest, err = query_latest_release()
+            self.result_ready.emit(latest, err)
+
+    if hasattr(parent, "_update_status_bar"):
+        parent._update_status_bar("Checking for PyPOLAR updates...")
+
+    worker = _UpdateCheckWorker(parent)
+
+    def _on_result(latest: Optional[str], error: Optional[str]) -> None:
+        if getattr(parent, "_update_check_worker", None) is worker:
+            parent._update_check_worker = None
+        _present_update_result(parent, latest, error)
+
+    worker.result_ready.connect(_on_result)
+    worker.finished.connect(worker.deleteLater)
+    parent._update_check_worker = worker
+    worker.start()
 
 
 def show_about_dialog(parent: Any) -> None:

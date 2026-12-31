@@ -1,0 +1,667 @@
+"""Regression and feature tests for the v3.0.1 full codebase audit (P0–P3)."""
+
+from __future__ import annotations
+
+import json
+import os
+import pickle
+import tempfile
+import unittest
+import warnings
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import joblib
+import matplotlib.pyplot as plt
+import numpy as np
+import scipy.io
+import tifffile
+
+from pypolar.core.analysis import AnalysisParams, compute_fields
+from pypolar.core.calibration import Calibration
+from pypolar.core.math_utils import find_matches
+from pypolar.core.models import DataStack, Stack
+from pypolar.core.registration import (
+    evaluate_homography,
+    refine_homography,
+    slice_4polar_stack,
+)
+from pypolar.io.readers import (
+    load_registration,
+    load_rois_from_file,
+    load_tiff_stack,
+)
+from pypolar.io.writers import (
+    append_stats_excel,
+    merge_csv_files,
+    merge_mat_files,
+    save_registration,
+    save_rois_pyroi,
+    save_stack_mat,
+)
+from pypolar.plotting.colorbar import ColorbarSpec, build_colorbar_figure
+from pypolar.plotting.figures import PlotOptions, apply_scale_bar, plot_composite
+from pypolar.plotting.links import FigureLinkManager
+
+
+def _make_shg_stack_file(path: Path, *, rho_deg: float = 35.0, nangle: int = 18, size: int = 16) -> Path:
+    alphas = -np.linspace(0.0, 180.0, nangle, endpoint=False)
+    signal = (
+        800.0
+        + 320.0 * np.cos(2.0 * np.deg2rad(alphas - rho_deg))
+        + 80.0 * np.cos(4.0 * np.deg2rad(alphas - rho_deg))
+    )
+    arr = np.full((nangle, size, size), 15.0, dtype=np.float32)
+    for k in range(nangle):
+        arr[k, 2 : size - 2, 2 : size - 2] = signal[k]
+    tifffile.imwrite(str(path), arr)
+    return path
+
+
+class TestAuditV301CoreAndIO(unittest.TestCase):
+    def test_exact_noisefree_harmonic_fit_accepted_and_float32_fields(self) -> None:
+        nangle, size = 18, 12
+        alphas = -np.linspace(0.0, 180.0, nangle, endpoint=False)
+        rho_deg = 40.0
+        signal = (
+            1000.0
+            + 400.0 * np.cos(2.0 * np.deg2rad(alphas - rho_deg))
+            + 100.0 * np.cos(4.0 * np.deg2rad(alphas - rho_deg))
+        )
+        stack = Stack(Path("/tmp/exact_fit.tif"))
+        stack.nangle, stack.height, stack.width = nangle, size, size
+        stack.values = np.broadcast_to(signal[:, None, None], (nangle, size, size)).copy()
+        stack.intensity = stack.get_intensity(dark=0.0)
+
+        ds = DataStack(stack)
+        ds.method = "SHG"
+        mask = np.ones((size, size), dtype=bool)
+        compute_fields(stack.values, ds, mask, method="SHG")
+
+        # Noise-free chi2 == 0 must NOT be rejected
+        self.assertTrue(np.isfinite(ds.vars[0].values[size // 2, size // 2]))
+        self.assertAlmostEqual(float(ds.vars[0].values[size // 2, size // 2]), rho_deg, delta=0.5)
+        # Memory optimization: field, field_fit, chi2 stored as float32
+        self.assertEqual(ds.field.dtype, np.float32)
+        self.assertEqual(ds.field_fit.dtype, np.float32)
+        self.assertEqual(ds.chi2.dtype, np.float32)
+
+    def test_4polar_zero_intensity_emits_no_runtime_warnings(self) -> None:
+        size = 10
+        stack = Stack(Path("/tmp/zero_4polar.tif"))
+        stack.nangle, stack.height, stack.width = 4, size, size
+        stack.values = np.zeros((4, size, size), dtype=float)
+        stack.values[:, 3:7, 3:7] = np.array([100.0, 80.0, 60.0, 80.0])[:, None, None]
+        stack.intensity = stack.get_intensity(dark=0.0)
+
+        ds = DataStack(stack)
+        ds.method = "4POLAR 3D"
+        mask = np.ones((size, size), dtype=bool)
+        cal = Calibration("4POLAR 3D", interactive=False)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            compute_fields(stack.values, ds, mask, method="4POLAR 3D", calibration=cal)
+        runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+        self.assertEqual(runtime_warns, [])
+
+    def test_tiff_3_and_4_angle_monochrome_vs_true_rgb(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 3-angle monochrome stack must stay nangle=3
+            p3 = root / "mono3.tif"
+            tifffile.imwrite(str(p3), np.ones((3, 12, 12), dtype=np.uint16), photometric="minisblack")
+            st3 = load_tiff_stack(p3)
+            self.assertEqual(st3.values.shape, (3, 12, 12))
+            self.assertEqual(st3.nangle, 3)
+
+            # 4-angle monochrome stack must stay nangle=4
+            p4 = root / "mono4.tif"
+            tifffile.imwrite(str(p4), np.ones((4, 12, 12), dtype=np.uint16), photometric="minisblack")
+            st4 = load_tiff_stack(p4)
+            self.assertEqual(st4.values.shape, (4, 12, 12))
+            self.assertEqual(st4.nangle, 4)
+
+            # True single-page RGB image must collapse to 1 grayscale frame
+            prgb = root / "rgb.tif"
+            rgb = np.full((12, 14, 3), 100, dtype=np.uint8)
+            tifffile.imwrite(str(prgb), rgb, photometric="rgb")
+            strgb = load_tiff_stack(prgb)
+            self.assertEqual(strgb.values.shape, (1, 12, 14))
+            self.assertEqual(strgb.nangle, 1)
+
+    def test_pyroi_json_format_and_legacy_pickle_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rois = [
+                {
+                    "indx": 1,
+                    "label": (5.0, 6.0),
+                    "vertices": np.array([[1.0, 9.0, 9.0, 1.0], [2.0, 2.0, 8.0, 8.0]]),
+                    "ilow": "12",
+                    "select": True,
+                    "shape": "Rectangle",
+                    "angle": 15.0,
+                }
+            ]
+            new_path = root / "sample.pyroi"
+            save_rois_pyroi(rois, new_path)
+            payload = json.loads(new_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["format"], "pypolar-pyroi")
+            loaded = load_rois_from_file(new_path)
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["indx"], 1)
+            self.assertEqual(loaded[0]["shape"], "Rectangle")
+            np.testing.assert_allclose(loaded[0]["vertices"], rois[0]["vertices"])
+
+            # Legacy pickle file still loads cleanly
+            legacy_path = root / "legacy.pyroi"
+            legacy_path.write_bytes(pickle.dumps(rois))
+            loaded_legacy = load_rois_from_file(legacy_path)
+            self.assertEqual(len(loaded_legacy), 1)
+            np.testing.assert_allclose(loaded_legacy[0]["vertices"], rois[0]["vertices"])
+
+    def test_pyreg_zip_format_and_legacy_joblib_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg = {
+                "name_beads": "beads_sample",
+                "radius": 24,
+                "centers": np.array([[30, 30], [90, 30], [90, 90], [30, 90]], dtype=np.int32),
+                "homographies": [np.eye(3, dtype=np.float64) for _ in range(3)],
+                "contrast_threshold": 0.04,
+                "sigma": 1.6,
+            }
+            zip_path = root / "new.pyreg"
+            save_registration(reg, zip_path)
+            self.assertTrue(zipfile.is_zipfile(zip_path))
+            loaded = load_registration(zip_path)
+            self.assertEqual(loaded["name_beads"], "beads_sample")
+            self.assertEqual(loaded["radius"], 24)
+            np.testing.assert_array_equal(loaded["centers"], reg["centers"])
+            self.assertEqual(len(loaded["homographies"]), 3)
+
+            legacy_path = root / "legacy.pyreg"
+            joblib.dump(reg, str(legacy_path))
+            loaded_legacy = load_registration(legacy_path)
+            self.assertEqual(loaded_legacy["name_beads"], "beads_sample")
+
+    def test_writers_excel_empty_rois_uint32_mat_and_corrupt_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tif = _make_shg_stack_file(root / "sample.tif")
+            st = load_tiff_stack(tif)
+            ds = DataStack(st)
+            ds.method = "SHG"
+            mask = np.ones((st.height, st.width), dtype=bool)
+            compute_fields(st.values, ds, mask, method="SHG")
+            roi_map = np.ones((st.height, st.width), dtype=int)
+            params = AnalysisParams(method="SHG")
+
+            # per_roi=True with zero selected ROIs must fall back to 'all'
+            xlsx = root / "stats.xlsx"
+            append_stats_excel(xlsx, "sample", ds, roi_map, params, per_roi=True)
+            import openpyxl
+
+            wb = openpyxl.load_workbook(xlsx)
+            ws = wb.active
+            self.assertGreaterEqual(ws.max_row, 2)
+            self.assertEqual(ws.cell(row=2, column=2).value, "all")
+
+            # save_stack_mat uses uint32 for X and Y
+            mat_path = save_stack_mat(ds, roi_map, "SHG", roi=None)
+            self.assertIsNotNone(mat_path)
+            assert mat_path is not None
+            mat_data = scipy.io.loadmat(str(mat_path))
+            self.assertEqual(mat_data["X"].dtype, np.uint32)
+            self.assertEqual(mat_data["Y"].dtype, np.uint32)
+
+            # Corrupt .mat and .csv files are skipped gracefully during merge
+            (root / "corrupt_PyPOLAR.mat").write_bytes(b"not a mat file")
+            merged_mat = merge_mat_files(root, "SHG")
+            self.assertIsNotNone(merged_mat)
+
+            good_csv = root / "good_PyPOLAR.csv"
+            good_csv.write_text("X,Y,Rho\n1,2,35.0\n", encoding="utf-8")
+            bad_csv = root / "bad_PyPOLAR.csv"
+            bad_csv.write_bytes(b"\xff\xfe\x00\x00")
+            merged_csv = merge_csv_files(root)
+            self.assertIsNotNone(merged_csv)
+
+    def test_registration_cancellation_validation_and_cdist_matches(self) -> None:
+        # find_matches uses cdist and matches identical points exactly
+        pts_a = np.array([[10.0, 20.0], [50.0, 60.0], [80.0, 15.0]])
+        pts_b = np.array([[50.5, 60.2], [80.1, 14.9], [10.2, 20.1]])
+        ma, mb = find_matches(pts_a, pts_b)
+        self.assertEqual(len(ma), 3)
+        self.assertEqual(len(mb), 3)
+
+        # refine_homography respects should_cancel immediately
+        ref = np.zeros((32, 32), dtype=np.uint8)
+        ref[8:16, 8:16] = 200
+        h0 = np.eye(3, dtype=float)
+        h_out, m_out, p_out, _ = refine_homography(
+            ref, ref, h0, should_cancel=lambda: True
+        )
+        np.testing.assert_allclose(h_out, h0)
+        self.assertGreater(m_out, 0.99)
+        self.assertGreater(p_out, 0.99)
+
+        # slice_4polar_stack validates centers and homographies shapes
+        st = Stack(Path("/tmp/fake4p.tif"))
+        st.values = np.ones((1, 64, 64), dtype=float)
+        st.nangle, st.height, st.width = 1, 64, 64
+        with self.assertRaises(ValueError):
+            slice_4polar_stack(
+                st,
+                {"centers": np.zeros((3, 2)), "radius": 8, "homographies": [np.eye(3)] * 3},
+                (0, 1, 2, 3),
+            )
+        with self.assertRaises(ValueError):
+            slice_4polar_stack(
+                st,
+                {"centers": np.full((4, 2), 20), "radius": 8, "homographies": [np.eye(3)] * 2},
+                (0, 1, 2, 3),
+            )
+
+    def test_colorbar_rejects_inverted_or_equal_bounds(self) -> None:
+        with self.assertRaises(ValueError):
+            build_colorbar_figure(ColorbarSpec(variable="Psi", value_range=(100.0, 50.0)))
+        with self.assertRaises(ValueError):
+            build_colorbar_figure(ColorbarSpec(variable="Psi", value_range=(50.0, 50.0)))
+
+    def test_cli_4polar_no_frozen_error_continue_on_error_and_figures(self) -> None:
+        from pypolar.cli import run_cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. 4POLAR CLI run (verifies FrozenInstanceError fix)
+            img4p = np.full((1, 64, 64), 200.0, dtype=np.float32)
+            p4p = root / "sample4p.tif"
+            tifffile.imwrite(str(p4p), img4p)
+            reg_path = root / "sample.pyreg"
+            save_registration(
+                {
+                    "name_beads": "beads",
+                    "radius": 10,
+                    "centers": np.array([[16, 16], [48, 16], [48, 48], [16, 48]], dtype=np.int32),
+                    "homographies": [np.eye(3, dtype=np.float64) for _ in range(3)],
+                },
+                reg_path,
+            )
+            rc_4p = run_cli(
+                [
+                    "--batch",
+                    str(p4p),
+                    "--method",
+                    "4POLAR 2D",
+                    "--registration",
+                    str(reg_path),
+                    "--csv",
+                    "--quiet",
+                ]
+            )
+            self.assertEqual(rc_4p, 0)
+            self.assertTrue((root / "sample4p.csv").is_file())
+
+            # 2. Folder with one valid SHG stack + one corrupt TIFF using --continue-on-error and --figures
+            batch_dir = root / "batch"
+            batch_dir.mkdir()
+            _make_shg_stack_file(batch_dir / "good.tif")
+            (batch_dir / "corrupt.tif").write_bytes(b"not a valid tiff")
+            rc_batch = run_cli(
+                [
+                    "--batch",
+                    str(batch_dir),
+                    "--method",
+                    "SHG",
+                    "--csv",
+                    "--continue-on-error",
+                    "--figures",
+                    "composite",
+                    "intensity",
+                    "--figure-format",
+                    ".pyfig",
+                    "--quiet",
+                ]
+            )
+            # Returns 1 because one stack failed, yet good.tif was analyzed and figures saved
+            self.assertEqual(rc_batch, 1)
+            self.assertTrue((batch_dir / "good.csv").is_file())
+            self.assertTrue((batch_dir / "good_RhoComposite.pyfig").is_file())
+            self.assertTrue((batch_dir / "good_Intensity.pyfig").is_file())
+
+    def test_scale_bar_auto_updates_on_zoom_and_linked_figures(self) -> None:
+        links = FigureLinkManager(enabled=True)
+        fig1, ax1 = plt.subplots()
+        fig2, ax2 = plt.subplots()
+        try:
+            ax1.imshow(np.zeros((100, 100)))
+            ax2.imshow(np.zeros((100, 100)))
+            links.register(("test_group",), ax1)
+            links.register(("test_group",), ax2)
+
+            sb1 = apply_scale_bar(ax1, show=True, pixel_size_nm=100.0, length_um=0.0)
+            sb2 = apply_scale_bar(ax2, show=True, pixel_size_nm=100.0, length_um=0.0)
+            self.assertIsNotNone(sb1)
+            self.assertIsNotNone(sb2)
+            assert sb1 is not None and sb2 is not None
+            label_before = sb1.txt_label._text.get_text()
+
+            # Zoom in 5x on ax1 -> both ax1 and linked ax2 update their scale bar automatically
+            ax1.set_xlim(20.0, 40.0)
+            sb1_after = getattr(ax1, "_pypolar_scalebar", None)
+            sb2_after = getattr(ax2, "_pypolar_scalebar", None)
+            self.assertIsNotNone(sb1_after)
+            self.assertIsNotNone(sb2_after)
+            assert sb1_after is not None and sb2_after is not None
+            self.assertNotEqual(sb1_after.txt_label._text.get_text(), label_before)
+            self.assertEqual(
+                sb1_after.txt_label._text.get_text(),
+                sb2_after.txt_label._text.get_text(),
+            )
+
+            # Disabling cleanly removes artist and disconnects callback
+            apply_scale_bar(ax1, show=False, pixel_size_nm=100.0)
+            self.assertIsNone(getattr(ax1, "_pypolar_scalebar", None))
+            self.assertFalse(getattr(ax1, "_pypolar_scalebar_cids", None))
+        finally:
+            plt.close(fig1)
+            plt.close(fig2)
+
+
+class TestAuditV301UIAndArchitecture(unittest.TestCase):
+    def test_output_toolbar_copy_layout_and_undocked_pin_button(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+
+        from pypolar.plotting.toolbar import PyPOLARCanvasWidget, PyPOLAROutputToolbar
+        from pypolar.ui.results_panel import UndockedFigureWindow
+        from pypolar.ui.widgets import IconRegistry
+
+        app = QApplication.instance() or QApplication([])
+        fig, ax = plt.subplots()
+        ax.plot([0, 1], [0, 1])
+        cw = PyPOLARCanvasWidget(fig, tab_title="Test Fig", include_layout_tools=True)
+        win = UndockedFigureWindow(fig, cw, "Test Fig", icons=IconRegistry())
+        try:
+            self.assertIsInstance(cw.toolbar, PyPOLAROutputToolbar)
+            for key in ("configure_subplots", "edit_parameters", "copy_figure", "save_figure"):
+                self.assertIn(key, cw.toolbar._actions)
+
+            # Copy figure places an image onto the clipboard
+            ok = cw.toolbar.copy_figure()
+            self.assertTrue(ok)
+            cb = QApplication.clipboard()
+            self.assertFalse(cb.image().isNull())
+
+            # Pin button toggles WindowStaysOnTopHint
+            self.assertTrue(win.pin_btn.isCheckable())
+            self.assertFalse(bool(win.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
+            win.pin_btn.setChecked(True)
+            app.processEvents()
+            self.assertTrue(bool(win.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
+            win.pin_btn.setChecked(False)
+            app.processEvents()
+            self.assertFalse(bool(win.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
+        finally:
+            win.close()
+            plt.close(fig)
+
+    def test_roi_manager_save_rois_dialog_writes_json_pyroi(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        from pypolar.ui.roi_manager import ROIManager
+        from pypolar.ui.widgets import IconRegistry
+
+        QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "saved.pyroi"
+            rois = [
+                {
+                    "indx": 1,
+                    "label": (4.0, 4.0),
+                    "vertices": np.array([[0.0, 8.0, 8.0, 0.0], [0.0, 0.0, 8.0, 8.0]]),
+                    "ilow": "0",
+                    "select": True,
+                }
+            ]
+            mgr = ROIManager(rois=rois, icons=IconRegistry(), initial_dir=Path(tmp))
+            try:
+                with patch(
+                    "pypolar.ui.roi_manager.QFileDialog.getSaveFileName",
+                    return_value=(str(out_path), "PyPOLAR ROI (*.pyroi)"),
+                ):
+                    mgr.save_rois()
+                self.assertTrue(out_path.is_file())
+                data = json.loads(out_path.read_text(encoding="utf-8"))
+                self.assertEqual(data["format"], "pypolar-pyroi")
+            finally:
+                mgr.close()
+
+    def test_app_folder_batch_preserves_datastack_caps_figures_and_mixins(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        import pypolar.config as cfg
+        from pypolar.ui.app import MAX_BATCH_DOCKED_FIGURES, Polarimetry
+        from pypolar.ui.edge_mixin import EdgeDetectionMixin
+        from pypolar.ui.figure_actions_mixin import FigureActionsMixin
+        from pypolar.ui.live_fit_mixin import LiveFitMixin
+
+        QApplication.instance() or QApplication([])
+        # P3 dead-code & architecture checks
+        self.assertFalse(hasattr(cfg, "URL_COLORBAR_NOTEBOOK"))
+        self.assertFalse(hasattr(Polarimetry, "analyze_stack"))
+        self.assertFalse(hasattr(Polarimetry, "_save_all_outputs"))
+        self.assertTrue(issubclass(Polarimetry, EdgeDetectionMixin))
+        self.assertTrue(issubclass(Polarimetry, FigureActionsMixin))
+        self.assertTrue(issubclass(Polarimetry, LiveFitMixin))
+
+        win = Polarimetry()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tif = _make_shg_stack_file(Path(tmp) / "batch_last.tif")
+                st = load_tiff_stack(tif)
+                ds = DataStack(st)
+                ds.method = "SHG"
+                compute_fields(st.values, ds, np.ones((st.height, st.width), dtype=bool), method="SHG")
+
+                # P0 #3: _on_analysis_finished must preserve computed datastack.vars after folder batch
+                win.datastack = ds
+                win.filelist = [tif]
+                win._batch_is_folder = True
+                win._batch_errors = []
+                with patch("pypolar.ui.app.prompt_action", return_value="OK"):
+                    win._on_analysis_finished(1, 1, False)
+                self.assertIs(win.datastack, ds)
+                self.assertTrue(bool(win.datastack.vars))
+                self.assertTrue(np.isfinite(win.datastack.vars[0].values).any())
+
+                # P2 #14: Batch UI figure cap prevents unbounded Qt canvases
+                from matplotlib.figure import Figure
+
+                win.dock_figures_checkbox.setChecked(True)
+                win._sync_figures_tab(True)
+                assert win.docked_figures_widget is not None
+                win._batch_is_folder = True
+                win._batch_docked_capped = False
+                for idx in range(MAX_BATCH_DOCKED_FIGURES + 2):
+                    if win._can_show_more_batch_figures():
+                        f = Figure()
+                        f.add_subplot(111)
+                        win.docked_figures_widget.add_figure(f, f"Fig {idx}")
+                self.assertTrue(win._batch_docked_capped)
+                self.assertEqual(len(win.docked_figures_widget.figures), MAX_BATCH_DOCKED_FIGURES)
+                win.close_all_figures()
+        finally:
+            win.close()
+
+
+class TestAlgorithmicUpgrades(unittest.TestCase):
+    def test_1pf_disk_interpolation_has_no_0_180_branch_cut_artifact(self) -> None:
+        # Build a calibration table whose rho crosses the 0 / 180 deg branch cut at A2 = 0, B2 > 0
+        grid = np.linspace(-1.0, 1.0, 41)
+        b2, a2 = np.meshgrid(grid, grid, indexing="ij")
+        rho_map = (np.rad2deg(np.arctan2(a2, b2)) / 2.0) % 180.0
+        psi_map = np.full_like(rho_map, 60.0)
+        calib = SimpleNamespace(
+            xy=(grid, grid),
+            RhoPsi=np.stack((rho_map, psi_map), axis=-1),
+            name="seam_test",
+        )
+
+        # Signal with true rho = 179.9 deg (falls strictly between grid rows rho~177 deg and rho=0 deg!)
+        # and rho = 0.2 deg: scalar interpolation averages 177 and 0 -> ~88.5 deg, whereas
+        # (cos 2*rho, sin 2*rho) interpolation recovers ~179.9 deg with <1 deg error.
+        nangle, size = 18, 6
+        alphas = np.linspace(0.0, 180.0, nangle, endpoint=False)
+        for rho_true in (179.9, 0.2):
+            mod = 1.0 + 0.52 * np.cos(2.0 * np.deg2rad(alphas - rho_true))
+            field = 1000.0 * np.broadcast_to(mod[:, None, None], (nangle, size, size)).copy()
+            st = Stack(Path("/tmp/seam.tif"))
+            st.nangle, st.height, st.width = nangle, size, size
+            st.values = field
+            st.intensity = np.sum(field, axis=0)
+            ds = DataStack(st)
+            compute_fields(
+                field,
+                ds,
+                np.ones((size, size), dtype=bool),
+                method="1PF",
+                polar_dir="counterclockwise",
+                calibration=calib,
+            )
+            rho_est = float(ds.get_var("Rho").values[size // 2, size // 2])
+            circ_err = abs(((rho_est - rho_true + 90.0) % 180.0) - 90.0)
+            self.assertLess(circ_err, 1.5)
+
+    def test_contour_edt_band_has_no_convex_gaps_and_closed_wrap_tangents(self) -> None:
+        from pypolar.core.analysis import compute_contour_orientation_map, smooth_contours
+        from pypolar.core.math_utils import angle_edge
+
+        # Closed circular contour of radius 18 centered at (32, 32)
+        theta = np.linspace(0.0, 2.0 * np.pi, 90, endpoint=False)
+        pts = np.column_stack((32.0 + 18.0 * np.cos(theta), 32.0 + 18.0 * np.sin(theta)))
+        smoothed = smooth_contours([pts], min_length=10, window_length=9)
+        self.assertEqual(len(smoothed), 1)
+
+        angles, normals = angle_edge(smoothed[0])
+        # Closure point must have a valid unit normal (not zeroed out)
+        self.assertAlmostEqual(float(np.linalg.norm(normals[-1])), 1.0, places=5)
+        self.assertAlmostEqual(float(np.linalg.norm(normals[0])), 1.0, places=5)
+
+        rho_ct, x_ct, y_ct = compute_contour_orientation_map(
+            smoothed, shape=(64, 64), distance=2, layer_width=6
+        )
+        # Every pixel strictly inside the outer annulus (r in [21, 25]) must be filled with zero gaps
+        yy, xx = np.indices((64, 64))
+        dist_center = np.hypot(xx - 32.0, yy - 32.0)
+        outer_ring = (dist_center >= 21.0) & (dist_center <= 25.0)
+        self.assertTrue(np.all(np.isfinite(rho_ct[outer_ring])))
+        self.assertTrue(np.all(np.isfinite(x_ct[outer_ring])))
+        self.assertTrue(np.all(np.isfinite(y_ct[outer_ring])))
+
+    def test_poisson_irls_gain_and_gaussian_bin_field(self) -> None:
+        from pypolar.core.analysis import bin_field
+
+        # Low-photon Poisson-noisy 1PF-like stack
+        rng = np.random.default_rng(123)
+        nangle, size = 18, 24
+        alphas = np.linspace(0.0, 180.0, nangle, endpoint=False)
+        rho_true = 42.0
+        mean_signal = 35.0 * (1.0 + 0.75 * np.cos(2.0 * np.deg2rad(alphas - rho_true)))
+        noisy = rng.poisson(
+            np.broadcast_to(mean_signal[:, None, None], (nangle, size, size))
+        ).astype(float)
+
+        st = Stack(Path("/tmp/low_photon.tif"))
+        st.nangle, st.height, st.width = nangle, size, size
+        st.values = noisy
+        st.intensity = np.sum(noisy, axis=0)
+
+        ds_ols = DataStack(st)
+        ds_irls = DataStack(st)
+        mask = np.ones((size, size), dtype=bool)
+        compute_fields(
+            noisy, ds_ols, mask, method="SHG", polar_dir="counterclockwise", poisson_irls=False, gain=1.0
+        )
+        compute_fields(
+            noisy, ds_irls, mask, method="SHG", polar_dir="counterclockwise", poisson_irls=True, gain=2.0
+        )
+        self.assertTrue(np.isfinite(ds_irls.get_var("Rho").values).any())
+        # Gain=2.0 doubles chi2 relative to gain=1.0 on identical fit
+        ds_g1 = DataStack(st)
+        ds_g2 = DataStack(st)
+        compute_fields(noisy, ds_g1, mask, method="SHG", polar_dir="counterclockwise", gain=1.0)
+        compute_fields(noisy, ds_g2, mask, method="SHG", polar_dir="counterclockwise", gain=2.0)
+        both = np.isfinite(ds_g1.chi2) & np.isfinite(ds_g2.chi2)
+        np.testing.assert_allclose(ds_g2.chi2[both], 2.0 * ds_g1.chi2[both], rtol=1e-5)
+
+        # Gaussian spatial smoothing option works cleanly
+        smoothed = bin_field(noisy, (3, 3), filter_mode="gaussian")
+        self.assertEqual(smoothed.shape, noisy.shape)
+        self.assertLess(float(np.std(smoothed)), float(np.std(noisy)))
+
+    def test_dark_estimator_all_angles_median_and_circular_dispersion(self) -> None:
+        from pypolar.core.math_utils import circular_resultant_length, circular_std
+
+        # Polarized bright patch on frame 0 in cell (0,0), true dark background = 50 in cell (1,1)
+        # with one hot pixel (5000) in the darkest cell -> median must still recover 50
+        st = Stack(Path("/tmp/dark_test.tif"))
+        st.values = np.full((4, 32, 32), 200.0, dtype=float)
+        # Cell (0, 0): dark on frame 0 (40) but bright on frames 1..3 (400) -> mean 310
+        st.values[0, :16, :16] = 40.0
+        st.values[1:, :16, :16] = 400.0
+        # Cell (1, 1): true dark background across all frames (50) with one hot pixel
+        st.values[:, 16:, 16:] = 50.0
+        st.values[0, 16, 16] = 5000.0
+        st.nangle, st.height, st.width = st.values.shape
+        self.assertAlmostEqual(st.compute_dark(size_cell=16), 50.0, places=6)
+
+        # Circular resultant length and std
+        self.assertAlmostEqual(circular_resultant_length(np.array([30.0, 30.0, 30.0])), 1.0, places=6)
+        self.assertAlmostEqual(circular_std(np.array([30.0, 30.0, 30.0])), 0.0, places=6)
+        # Orthogonal axial angles (0 and 90 deg) cancel completely -> R_bar == 0
+        self.assertAlmostEqual(circular_resultant_length(np.array([0.0, 90.0])), 0.0, places=6)
+        self.assertGreater(circular_std(np.array([0.0, 90.0])), 50.0)
+
+    def test_4polar_large_shift_phase_corr_centered_perturb_and_cubic_warp(self) -> None:
+        from pypolar.core.registration import (
+            _estimate_coarse_shift,
+            _perturb_homography,
+            _warp_perspective_image,
+        )
+
+        # 1. Centered perturbation leaves center pixel invariant under pure scaling/rotation
+        h_id = np.eye(3, dtype=np.float64)
+        delta = np.array([0.0, 0.0, 2.0, -1.0, 1.0, 2.0, 0.0, 0.0])
+        h_centered = _perturb_homography(h_id, delta, center=(50.0, 50.0))
+        pt = h_centered @ np.array([50.0, 50.0, 1.0])
+        np.testing.assert_allclose(pt[:2] / pt[2], [50.0, 50.0], atol=1e-9)
+
+        # 2. Coarse phase cross-correlation detects a 16 px shift (> 10 px find_matches tol)
+        yy, xx = np.mgrid[:96, :96]
+        ref = np.zeros((96, 96), dtype=np.uint8)
+        for bx, by in ((25, 25), (60, 28), (30, 62), (65, 65), (48, 45)):
+            ref = np.maximum(ref, (255 * np.exp(-((xx - bx) ** 2 + (yy - by) ** 2) / 5.0)).astype(np.uint8))
+        shift_true = (16.0, -12.0)  # im -> ref needs (+16, -12)
+        h_inv = np.array([[1.0, 0.0, -shift_true[0]], [0.0, 1.0, -shift_true[1]], [0.0, 0.0, 1.0]])
+        im_shifted = _warp_perspective_image(ref, h_inv, ref.shape)
+        dx, dy = _estimate_coarse_shift(im_shifted, ref)
+        self.assertAlmostEqual(dx, shift_true[0], delta=1.5)
+        self.assertAlmostEqual(dy, shift_true[1], delta=1.5)
+
+        # 3. Cubic warping preserves non-negativity on intensity inputs
+        img_pos = np.zeros((32, 32), dtype=np.float32)
+        img_pos[12:20, 12:20] = 100.0
+        h_sub = np.array([[1.0, 0.0, 0.35], [0.0, 1.0, -0.25], [0.0, 0.0, 1.0]])
+        warped_cubic = _warp_perspective_image(img_pos, h_sub, img_pos.shape, interpolation="cubic")
+        self.assertGreaterEqual(float(np.min(warped_cubic)), 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

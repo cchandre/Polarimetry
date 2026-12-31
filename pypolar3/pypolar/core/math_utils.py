@@ -8,6 +8,7 @@ import numpy as np
 from scipy.linalg import norm
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial import ConvexHull
+from scipy.spatial.distance import cdist
 from skimage.exposure import adjust_gamma
 
 
@@ -55,7 +56,12 @@ def adjust(
 
 
 def angle_edge(edge: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Compute tangent angles (in ``[0, 180)`` degrees) and unit normals along a contour.
+    """Compute 2nd-order central tangent angles (in ``[0, 180)`` deg) and unit normals.
+
+    Uses periodic wraparound central differences for closed contours and
+    standard 2nd-order central differences (``np.gradient``) for open contours,
+    avoiding the half-pixel phase shift and zeroed-endpoint artifact of forward
+    differences.
 
     Parameters
     ----------
@@ -70,7 +76,24 @@ def angle_edge(edge: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         Array of shape ``(N, 2)`` with unit normal vectors at each contour point.
     """
     edge = np.asarray(edge, dtype=float)
-    tangent = np.diff(edge, axis=0, append=edge[-1, :].reshape((1, 2)))
+    n = len(edge)
+    if n == 0:
+        return np.empty(0, dtype=float), np.empty((0, 2), dtype=float)
+    if n == 1:
+        return np.zeros(1, dtype=float), np.zeros((1, 2), dtype=float)
+
+    is_closed = n >= 4 and float(np.linalg.norm(edge[0] - edge[-1])) <= 1.5
+    if is_closed:
+        if float(np.linalg.norm(edge[0] - edge[-1])) < 1e-9 and n >= 4:
+            # Repeated closure vertex: compute periodic tangents on unique ring
+            ring = edge[:-1]
+            ring_tangent = 0.5 * (np.roll(ring, -1, axis=0) - np.roll(ring, 1, axis=0))
+            tangent = np.vstack((ring_tangent, ring_tangent[0:1]))
+        else:
+            tangent = 0.5 * (np.roll(edge, -1, axis=0) - np.roll(edge, 1, axis=0))
+    else:
+        tangent = np.gradient(edge, axis=0)
+
     norm_t = norm(tangent, axis=1)[:, np.newaxis]
     mask = (norm_t != 0) & np.isfinite(norm_t)
     unit_tangent = np.divide(
@@ -87,10 +110,29 @@ def angle_edge(edge: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
 def circularmean(rho: np.ndarray) -> float:
     """Compute the axial (180-degree periodic) circular mean of angles in degrees."""
     arr = np.asarray(rho, dtype=float)
+    arr = arr[np.isfinite(arr)]
     if arr.size == 0:
         return float("nan")
     mean_vec = np.mean(np.exp(2j * np.deg2rad(arr)))
     return float(np.mod(np.angle(mean_vec, deg=True), 360.0) / 2.0)
+
+
+def circular_resultant_length(rho: np.ndarray) -> float:
+    """Compute the axial (180-degree periodic) mean resultant length ``R_bar`` in ``[0, 1]``."""
+    arr = np.asarray(rho, dtype=float)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return float("nan")
+    return float(np.abs(np.mean(np.exp(2j * np.deg2rad(arr)))))
+
+
+def circular_std(rho: np.ndarray) -> float:
+    """Compute the axial circular standard deviation (degrees): ``0.5 * sqrt(-2 ln R_bar)``."""
+    r_bar = circular_resultant_length(rho)
+    if not np.isfinite(r_bar):
+        return float("nan")
+    r_clamped = float(np.clip(r_bar, 1e-12, 1.0))
+    return float(0.5 * np.rad2deg(np.sqrt(max(0.0, -2.0 * np.log(r_clamped)))))
 
 
 def divide_ext(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -115,7 +157,7 @@ def find_matches(
     b = np.asarray(b, dtype=float)
     if a.size == 0 or b.size == 0:
         return np.empty((0, 2), dtype=float), np.empty((0, 2), dtype=float)
-    cost = np.linalg.norm(a[:, np.newaxis, :] - b[np.newaxis, :, :], axis=2)
+    cost = cdist(a, b)
     row_ind, col_ind = linear_sum_assignment(cost)
     matched_a = a[row_ind]
     matched_b = b[col_ind]

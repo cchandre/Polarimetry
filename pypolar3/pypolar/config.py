@@ -82,10 +82,6 @@ URL_PDF: str = (
     "pypolar3/pypolar/PyPOLAR_documentation.pdf"
 )
 URL_FRESNEL: str = "https://www.fresnel.fr/polarimetry"
-URL_COLORBAR_NOTEBOOK: str = (
-    "https://colab.research.google.com/drive/"
-    "1Ho8kU1yYrtltQ0xPs5SB9osiB2fRG4SJ?usp=sharing"
-)
 CONTACT_EMAIL: str = "cristel.chandre@cnrs.fr"
 
 # Supported polarimetry methods
