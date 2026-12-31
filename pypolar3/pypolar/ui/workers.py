@@ -66,35 +66,44 @@ class BatchAnalysisWorker(QThread):
     def run(self) -> None:
         total = len(self._files)
         completed = 0
+        emitted = False
+        try:
+            for idx, file in enumerate(self._files, start=1):
+                if self._cancelled:
+                    emitted = True
+                    self.finished_batch.emit(completed, total, True)
+                    return
 
-        for idx, file in enumerate(self._files, start=1):
-            if self._cancelled:
-                self.finished_batch.emit(completed, total, True)
-                return
+                self.progress.emit(idx - 1, total, f"Analyzing {idx}/{total}: {file.name}")
+                try:
+                    use_preloaded = idx == 1 and self._preloaded_stack is not None
+                    result: ProcessedStackResult = process_single_stack(
+                        file,
+                        self._config,
+                        preloaded_stack=self._preloaded_stack if use_preloaded else None,
+                        preloaded_rois=self._preloaded_rois if use_preloaded else None,
+                        preloaded_mask=self._preloaded_mask if use_preloaded else None,
+                        preloaded_contours=(
+                            self._preloaded_contours if use_preloaded else None
+                        ),
+                    )
+                except Exception as exc:
+                    logger.exception("Analysis failed for %s: %s", file, exc)
+                    self.stack_failed.emit(file.name, str(exc))
+                    continue
 
-            self.progress.emit(idx - 1, total, f"Analyzing {idx}/{total}: {file.name}")
-            try:
-                use_preloaded = idx == 1 and self._preloaded_stack is not None
-                result: ProcessedStackResult = process_single_stack(
-                    file,
-                    self._config,
-                    preloaded_stack=self._preloaded_stack if use_preloaded else None,
-                    preloaded_rois=self._preloaded_rois if use_preloaded else None,
-                    preloaded_mask=self._preloaded_mask if use_preloaded else None,
-                    preloaded_contours=(
-                        self._preloaded_contours if use_preloaded else None
-                    ),
-                )
-            except Exception as exc:
-                logger.exception("Analysis failed for %s: %s", file, exc)
-                self.stack_failed.emit(file.name, str(exc))
-                continue
+                completed += 1
+                self.stack_processed.emit(result)
+                self.progress.emit(idx, total, f"Finished {idx}/{total}: {file.name}")
 
-            completed += 1
-            self.stack_processed.emit(result)
-            self.progress.emit(idx, total, f"Finished {idx}/{total}: {file.name}")
-
-        self.finished_batch.emit(completed, total, self._cancelled)
+            emitted = True
+            self.finished_batch.emit(completed, total, self._cancelled)
+        except Exception as exc:
+            logger.exception("Unexpected error in BatchAnalysisWorker: %s", exc)
+            self.stack_failed.emit("Batch", str(exc))
+        finally:
+            if not emitted:
+                self.finished_batch.emit(completed, total, self._cancelled)
 
 
 class RegistrationOptimizeWorker(QThread):

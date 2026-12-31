@@ -16,7 +16,7 @@ from PySide6.QtCore import (
     Qt,
     Signal,
 )
-from PySide6.QtGui import QDrag, QPainter, QPixmap
+from PySide6.QtGui import QDrag, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -453,8 +453,6 @@ class UndockedFigureWindow(QMainWindow):
         self.was_redocked: bool = False
         self._redock_action: Any = None
         self.redock_btn: Optional[QPushButton] = None
-        self._pin_action: Any = None
-        self.pin_btn: Optional[QPushButton] = None
 
         self.setWindowTitle(title)
         install_close_shortcut(self)
@@ -464,32 +462,15 @@ class UndockedFigureWindow(QMainWindow):
 
         toolbar = getattr(canvas_widget, "toolbar", None)
         if toolbar is not None:
-            pin_btn = QPushButton("Pin", toolbar)
-            pin_btn.setObjectName("UndockedPinButton")
-            pin_btn.setCheckable(True)
-            pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            pin_btn.setToolTip("Keep this figure window above other windows")
-            pin_btn.setStyleSheet(
-                "QPushButton#UndockedPinButton {"
-                " padding: 3px 8px; min-height: 20px; max-height: 20px;"
-                " font-size: 12px; }"
+            btn = IconToolButton(
+                icons.get("dock_in", size=20) if icons is not None else QIcon(),
+                tooltip="Redock this figure back into the Figures tab",
+                parent=toolbar,
+                variant="ghost-icon",
+                size=30,
             )
-            pin_btn.toggled.connect(self.set_always_on_top)
-            self.pin_btn = pin_btn
-            self._pin_action = toolbar.addWidget(pin_btn)
-
-            btn = QPushButton("Redock", toolbar)
             btn.setObjectName("UndockedRedockButton")
-            if icons is not None:
-                btn.setIcon(icons.get("dock_in", size=16))
-                btn.setIconSize(QSize(16, 16))
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setToolTip("Redock this figure back into the Figures tab")
-            btn.setStyleSheet(
-                "QPushButton#UndockedRedockButton {"
-                " padding: 3px 10px; min-height: 20px; max-height: 20px;"
-                " font-size: 12px; }"
-            )
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             btn.clicked.connect(self.redock)
             self.redock_btn = btn
             self._redock_action = toolbar.addWidget(btn)
@@ -498,33 +479,21 @@ class UndockedFigureWindow(QMainWindow):
         fig._undocked_window = self  # type: ignore[attr-defined]
         canvas_widget.canvas.draw_idle()
 
-    def set_always_on_top(self, enabled: bool) -> None:
-        """Toggle ``WindowStaysOnTopHint`` while keeping the window visible."""
-        was_visible = self.isVisible()
-        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, bool(enabled))
-        if was_visible:
-            self.show()
-
     def _cleanup_redock_button(self) -> None:
         toolbar = getattr(self.canvas_widget, "toolbar", None)
-        if toolbar is not None:
-            for attr in ("_pin_action", "_redock_action"):
-                act = getattr(self, attr, None)
-                if act is not None:
-                    try:
-                        toolbar.removeAction(act)
-                    except RuntimeError:
-                        pass
-                    setattr(self, attr, None)
-        for btn_attr in ("pin_btn", "redock_btn"):
-            btn = getattr(self, btn_attr, None)
-            if btn is not None:
-                try:
-                    btn.setParent(None)
-                    btn.deleteLater()
-                except RuntimeError:
-                    pass
-                setattr(self, btn_attr, None)
+        if toolbar is not None and self._redock_action is not None:
+            try:
+                toolbar.removeAction(self._redock_action)
+            except RuntimeError:
+                pass
+            self._redock_action = None
+        if self.redock_btn is not None:
+            try:
+                self.redock_btn.setParent(None)
+                self.redock_btn.deleteLater()
+            except RuntimeError:
+                pass
+            self.redock_btn = None
 
     def redock(self) -> None:
         """Return this figure and its live canvas widget back to the Figures tab."""
@@ -721,12 +690,7 @@ class DockedFiguresWidget(QWidget):
 
         bar = QHBoxLayout()
         bar.setSpacing(8)
-        self._count_label = QLabel(
-            "Enable 'Dock figures in Figures tab' (Options) and run analysis to view figures here.",
-            self,
-        )
-        self._count_label.setObjectName("MutedLabel")
-        bar.addWidget(self._count_label, stretch=1)
+        bar.addStretch(1)
 
         bar.addWidget(QLabel("Columns:", self))
         self._cols_combo = QComboBox(self)
@@ -1078,13 +1042,3 @@ class DockedFiguresWidget(QWidget):
         for c in range(ncols, max(self._grid.columnCount(), 3)):
             self._grid.setColumnStretch(c, 0)
         self._grid.activate()
-        if len(self._cards) >= 2:
-            self._count_label.setText(
-                f"{len(self._cards)} docked figures \u2014 drag a title bar to rearrange"
-            )
-        elif len(self._cards) == 1:
-            self._count_label.setText("1 docked figure")
-        else:
-            self._count_label.setText(
-                "No docked figures — enable 'Dock figures in Figures tab' (Options) and run analysis."
-            )

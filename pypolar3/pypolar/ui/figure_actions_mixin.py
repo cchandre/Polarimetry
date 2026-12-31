@@ -215,10 +215,11 @@ class FigureActionsMixin:
             return
         opts = self._current_plot_options()
         has_image = hasattr(self, "stack") or hasattr(self, "datastack")
+        px_nm = float(opts.pixel_size_nm)
         apply_scale_bar(
             self.intensity_axis,
-            show=bool(opts.show_scale_bar and has_image),
-            pixel_size_nm=opts.pixel_size_nm,
+            show=bool(opts.show_scale_bar and has_image and px_nm > 0.0),
+            pixel_size_nm=px_nm,
             length_um=opts.scale_bar_length_um,
             location=opts.scale_bar_location,
             color=opts.scale_bar_color,
@@ -230,28 +231,27 @@ class FigureActionsMixin:
         if not hasattr(self, "scale_bar_checkbox"):
             return
         opts = self._current_plot_options()
+        px_nm = float(opts.pixel_size_nm)
+        show_sb = bool(opts.show_scale_bar and px_nm > 0.0)
         self._update_intensity_tab_scale_bar(redraw=True)
         for fig in self._all_output_figures():
             fig_type = getattr(fig, "type", None)
             if fig_type not in ("Composite", "Sticks", "Intensity") or not fig.axes:
                 continue
-            if not self._is_target_figure(fig):
+            if px_nm > 0.0 and not self._is_target_figure(fig):
                 continue
             spec = getattr(fig, "_pypolar_spec", None)
-            px_nm = opts.pixel_size_nm
-            if px_nm <= 0 and spec is not None:
-                px_nm = float(spec.options.get("pixel_size_nm", 0.0) or 0.0)
             apply_scale_bar(
                 fig.axes[0],
-                show=opts.show_scale_bar,
+                show=show_sb,
                 pixel_size_nm=px_nm,
                 length_um=opts.scale_bar_length_um,
                 location=opts.scale_bar_location,
                 color=opts.scale_bar_color,
             )
             if spec is not None:
-                spec.options["show_scale_bar"] = bool(opts.show_scale_bar)
-                spec.options["pixel_size_nm"] = float(px_nm)
+                spec.options["show_scale_bar"] = show_sb
+                spec.options["pixel_size_nm"] = px_nm
                 spec.options["scale_bar_length_um"] = float(opts.scale_bar_length_um)
                 spec.options["scale_bar_location"] = str(opts.scale_bar_location)
                 spec.options["scale_bar_color"] = str(opts.scale_bar_color)

@@ -528,6 +528,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         self.settings_store = SettingsStore()
         self.recent_paths: List[str] = []
         self.open_mode: str = "Open file"
+        self._loaded_source_mode: str = "Open file"
         self.filelist: List[Path] = []
         self.last_opened_dir: Path = Path.home()
         self.calculated_dark: float = 0.0
@@ -1610,6 +1611,10 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             "Pixel size in nanometers (0 = pixels only; used for ruler and calibrated scale bars)"
         )
         self.pixel_size_spin.valueChanged.connect(self.scale_bar_on_all_figures)
+        self.pixel_size_spin.editingFinished.connect(self.scale_bar_on_all_figures)
+        px_le = self.pixel_size_spin.lineEdit()
+        if px_le is not None:
+            px_le.textEdited.connect(self._on_pixel_size_text_edited)
         rail_layout.addWidget(
             self.pixel_size_spin, alignment=Qt.AlignmentFlag.AlignHCenter
         )
@@ -1835,8 +1840,9 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         self.ilow_input.setFixedSize(86, 32)
         self.ilow_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.ilow_input.setToolTip(
-            "Use the slider or enter the value manually (press Enter or click away to apply)"
+            "Use the slider or enter the value manually"
         )
+        self.ilow_input.textEdited.connect(self._on_ilow_text_edited)
         self.ilow_input.editingFinished.connect(self.ilow2slider_callback)
         bar_layout.addWidget(self.ilow_input)
 
@@ -2265,6 +2271,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         self.dark_input.setToolTip(
             "For 1PF use a dark value greater than 480"
         )
+        self.dark_input.textEdited.connect(self._on_dark_text_edited)
         self.dark_input.editingFinished.connect(self._on_dark_editing_finished)
         self.dark_input.textChanged.connect(lambda _t: self._refresh_status_hud())
         dark_form.addRow("Used dark value:", self.dark_input)
@@ -3299,7 +3306,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
 
     def current_analysis_params(self) -> AnalysisParams:
         try:
-            dark_val = float(self.dark_input.text())
+            dark_val = float(self.dark_input.text().strip().replace(",", "."))
         except ValueError:
             dark_val = 0.0
         try:
@@ -3335,7 +3342,18 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         if combo.isEditable() and value.strip():
             combo.setCurrentText(value.strip())
 
+    def _on_pixel_size_text_edited(self, text: str) -> None:
+        if not text.strip():
+            self.scale_bar_on_all_figures()
+
     def _current_plot_options(self) -> PlotOptions:
+        px_le = self.pixel_size_spin.lineEdit()
+        raw_px = px_le.text().strip() if px_le is not None else ""
+        px_nm = (
+            0.0
+            if (px_le is not None and raw_px == "")
+            else float(self.pixel_size_spin.value())
+        )
         return PlotOptions(
             figsize=self.figsize,
             contrast=self.contrast_intensity_slider.value() / 100.0,
@@ -3343,8 +3361,8 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             colorblind=self.colorblind_checkbox.isChecked(),
             show_axes=self.add_axes_checkbox.isChecked(),
             show_colorbar=self.colorbar_checkbox.isChecked(),
-            show_scale_bar=self.scale_bar_checkbox.isChecked(),
-            pixel_size_nm=float(self.pixel_size_spin.value()),
+            show_scale_bar=bool(self.scale_bar_checkbox.isChecked() and px_nm > 0.0),
+            pixel_size_nm=px_nm,
             scale_bar_length_um=float(self.scale_bar_length_spin.value()),
             scale_bar_location=(
                 self.scale_bar_loc_combo.currentText().strip().lower() or "lower right"
@@ -3759,7 +3777,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
     def collect_analysis_preset(self, name: str = "PyPOLAR Parameters") -> AnalysisPreset:
         """Snapshot the active GUI configuration into a shareable :class:`AnalysisPreset`."""
         try:
-            dark_val = float(self.dark_input.text())
+            dark_val = float(self.dark_input.text().strip().replace(",", "."))
         except ValueError:
             dark_val = 0.0
         try:
@@ -4600,6 +4618,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         ):
             return
         self.open_mode = "Open file"
+        self._loaded_source_mode = "Open file"
         self._reset_before_open()
         self.last_opened_dir = file.parent
         self._set_open_combo_mode("Open file")
@@ -4627,6 +4646,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         ):
             return
         self.open_mode = "Open folder"
+        self._loaded_source_mode = "Open folder"
         self._reset_before_open()
         self.last_opened_dir = folder
         self._set_open_combo_mode("Open folder")
@@ -5649,15 +5669,19 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         else:
             self._last_applied_ilow = None
 
+    def _active_intensity_array(self) -> Optional[np.ndarray]:
+        if hasattr(self, "stack") and getattr(self.stack, "intensity", None) is not None and self.stack.intensity.size > 0:
+            return self.stack.intensity
+        if hasattr(self, "datastack") and getattr(self.datastack, "intensity", None) is not None and self.datastack.intensity.size > 0:
+            return self.datastack.intensity
+        return None
+
     def _current_ilow_float(self) -> float:
         try:
-            return float(self.ilow_input.text())
+            return float(self.ilow_input.text().strip().replace(",", "."))
         except ValueError:
-            return (
-                float(np.amin(self.datastack.intensity))
-                if hasattr(self, "datastack")
-                else 0.0
-            )
+            intensity = self._active_intensity_array()
+            return float(np.amin(intensity)) if intensity is not None else 0.0
 
     def _apply_ilow_value(
         self,
@@ -5666,10 +5690,11 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         update_slider: bool = True,
         update_input: bool = True,
     ) -> None:
-        if not hasattr(self, "datastack"):
+        intensity = self._active_intensity_array()
+        if intensity is None:
             return
-        min_v = float(self.datastack.intensity.min())
-        max_v = float(self.datastack.intensity.max())
+        min_v = float(np.amin(intensity))
+        max_v = float(np.amax(intensity))
         clamped = float(np.clip(ilow_val, min_v, max_v))
         if update_input:
             self.ilow_input.setText(self.stack.display.format(clamped))
@@ -5679,28 +5704,54 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             self.ilow_slider.blockSignals(True)
             self.ilow_slider.setValue(int(round(frac * 1000)))
             self.ilow_slider.blockSignals(False)
-        self._last_applied_ilow = (id(self.datastack), clamped)
-        if hasattr(self, "edge_contours"):
+        ds_id = id(self.datastack) if hasattr(self, "datastack") else id(self.stack)
+        self._last_applied_ilow = (ds_id, clamped)
+        if (
+            hasattr(self, "edge_contours")
+            and self._edge_tab_widget is not None
+            and getattr(self, "edge_method", None) == "compute"
+        ):
             self.compute_edges()
-        self.ontab_thrsh()
+        else:
+            self.ontab_thrsh()
 
     def ilow_slider_callback(self, value: int) -> None:
-        if not hasattr(self, "datastack"):
+        intensity = self._active_intensity_array()
+        if intensity is None:
             return
         frac = value / 1000.0
-        ilow_val = (
-            frac * float(np.ptp(self.datastack.intensity))
-            + float(self.datastack.intensity.min())
-        )
+        min_v = float(np.amin(intensity))
+        max_v = float(np.amax(intensity))
+        ilow_val = frac * (max_v - min_v) + min_v
         self._apply_ilow_value(ilow_val, update_slider=False, update_input=True)
 
-    def ilow2slider_callback(self) -> None:
-        if not hasattr(self, "datastack"):
+    def _on_ilow_text_edited(self, text: str) -> None:
+        """Dynamically update slider and Thresholding / Mask canvas as the user types Ilow."""
+        intensity = self._active_intensity_array()
+        if intensity is None:
             return
-        min_v = float(self.datastack.intensity.min())
-        max_v = float(self.datastack.intensity.max())
+        raw = text.strip().replace(",", ".")
+        if not raw:
+            return
         try:
-            ilow_val = float(self.ilow_input.text())
+            ilow_val = float(raw)
+        except ValueError:
+            return
+        if not math.isfinite(ilow_val):
+            return
+        min_v = float(np.amin(intensity))
+        max_v = float(np.amax(intensity))
+        clamped = float(np.clip(ilow_val, min_v, max_v))
+        self._apply_ilow_value(clamped, update_slider=True, update_input=False)
+
+    def ilow2slider_callback(self) -> None:
+        intensity = self._active_intensity_array()
+        if intensity is None:
+            return
+        min_v = float(np.amin(intensity))
+        max_v = float(np.amax(intensity))
+        try:
+            ilow_val = float(self.ilow_input.text().strip().replace(",", "."))
         except ValueError:
             frac = self.ilow_slider.value() / 1000.0
             fallback = min_v + frac * (max_v - min_v)
@@ -5712,9 +5763,10 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             self.ilow_input.setText(self.stack.display.format(fallback))
             return
         clamped = float(np.clip(ilow_val, min_v, max_v))
+        ds_id = id(self.datastack) if hasattr(self, "datastack") else id(self.stack)
         if (
             self._last_applied_ilow is not None
-            and self._last_applied_ilow[0] == id(self.datastack)
+            and self._last_applied_ilow[0] == ds_id
             and math.isclose(self._last_applied_ilow[1], clamped, rel_tol=0.0, abs_tol=1e-9)
             and math.isclose(ilow_val, clamped, rel_tol=0.0, abs_tol=1e-9)
         ):
@@ -5725,13 +5777,37 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             update_input=(not math.isclose(ilow_val, clamped, rel_tol=0.0, abs_tol=1e-9)),
         )
 
+    def _on_dark_text_edited(self, text: str) -> None:
+        """Dynamically recompute intensity canvases as the user types a valid manual dark value."""
+        if not hasattr(self, "stack"):
+            self._refresh_status_hud()
+            return
+        raw = text.strip().replace(",", ".")
+        if not raw:
+            return
+        try:
+            dark_val = float(raw)
+        except ValueError:
+            return
+        if not math.isfinite(dark_val):
+            return
+        if (
+            self.method_combo.currentText() == "1PF"
+            and dark_val < MIN_1PF_DARK_VALUE
+        ):
+            return
+        if not math.isclose(
+            float(self.stack.dark), dark_val, rel_tol=0.0, abs_tol=1e-9
+        ):
+            self.intensity_callback()
+
     def _on_dark_editing_finished(self) -> None:
         """Apply manual dark edits on Enter or focus-loss when the value actually changed."""
         if not hasattr(self, "stack"):
             self._refresh_status_hud()
             return
         try:
-            dark_val = float(self.dark_input.text())
+            dark_val = float(self.dark_input.text().strip().replace(",", "."))
         except ValueError:
             self.dark_input.setText(self.stack.display.format(self.calculated_dark))
             if not math.isclose(
@@ -5758,7 +5834,9 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             self.intensity_callback()
 
     def _commit_pending_text_inputs(self) -> None:
-        """Flush any uncommitted edits in dark_input / ilow_input (e.g. triggered via Ctrl+R)."""
+        """Flush any uncommitted edits in dark_input / ilow_input / pixel_size_spin (e.g. triggered via Ctrl+R)."""
+        if hasattr(self, "pixel_size_spin"):
+            self.pixel_size_spin.interpretText()
         if hasattr(self, "stack"):
             self._on_dark_editing_finished()
         if hasattr(self, "datastack"):
@@ -5773,7 +5851,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         if not hasattr(self, "stack"):
             return
         try:
-            dark_val = float(self.dark_input.text())
+            dark_val = float(self.dark_input.text().strip().replace(",", "."))
         except ValueError:
             dark_val = self.calculated_dark
             self.dark_input.setText(self.stack.display.format(self.calculated_dark))
@@ -5814,7 +5892,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
 
     def compute_intensity(self, stack: Stack) -> None:
         try:
-            dark = float(self.dark_input.text())
+            dark = float(self.dark_input.text().strip().replace(",", "."))
         except ValueError:
             dark = 0.0
         stack.dark = dark
@@ -5931,7 +6009,7 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
 
         alphadata = np.ones(field.shape)
         try:
-            thrsh = float(self.ilow_input.text())
+            thrsh = float(self.ilow_input.text().strip().replace(",", "."))
         except ValueError:
             thrsh = vmin
         alpha_bg = max(0.001, self.transparency_slider.value() / 100.0)
@@ -5961,7 +6039,8 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             and getattr(self.thrsh_im.get_array(), "shape", None) == field_im.shape
         )
         if update and same_shape:
-            plt.setp(self.thrsh_im, alpha=alphadata, cmap=self.thrsh_colormap)
+            self.thrsh_im.set_alpha(alphadata)
+            self.thrsh_im.set_cmap(self.thrsh_colormap)
             self.thrsh_im.set_data(field_im)
             self.thrsh_axis.set_autoscale_on(False)
         else:
@@ -8394,81 +8473,162 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
             self.cancel_batch_button.setEnabled(False)
             self._update_status_bar("Stopping registration optimization")
 
+    def _on_analysis_worker_thread_finished(self, worker: Any) -> None:
+        """Ensure UI state is always restored when a worker thread exits."""
+        if self._analysis_worker is worker:
+            self._analysis_worker = None
+            self._set_analysis_running_ui(False)
+        try:
+            worker.deleteLater()
+        except RuntimeError:
+            pass
+
     def analysis_callback(self) -> None:
         if self._worker_is_running(self._analysis_worker):
             self.cancel_analysis()
             return
         if self._worker_is_running(self._reg_worker):
+            self._update_status_bar("4POLAR registration optimization is currently running.")
             return
         if not self._require_4polar_registration(
             "4POLAR analysis requires a registration before running analysis."
         ):
             return
         if not hasattr(self, "stack"):
+            self._update_status_bar("Open a TIFF file or folder before running analysis.")
+            prompt_action(
+                self,
+                "No TIFF stack is currently open.\n\n"
+                "Open a .tif / .tiff file or folder first, then click Run Analysis.",
+                ("OK",),
+                title="No Data Opened",
+                pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
+            )
             return
-        self._commit_pending_text_inputs()
 
-        is_folder = self.open_mode == "Open folder" and bool(self.filelist)
-        if not is_folder and self.open_mode != "Open file":
-            return
-
-        self._batch_errors = []
-        self._batch_is_folder = is_folder
-        self._batch_docked_capped = False
-
-        config = self._build_batch_config(is_folder_batch=is_folder)
-        if is_folder:
-            files = list(self.filelist)
-            missing_matches = validate_batch_matching_files(files, config)
-            if missing_matches:
-                preview = "\n".join(f"• {msg}" for msg in missing_matches[:8])
-                if len(missing_matches) > 8:
-                    preview += f"\n… and {len(missing_matches) - 8} more."
-                prompt_action(
-                    self,
-                    message=(
-                        "Batch analysis requires matching filenames when using a folder of "
-                        "multiple masks or ROI files:\n\n"
-                        f"{preview}\n\n"
-                        "Rename the mask/ROI files to match each TIFF stack name, "
-                        "or select a single mask/ROI file to apply to all stacks."
-                    ),
-                    button_labels=("OK",),
-                    title="Missing Matching Mask / ROI Files",
-                    pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=34),
+        has_results = self.dock_results_checkbox.isChecked()
+        has_exports = any(cb.isChecked() for cb in self.extension_checks)
+        has_intensity_fig = self.show_checks[3].isChecked() or self.save_checks[3].isChecked()
+        wants_var_figs = any(
+            cb.isChecked() for cb in self.show_checks[:3] + self.save_checks[:3]
+        )
+        has_selected_var = any(
+            cb.isChecked() for cb in getattr(self, "variable_checks", ())
+        )
+        produces_var_figs = wants_var_figs and has_selected_var
+        if not (has_results or has_exports or has_intensity_fig or produces_var_figs):
+            if wants_var_figs and not has_selected_var:
+                msg = (
+                    "Composite, Sticks, or Histogram output is selected, "
+                    "but no variable is checked in the Options tab.\n\n"
+                    "Select at least one variable under Variables (e.g. \u03C1 or \u03C8) "
+                    "and click Run Analysis again."
                 )
-                return
-            self._analysis_worker = BatchAnalysisWorker(
-                files, config, parent=self
+            else:
+                msg = (
+                    "No figures, exports, or Results table are selected in the Options tab.\n\n"
+                    "Select at least one output (for example, check Show for Composite/Sticks/Histogram "
+                    "and a variable, or enable Export / Dock results) and click Run Analysis again."
+                )
+            self._update_status_bar("No analysis outputs selected in Options tab.")
+            choice = prompt_action(
+                self,
+                message=msg,
+                button_labels=("Open Options", "OK"),
+                title="No Outputs Selected",
+                pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
+                primary_label="",
             )
-        else:
-            files = [self.stack.file]
-            stack_copy, rois_copy, mask_copy, contours_copy = clone_preloaded_inputs(
-                self.stack,
-                self.datastack.rois,
-                self.get_mask(self.datastack),
-                getattr(self, "edge_contours", None),
-            )
-            if not rois_copy:
-                self.per_roi_check.setChecked(False)
-            self._analysis_worker = BatchAnalysisWorker(
-                files,
-                config,
-                preloaded_stack=stack_copy,
-                preloaded_rois=rois_copy,
-                preloaded_mask=mask_copy,
-                preloaded_contours=contours_copy,
-                parent=self,
+            if choice == "Open Options":
+                for idx in range(self.tabs.count()):
+                    if self.tabs.tabText(idx) == "Options":
+                        self.tabs.setCurrentIndex(idx)
+                        break
+            return
+
+        try:
+            self._cancel_active_canvas_tools()
+            self._commit_pending_text_inputs()
+
+            effective_mode = self.open_mode
+            if effective_mode == "Open figure":
+                effective_mode = (
+                    self._loaded_source_mode
+                    if self._loaded_source_mode in ("Open file", "Open folder")
+                    else ("Open folder" if self.filelist else "Open file")
+                )
+            is_folder = effective_mode == "Open folder" and bool(self.filelist)
+
+            self._batch_errors = []
+            self._batch_is_folder = is_folder
+            self._batch_docked_capped = False
+
+            config = self._build_batch_config(is_folder_batch=is_folder)
+            if is_folder:
+                files = list(self.filelist)
+                missing_matches = validate_batch_matching_files(files, config)
+                if missing_matches:
+                    preview = "\n".join(f"• {msg}" for msg in missing_matches[:8])
+                    if len(missing_matches) > 8:
+                        preview += f"\n… and {len(missing_matches) - 8} more."
+                    prompt_action(
+                        self,
+                        message=(
+                            "Batch analysis requires matching filenames when using a folder of "
+                            "multiple masks or ROI files:\n\n"
+                            f"{preview}\n\n"
+                            "Rename the mask/ROI files to match each TIFF stack name, "
+                            "or select a single mask/ROI file to apply to all stacks."
+                        ),
+                        button_labels=("OK",),
+                        title="Missing Matching Mask / ROI Files",
+                        pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=34),
+                    )
+                    return
+                worker = BatchAnalysisWorker(files, config, parent=self)
+            else:
+                files = [self.stack.file]
+                stack_copy, rois_copy, mask_copy, contours_copy = clone_preloaded_inputs(
+                    self.stack,
+                    self.datastack.rois,
+                    self.get_mask(self.datastack),
+                    getattr(self, "edge_contours", None),
+                )
+                if not rois_copy:
+                    self.per_roi_check.setChecked(False)
+                worker = BatchAnalysisWorker(
+                    files,
+                    config,
+                    preloaded_stack=stack_copy,
+                    preloaded_rois=rois_copy,
+                    preloaded_mask=mask_copy,
+                    preloaded_contours=contours_copy,
+                    parent=self,
+                )
+
+            self._analysis_worker = worker
+            worker.progress.connect(self._on_analysis_progress)
+            worker.stack_processed.connect(self._on_stack_processed)
+            worker.stack_failed.connect(self._on_stack_failed)
+            worker.finished_batch.connect(self._on_analysis_finished)
+            worker.finished.connect(
+                lambda w=worker: self._on_analysis_worker_thread_finished(w)
             )
 
-        self._analysis_worker.progress.connect(self._on_analysis_progress)
-        self._analysis_worker.stack_processed.connect(self._on_stack_processed)
-        self._analysis_worker.stack_failed.connect(self._on_stack_failed)
-        self._analysis_worker.finished_batch.connect(self._on_analysis_finished)
-        self._analysis_worker.finished.connect(self._analysis_worker.deleteLater)
-
-        self._set_analysis_running_ui(True, total=len(files))
-        self._analysis_worker.start()
+            self._set_analysis_running_ui(True, total=len(files))
+            worker.start()
+        except Exception as exc:
+            logger.exception("Failed to start analysis: %s", exc)
+            self._analysis_worker = None
+            self._set_analysis_running_ui(False)
+            self._update_status_bar(f"Failed to start analysis: {exc}")
+            prompt_action(
+                self,
+                f"Could not start analysis:\n\n{exc}",
+                ("OK",),
+                title="Analysis Failed",
+                pixmap=self.icons.pixmap("blur_circular", color=ORANGE[0], size=32),
+            )
 
     def _on_analysis_progress(
         self, current: int, total: int, message: str
@@ -8478,50 +8638,56 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
         self._update_status_bar(message, timeout_ms=0)
 
     def _on_stack_processed(self, result: ProcessedStackResult) -> None:
-        self._record_processed_stack(result)
-        if not self._batch_is_folder:
-            self.stack = result.stack
-            self.datastack = result.datastack
-            self._displayed_stack_file = Path(result.stack.file)
-            self._sync_roi_manager_context()
-            if self.crop_window is not None:
-                self.crop_window.sync_to_image_size(
-                    reset_values=(self.crop_limits is None)
-                )
-        elif not hasattr(self, "stack") or self._displayed_stack_file is None:
-            self._display_results_stack(result)
-        elif Path(result.stack.file) == self._displayed_stack_file:
-            self.stack = result.stack
-            self.datastack = result.datastack
-            if (
-                result.base_mask is not None
-                and result.base_mask.shape
-                == (self.datastack.height, self.datastack.width)
-            ):
-                self._seg_mask = result.base_mask.copy()
-            self._sync_roi_manager_context()
-            if self.crop_window is not None:
-                self.crop_window.sync_to_image_size(
-                    reset_values=(self.crop_limits is None)
-                )
-        if self.dock_results_checkbox.isChecked():
-            self._sync_results_tab(True)
-            if self.summary_table_widget is not None:
-                summary_params = result.params or self.current_analysis_params()
-                headers, rows = build_summary_rows(
-                    result.datastack,
-                    result.roi_map,
-                    summary_params,
-                    per_roi=result.per_roi,
-                )
-                self.summary_table_widget.append_results(
-                    headers, rows, stack_path=result.stack.file
-                )
-        self._plot_all_outputs(
-            result.datastack,
-            result.roi_map,
-            edge_contours=result.edge_contours,
-        )
+        try:
+            self._record_processed_stack(result)
+            if not self._batch_is_folder:
+                self.stack = result.stack
+                self.datastack = result.datastack
+                self._displayed_stack_file = Path(result.stack.file)
+                self._sync_roi_manager_context()
+                if self.crop_window is not None:
+                    self.crop_window.sync_to_image_size(
+                        reset_values=(self.crop_limits is None)
+                    )
+            elif not hasattr(self, "stack") or self._displayed_stack_file is None:
+                self._display_results_stack(result)
+            elif Path(result.stack.file) == self._displayed_stack_file:
+                self.stack = result.stack
+                self.datastack = result.datastack
+                if (
+                    result.base_mask is not None
+                    and result.base_mask.shape
+                    == (self.datastack.height, self.datastack.width)
+                ):
+                    self._seg_mask = result.base_mask.copy()
+                self._sync_roi_manager_context()
+                if self.crop_window is not None:
+                    self.crop_window.sync_to_image_size(
+                        reset_values=(self.crop_limits is None)
+                    )
+            if self.dock_results_checkbox.isChecked():
+                self._sync_results_tab(True)
+                if self.summary_table_widget is not None:
+                    summary_params = result.params or self.current_analysis_params()
+                    headers, rows = build_summary_rows(
+                        result.datastack,
+                        result.roi_map,
+                        summary_params,
+                        per_roi=result.per_roi,
+                    )
+                    self.summary_table_widget.append_results(
+                        headers, rows, stack_path=result.stack.file
+                    )
+            self._plot_all_outputs(
+                result.datastack,
+                result.roi_map,
+                edge_contours=result.edge_contours,
+            )
+        except Exception as exc:
+            name = getattr(getattr(result, "stack", None), "name", "stack")
+            logger.exception("Failed to display analysis outputs for %s: %s", name, exc)
+            self._batch_errors.append(f"{name}: {exc}")
+            self._update_status_bar(f"Error displaying outputs for {name}: {exc}")
 
     def _on_stack_failed(self, filename: str, error_msg: str) -> None:
         self._batch_errors.append(f"{filename}: {error_msg}")

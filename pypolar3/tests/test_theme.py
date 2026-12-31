@@ -1304,6 +1304,7 @@ class TestTheme(unittest.TestCase):
 
             docked_panel = DockedFiguresWidget(win.icons)
             try:
+                self.assertFalse(hasattr(docked_panel, "_count_label"))
                 docked_panel.resize(640, 420)
                 docked_panel._cols_combo.setCurrentText("1")
                 first_cw = None
@@ -1348,8 +1349,12 @@ class TestTheme(unittest.TestCase):
                 self.assertNotIn(first_fig, docked_panel.figures)
                 self.assertIsNotNone(undocked_win.redock_btn)
                 assert undocked_win.redock_btn is not None
-                self.assertEqual(undocked_win.redock_btn.text(), "Redock")
+                self.assertEqual(undocked_win.redock_btn.text(), "")
                 self.assertFalse(undocked_win.redock_btn.icon().isNull())
+                self.assertEqual(
+                    undocked_win.redock_btn.toolTip(),
+                    "Redock this figure back into the Figures tab",
+                )
 
                 undocked_win.redock_btn.click()
                 self.assertTrue(undocked_win.was_redocked)

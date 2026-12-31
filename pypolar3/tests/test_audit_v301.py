@@ -383,40 +383,30 @@ class TestAuditV301CoreAndIO(unittest.TestCase):
 
 
 class TestAuditV301UIAndArchitecture(unittest.TestCase):
-    def test_output_toolbar_copy_layout_and_undocked_pin_button(self) -> None:
+    def test_output_toolbar_layout_tools_without_copy_or_pin(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        from PySide6.QtCore import Qt
         from PySide6.QtWidgets import QApplication
 
         from pypolar.plotting.toolbar import PyPOLARCanvasWidget, PyPOLAROutputToolbar
         from pypolar.ui.results_panel import UndockedFigureWindow
         from pypolar.ui.widgets import IconRegistry
 
-        app = QApplication.instance() or QApplication([])
+        QApplication.instance() or QApplication([])
         fig, ax = plt.subplots()
         ax.plot([0, 1], [0, 1])
         cw = PyPOLARCanvasWidget(fig, tab_title="Test Fig", include_layout_tools=True)
         win = UndockedFigureWindow(fig, cw, "Test Fig", icons=IconRegistry())
         try:
             self.assertIsInstance(cw.toolbar, PyPOLAROutputToolbar)
-            for key in ("configure_subplots", "edit_parameters", "copy_figure", "save_figure"):
+            for key in ("configure_subplots", "edit_parameters", "save_figure"):
                 self.assertIn(key, cw.toolbar._actions)
-
-            # Copy figure places an image onto the clipboard
-            ok = cw.toolbar.copy_figure()
-            self.assertTrue(ok)
-            cb = QApplication.clipboard()
-            self.assertFalse(cb.image().isNull())
-
-            # Pin button toggles WindowStaysOnTopHint
-            self.assertTrue(win.pin_btn.isCheckable())
-            self.assertFalse(bool(win.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
-            win.pin_btn.setChecked(True)
-            app.processEvents()
-            self.assertTrue(bool(win.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
-            win.pin_btn.setChecked(False)
-            app.processEvents()
-            self.assertFalse(bool(win.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
+            self.assertNotIn("copy_figure", cw.toolbar._actions)
+            self.assertFalse(hasattr(win, "pin_btn"))
+            self.assertIsNotNone(win.redock_btn)
+            assert win.redock_btn is not None
+            self.assertEqual(win.redock_btn.text(), "")
+            self.assertFalse(win.redock_btn.icon().isNull())
+            self.assertIn("Redock", win.redock_btn.toolTip())
         finally:
             win.close()
             plt.close(fig)
@@ -987,31 +977,48 @@ class TestButtonActionsAudit(unittest.TestCase):
         try:
             win.method_combo.setCurrentText("SHG")
             with tempfile.TemporaryDirectory() as tmp:
-                tif = _make_shg_stack_file(Path(tmp) / "commit_inputs.tif", size=16)
+                # Use a 3-level intensity image (156 border px=100 -> dark=100, 84 mid px=500, 16 core px=1500)
+                tif = Path(tmp) / "commit_inputs.tif"
+                grad = np.full((18, 16, 16), 100, dtype=np.uint16)
+                grad[:, 3:13, 3:13] = 500
+                grad[:, 6:10, 6:10] = 1500
+                tifffile.imwrite(str(tif), grad)
                 win._open_single_tiff(tif)
 
-                # 1. Changing ilow_input + editingFinished (focus loss) updates slider without Enter
+                # 1. Typing into ilow_input (textEdited) dynamically updates slider & Thresholding canvas
                 mid_val = 0.5 * (
-                    float(win.datastack.intensity.min())
-                    + float(win.datastack.intensity.max())
+                    float(win.stack.intensity.min())
+                    + float(win.stack.intensity.max())
                 )
+                alpha_before = np.asarray(win.thrsh_im.get_alpha()).copy()
+                win.ilow_input.setText(f"{mid_val:.0f}")
+                win.ilow_input.textEdited.emit(win.ilow_input.text())
+                self.assertGreater(win.ilow_slider.value(), 400)
+                self.assertLess(win.ilow_slider.value(), 600)
+                alpha_mid = np.asarray(win.thrsh_im.get_alpha()).copy()
+                self.assertLess(float(alpha_mid.mean()), float(alpha_before.mean()))
+
+                # Moving ilow_slider also dynamically updates ilow_input & Thresholding canvas
+                win.ilow_slider.setValue(1000)
+                alpha_hi = np.asarray(win.thrsh_im.get_alpha()).copy()
+                self.assertLess(float(alpha_hi.mean()), float(alpha_mid.mean()))
                 win.ilow_input.setText(f"{mid_val:.0f}")
                 win.ilow_input.editingFinished.emit()
                 self.assertGreater(win.ilow_slider.value(), 400)
                 self.assertLess(win.ilow_slider.value(), 600)
 
-                # 2. Changing dark_input + editingFinished recomputes stack.intensity without Enter
+                # 2. Typing into dark_input (textEdited) dynamically recomputes stack.intensity without Enter
                 win.dark_switch.setChecked(True)
                 old_dark = float(win.stack.dark)
                 old_max = float(win.stack.intensity.max())
-                higher_dark = old_dark + 500.0
+                higher_dark = old_dark + 50.0
                 win.dark_input.setText(f"{higher_dark:.0f}")
-                win.dark_input.editingFinished.emit()
+                win.dark_input.textEdited.emit(win.dark_input.text())
                 self.assertAlmostEqual(float(win.stack.dark), higher_dark, places=5)
                 self.assertLess(float(win.stack.intensity.max()), old_max)
 
                 # 3. Uncommitted text inputs are flushed by _commit_pending_text_inputs() (e.g. Ctrl+R)
-                target_dark = old_dark + 250.0
+                target_dark = old_dark + 25.0
                 win.dark_input.setText(f"{target_dark:.0f}")
                 win._commit_pending_text_inputs()
                 self.assertAlmostEqual(float(win.stack.dark), target_dark, places=5)
@@ -1248,6 +1255,205 @@ class TestButtonActionsAudit(unittest.TestCase):
                 self.assertEqual(win.intensity_im.get_array().shape, (16, 16))
                 self.assertEqual(win.thrsh_im.get_array().shape, (16, 16))
                 self.assertEqual(len(win.datastack.rois), 1)
+        finally:
+            win.close()
+
+    def test_run_analysis_feedback_and_pyfig_mode_recovery(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        from pypolar.ui.app import Polarimetry
+
+        app = QApplication.instance() or QApplication([])
+        win = Polarimetry()
+        try:
+            prompts: list[tuple[str, str, tuple[str, ...]]] = []
+
+            def _fake_prompt(_parent, message="", button_labels=(), **kwargs):
+                prompts.append((kwargs.get("title", ""), message, tuple(button_labels)))
+                return button_labels[0] if button_labels else "OK"
+
+            with patch("pypolar.ui.app.prompt_action", side_effect=_fake_prompt):
+                # 1. No stack loaded -> clear prompt instead of silent no-op
+                win.analysis_callback()
+                self.assertEqual(prompts[-1][0], "No Data Opened")
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    tif = _make_shg_stack_file(Path(tmp) / "run_guard.tif", size=16)
+                    win.method_combo.setCurrentText("SHG")
+                    win._open_single_tiff(tif)
+
+                    # 2. No outputs checked -> warns and jumps to Options tab when "Open Options" chosen
+                    for cb in win.show_checks + win.save_checks + win.extension_checks:
+                        cb.setChecked(False)
+                    for cb in win.variable_checks:
+                        cb.setChecked(False)
+                    win.dock_results_checkbox.setChecked(False)
+                    win.tabs.setCurrentIndex(0)
+                    win.analysis_callback()
+                    self.assertEqual(prompts[-1][0], "No Outputs Selected")
+                    self.assertEqual(
+                        win.tabs.tabText(win.tabs.currentIndex()), "Options"
+                    )
+
+                    # 3. Composite checked without any variable -> specific variable warning
+                    win.show_checks[0].setChecked(True)
+                    win.analysis_callback()
+                    self.assertEqual(prompts[-1][0], "No Outputs Selected")
+                    self.assertIn("no variable is checked", prompts[-1][1].lower())
+
+                    # 4. Opening a .pyfig sets open_mode='Open figure', yet Run Analysis still runs on loaded stack
+                    win.dock_results_checkbox.setChecked(True)
+                    win.open_mode = "Open figure"
+                    started: list[list[Path]] = []
+
+                    class _StubWorker:
+                        progress = SimpleNamespace(connect=lambda *_a: None)
+                        stack_processed = SimpleNamespace(connect=lambda *_a: None)
+                        stack_failed = SimpleNamespace(connect=lambda *_a: None)
+                        finished_batch = SimpleNamespace(connect=lambda *_a: None)
+                        finished = SimpleNamespace(connect=lambda *_a: None)
+
+                        def __init__(self, files, *_a, **_kw):
+                            self._files = list(files)
+
+                        def isRunning(self) -> bool:
+                            return False
+
+                        def start(self) -> None:
+                            started.append(self._files)
+
+                        def deleteLater(self) -> None:
+                            pass
+
+                    with patch("pypolar.ui.app.BatchAnalysisWorker", _StubWorker):
+                        win.analysis_callback()
+                        self.assertEqual(len(started), 1)
+                        self.assertEqual(started[0], [tif])
+                        win._on_analysis_worker_thread_finished(win._analysis_worker)
+                        self.assertIsNone(win._analysis_worker)
+                        self.assertEqual(win.analysis_button.text(), "Run Analysis")
+                        app.processEvents()
+        finally:
+            win.close()
+
+    def test_zero_pixel_size_hides_scale_bar_on_all_output_figures_even_when_enabled(
+        self,
+    ) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        from pypolar.plotting.figures import plot_intensity, plot_sticks
+        from pypolar.ui.app import Polarimetry
+
+        app = QApplication.instance() or QApplication([])
+        win = Polarimetry()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tif = _make_shg_stack_file(Path(tmp) / "scalebar_zero.tif", size=24)
+                win.method_combo.setCurrentText("SHG")
+                win._open_single_tiff(tif)
+                win.dock_figures_checkbox.setChecked(True)
+                win._sync_figures_tab(True)
+                assert win.docked_figures_widget is not None
+
+                compute_fields(
+                    win.stack.values,
+                    win.datastack,
+                    np.ones((win.stack.height, win.stack.width), dtype=bool),
+                    method="SHG",
+                )
+
+                # 1. Generate Composite, Sticks, and Intensity with px (nm)=100 & Scale bar enabled
+                win.pixel_size_spin.setValue(100)
+                win.scale_bar_checkbox.setChecked(True)
+                opts_100 = win._current_plot_options()
+                self.assertTrue(opts_100.show_scale_bar)
+
+                res_c = plot_composite(
+                    win.datastack.vars[0],
+                    win.datastack,
+                    0.0,
+                    180.0,
+                    opts_100,
+                    show_ui=True,
+                    save_to_disk=False,
+                    docked=True,
+                )
+                res_s = plot_sticks(
+                    win.datastack.vars[0],
+                    win.datastack,
+                    0.0,
+                    180.0,
+                    opts_100,
+                    show_ui=True,
+                    save_to_disk=False,
+                    docked=True,
+                )
+                res_i = plot_intensity(
+                    win.datastack,
+                    opts_100,
+                    show_ui=True,
+                    save_to_disk=False,
+                    docked=True,
+                )
+                assert res_c is not None and res_s is not None and res_i is not None
+                for fig, title in (res_c, res_s, res_i):
+                    win.docked_figures_widget.add_figure(fig, title)
+                    self.assertIsNotNone(getattr(fig.axes[0], "_pypolar_scalebar", None))
+
+                # Also create a figure from another stack stem to verify ALL open output figures clear
+                other_tif = _make_shg_stack_file(Path(tmp) / "other_stack.tif", size=24)
+                other_st = load_tiff_stack(other_tif)
+                other_st.intensity = other_st.get_intensity(dark=0.0)
+                other_ds = DataStack(other_st)
+                res_other = plot_intensity(
+                    other_ds,
+                    opts_100,
+                    show_ui=True,
+                    save_to_disk=False,
+                    docked=True,
+                )
+                assert res_other is not None
+                win.docked_figures_widget.add_figure(*res_other)
+                self.assertIsNotNone(
+                    getattr(res_other[0].axes[0], "_pypolar_scalebar", None)
+                )
+
+                # 2. Setting px (nm) to 0 removes scale bars on ALL output figures even with Scale bar ON
+                win.pixel_size_spin.setValue(0)
+                app.processEvents()
+                self.assertTrue(win.scale_bar_checkbox.isChecked())
+                self.assertFalse(win._current_plot_options().show_scale_bar)
+                for fig in win._all_output_figures():
+                    self.assertIsNone(getattr(fig.axes[0], "_pypolar_scalebar", None))
+                    spec = getattr(fig, "_pypolar_spec", None)
+                    if spec is not None:
+                        self.assertFalse(spec.options["show_scale_bar"])
+                        self.assertEqual(spec.options["pixel_size_nm"], 0.0)
+
+                # 3. Toggling Scale bar off and back on while px (nm)=0 keeps ALL scale bars hidden
+                win.scale_bar_checkbox.setChecked(False)
+                win.scale_bar_checkbox.setChecked(True)
+                app.processEvents()
+                for fig in win._all_output_figures():
+                    self.assertIsNone(getattr(fig.axes[0], "_pypolar_scalebar", None))
+
+                # 4. Newly plotted figures with px (nm)=0 and Scale bar checked also have no scale bar
+                opts_0 = win._current_plot_options()
+                res_new = plot_composite(
+                    win.datastack.vars[0],
+                    win.datastack,
+                    0.0,
+                    180.0,
+                    opts_0,
+                    show_ui=True,
+                    save_to_disk=False,
+                    docked=True,
+                )
+                assert res_new is not None
+                self.assertIsNone(getattr(res_new[0].axes[0], "_pypolar_scalebar", None))
+                win.close_all_figures()
         finally:
             win.close()
 

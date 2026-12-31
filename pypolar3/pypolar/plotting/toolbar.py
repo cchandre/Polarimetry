@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import math
 import re
 from pathlib import Path
@@ -13,7 +12,7 @@ import numpy as np
 from matplotlib.backend_bases import MouseEvent, _Mode
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from PySide6.QtCore import QEvent, QObject, QSize, Qt, Signal
-from PySide6.QtGui import QFontDatabase, QIcon, QImage
+from PySide6.QtGui import QFontDatabase, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QDoubleSpinBox,
@@ -48,10 +47,6 @@ TOOLBAR_ICON_MAP: Dict[str, str] = {
     "pan": "pan",
     "zoom": "zoom",
     "save_figure": "save",
-}
-
-EXTRA_TOOLBAR_ICON_MAP: Dict[str, str] = {
-    "copy_figure": "copy_selected",
 }
 
 TOOLBAR_VECTOR_ICON_MAP: Dict[str, str] = {
@@ -149,8 +144,8 @@ def style_matplotlib_toolbar(
     actions_map: Dict[str, Any] = getattr(toolbar, "_actions", {}) or {}
     handled_actions = set()
 
-    # Replace standard navigation icons (and PyPOLAR extras like Copy) with HiDPI orange icons
-    for callback, icon_stem in (*TOOLBAR_ICON_MAP.items(), *EXTRA_TOOLBAR_ICON_MAP.items()):
+    # Replace standard navigation icons with HiDPI orange icons
+    for callback, icon_stem in TOOLBAR_ICON_MAP.items():
         action = actions_map.get(callback)
         if action is None and callback == "save_figure":
             action = actions_map.get("save") or actions_map.get("Save")
@@ -723,29 +718,6 @@ class PyPOLARToolbar(NavigationToolbar2QT):
             return msg
         return ""
 
-    def copy_figure(self, *args: Any) -> bool:
-        """Render ``self.canvas.figure`` as a crisp 200 DPI PNG onto the OS clipboard."""
-        clipboard = QApplication.clipboard()
-        if clipboard is None:
-            return False
-        buf = io.BytesIO()
-        try:
-            self.canvas.figure.savefig(
-                buf,
-                format="png",
-                dpi=200,
-                facecolor=self.canvas.figure.get_facecolor(),
-                bbox_inches="tight",
-            )
-        except Exception as exc:
-            QMessageBox.warning(self, "Copy Figure", f"Could not copy figure:\n{exc}")
-            return False
-        img = QImage.fromData(buf.getvalue(), "PNG")
-        if img.isNull():
-            return False
-        clipboard.setImage(img)
-        return True
-
     def save_figure(self, *args: Any) -> None:
         title = (
             f"Save image from '{self._tab_title}' tab"
@@ -756,7 +728,7 @@ class PyPOLARToolbar(NavigationToolbar2QT):
 
 
 class PyPOLAROutputToolbar(PyPOLARToolbar):
-    """Output-figure toolbar adding Subplots, Customize, and Copy-to-Clipboard."""
+    """Output-figure toolbar adding Subplots and Customize layout controls."""
 
     toolitems = (
         ("Home", "Reset original view", "home", "home"),
@@ -776,7 +748,6 @@ class PyPOLAROutputToolbar(PyPOLARToolbar):
             "qt4_editor_options",
             "edit_parameters",
         ),
-        ("Copy", "Copy figure to clipboard (200 DPI PNG)", "copy_selected", "copy_figure"),
         ("Save", "Save figure (image, PDF, or .pyfig)", "save", "save_figure"),
     )
 
