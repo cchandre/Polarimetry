@@ -1301,7 +1301,9 @@ def create_macos_dmg(
         )
         rw_dmg = tmp_root / f"{DMG_VOLUME_NAME}_rw.dmg"
 
-        # 1. Create a writable disk image (diskutil image on macOS 26+, hdiutil fallback on older macOS)
+        # 1. Create a writable disk image (diskutil image on macOS 15/26+, hdiutil fallback on older macOS)
+        # Note: `diskutil image create blank` formats the volume as APFS automatically when
+        # `--volumeName` is given; passing `-fs` fails on macOS 15 because `-f` parses as `--format`.
         if use_diskutil:
             size_mib = _estimate_dmg_size_mib(staging_dir)
             subprocess.run(
@@ -1316,8 +1318,6 @@ def create_macos_dmg(
                     f"{size_mib}m",
                     "--volumeName",
                     DMG_VOLUME_NAME,
-                    "-fs",
-                    "APFS",
                     str(rw_dmg),
                 ],
                 check=True,
@@ -1377,9 +1377,11 @@ def create_macos_dmg(
         finally:
             _detach_dmg(device, mount_point)
 
-        # 3. Convert to compressed read-only UDZO DMG
+        # 3. Convert to compressed read-only UDZO DMG (fall back to hdiutil convert if
+        # `diskutil image create from --format UDZO` is unsupported on this macOS release)
+        converted = False
         if use_diskutil:
-            subprocess.run(
+            conv_res = subprocess.run(
                 [
                     "diskutil",
                     "image",
@@ -1390,9 +1392,12 @@ def create_macos_dmg(
                     str(rw_dmg),
                     str(dmg_path),
                 ],
-                check=True,
+                check=False,
             )
-        else:
+            converted = conv_res.returncode == 0 and dmg_path.is_file()
+            if not converted and dmg_path.exists():
+                dmg_path.unlink()
+        if not converted:
             subprocess.run(
                 [
                     "hdiutil",

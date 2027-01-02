@@ -849,6 +849,58 @@ class TestPackaging(unittest.TestCase):
                 f"{ico_file.name} exceeds Inno Setup's safe icon resource size",
             )
 
+        # 5. create_macos_dmg with diskutil omits invalid `-fs` flag and falls back to hdiutil convert
+        from types import SimpleNamespace
+        from installer import build_app as ba
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_app = tmp_path / "PyPOLAR.app"
+            (fake_app / "Contents" / "MacOS").mkdir(parents=True)
+            (fake_app / "Contents" / "MacOS" / "PyPOLAR").write_text("#!/bin/sh\n")
+            fake_mount = tmp_path / "mount_vol"
+            fake_mount.mkdir()
+            fake_dist = tmp_path / "dist"
+            fake_dist.mkdir()
+
+            recorded_cmds: list[list[str]] = []
+
+            def _fake_run(cmd, **_kwargs):
+                cmd_list = [str(c) for c in cmd]
+                recorded_cmds.append(cmd_list)
+                if cmd_list[:4] == ["diskutil", "image", "create", "from"]:
+                    return SimpleNamespace(returncode=64, stdout="", stderr="unsupported")
+                if cmd_list[:2] == ["hdiutil", "convert"]:
+                    Path(cmd_list[-1]).write_bytes(b"dmg")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with (
+                patch.object(ba, "DIST_DIR", fake_dist),
+                patch.object(ba, "_supports_diskutil_image", return_value=True),
+                patch.object(ba, "_attach_dmg", return_value=("/dev/disk9", fake_mount)),
+                patch.object(ba, "_detach_dmg"),
+                patch.object(ba, "set_custom_volume_icon"),
+                patch.object(ba, "set_custom_file_icon"),
+                patch.object(ba, "attach_macos_dmg_license"),
+                patch.object(ba.time, "sleep"),
+                patch.object(ba.subprocess, "run", side_effect=_fake_run),
+            ):
+                out_dmg = ba.create_macos_dmg(
+                    fake_app, "3.0.1", pkg_dir=PKG_DIR, arch="arm64"
+                )
+            self.assertTrue(out_dmg.is_file())
+            blank_cmds = [
+                c for c in recorded_cmds if c[:4] == ["diskutil", "image", "create", "blank"]
+            ]
+            self.assertEqual(len(blank_cmds), 1)
+            self.assertNotIn("-fs", blank_cmds[0])
+            self.assertNotIn("--fs", blank_cmds[0])
+            self.assertIn("--volumeName", blank_cmds[0])
+            self.assertTrue(
+                any(c[:2] == ["hdiutil", "convert"] for c in recorded_cmds),
+                "Expected fallback to `hdiutil convert` when `diskutil image create from` fails",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
