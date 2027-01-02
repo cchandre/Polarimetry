@@ -1422,6 +1422,8 @@ def create_macos_dmg(
     return dmg_path
 
 
+LINUX_APP_ID: str = "fr.fresnel.pypolar"
+LINUX_DEVELOPER_ID: str = "fr.fresnel"
 LINUX_MIME_SPECS: Tuple[Tuple[str, str, str, str], ...] = (
     (".pyroi", "application/x-pypolar-roi", "PyPOLAR ROI", "pyroi"),
     (".pyreg", "application/x-pypolar-registration", "PyPOLAR Registration", "pyreg"),
@@ -1485,7 +1487,7 @@ def _linux_mime_xml(ext: str, mime: str, comment: str) -> str:
 
 
 def _linux_appstream_xml(version: str = "") -> str:
-    """Return freedesktop AppStream metadata XML (``pypolar.appdata.xml``)."""
+    """Return freedesktop AppStream metadata XML (``fr.fresnel.pypolar.appdata.xml``)."""
     media_lines = "\n".join(
         f"    <mediatype>{mime}</mediatype>" for _, mime, _, _ in LINUX_MIME_SPECS
     )
@@ -1501,7 +1503,7 @@ def _linux_appstream_xml(version: str = "") -> str:
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<component type="desktop-application">\n'
-        "  <id>pypolar</id>\n"
+        f"  <id>{LINUX_APP_ID}</id>\n"
         "  <metadata_license>CC0-1.0</metadata_license>\n"
         "  <project_license>BSD-2-Clause</project_license>\n"
         "  <name>PyPOLAR</name>\n"
@@ -1513,11 +1515,13 @@ def _linux_appstream_xml(version: str = "") -> str:
         "      datasets.\n"
         "    </p>\n"
         "  </description>\n"
-        '  <launchable type="desktop-id">pypolar.desktop</launchable>\n'
+        f'  <launchable type="desktop-id">{LINUX_APP_ID}.desktop</launchable>\n'
         '  <url type="homepage">https://www.fresnel.fr/polarimetry</url>\n'
         '  <url type="bugtracker">https://github.com/cchandre/Polarimetry/issues</url>\n'
         '  <url type="vcs-browser">https://github.com/cchandre/Polarimetry</url>\n'
-        "  <developer_name>Cristel Chandre</developer_name>\n"
+        f'  <developer id="{LINUX_DEVELOPER_ID}">\n'
+        "    <name>Cristel Chandre</name>\n"
+        "  </developer>\n"
         "  <provides>\n"
         "    <binary>PyPOLAR</binary>\n"
         f"{media_lines}\n"
@@ -1596,15 +1600,16 @@ def stage_linux_appdir(
     apprun.chmod(apprun.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
     # Top-level desktop file & icon required by appimagetool
+    desktop_name = f"{LINUX_APP_ID}.desktop"
     desktop_text = _linux_desktop_entry(exec_cmd="PyPOLAR %F")
-    (appdir / "pypolar.desktop").write_text(desktop_text, encoding="utf-8")
+    (appdir / desktop_name).write_text(desktop_text, encoding="utf-8")
     apps_dir = appdir / "usr" / "share" / "applications"
     apps_dir.mkdir(parents=True, exist_ok=True)
-    (apps_dir / "pypolar.desktop").write_text(desktop_text, encoding="utf-8")
+    (apps_dir / desktop_name).write_text(desktop_text, encoding="utf-8")
 
     metainfo_dir = appdir / "usr" / "share" / "metainfo"
     metainfo_dir.mkdir(parents=True, exist_ok=True)
-    (metainfo_dir / "pypolar.appdata.xml").write_text(
+    (metainfo_dir / f"{LINUX_APP_ID}.appdata.xml").write_text(
         _linux_appstream_xml(version=version), encoding="utf-8"
     )
 
@@ -1706,12 +1711,12 @@ def stage_linux_deb_dir(
     # Desktop launcher & app icon
     apps_dir = deb_root / "usr" / "share" / "applications"
     apps_dir.mkdir(parents=True, exist_ok=True)
-    (apps_dir / "pypolar.desktop").write_text(
+    (apps_dir / f"{LINUX_APP_ID}.desktop").write_text(
         _linux_desktop_entry(exec_cmd="/usr/bin/pypolar %F"), encoding="utf-8"
     )
     metainfo_dir = deb_root / "usr" / "share" / "metainfo"
     metainfo_dir.mkdir(parents=True, exist_ok=True)
-    (metainfo_dir / "pypolar.appdata.xml").write_text(
+    (metainfo_dir / f"{LINUX_APP_ID}.appdata.xml").write_text(
         _linux_appstream_xml(version=version), encoding="utf-8"
     )
     hicolor_apps = deb_root / "usr" / "share" / "icons" / "hicolor" / "256x256" / "apps"

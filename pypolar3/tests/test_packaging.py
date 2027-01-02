@@ -82,7 +82,12 @@ class TestPackaging(unittest.TestCase):
             self.assertIn(ico, iss_text)
 
     def test_linux_appimage_deb_staging_and_release_workflow(self) -> None:
-        from installer.build_app import stage_linux_appdir, stage_linux_deb_dir
+        from installer.build_app import (
+            LINUX_APP_ID,
+            LINUX_DEVELOPER_ID,
+            stage_linux_appdir,
+            stage_linux_deb_dir,
+        )
         from installer.publish_pypi import ROOT_DIR
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -97,7 +102,22 @@ class TestPackaging(unittest.TestCase):
                 fake_bundle, root / "PyPOLAR.AppDir", pkg_dir=PACKAGE_DIR
             )
             self.assertTrue((appdir / "AppRun").exists())
-            self.assertTrue((appdir / "pypolar.desktop").exists())
+            self.assertTrue((appdir / f"{LINUX_APP_ID}.desktop").exists())
+            self.assertTrue(
+                (appdir / "usr" / "share" / "applications" / f"{LINUX_APP_ID}.desktop").exists()
+            )
+            appdata_path = (
+                appdir / "usr" / "share" / "metainfo" / f"{LINUX_APP_ID}.appdata.xml"
+            )
+            self.assertTrue(appdata_path.exists())
+            appdata_xml = appdata_path.read_text(encoding="utf-8")
+            self.assertIn(f"<id>{LINUX_APP_ID}</id>", appdata_xml)
+            self.assertIn(
+                f'<launchable type="desktop-id">{LINUX_APP_ID}.desktop</launchable>',
+                appdata_xml,
+            )
+            self.assertIn(f'<developer id="{LINUX_DEVELOPER_ID}">', appdata_xml)
+            self.assertNotIn("<developer_name>", appdata_xml)
             self.assertTrue((appdir / "pypolar.png").exists())
             self.assertTrue((appdir / ".DirIcon").exists())
             self.assertTrue((appdir / "usr" / "lib" / "pypolar" / "PyPOLAR").exists())
@@ -142,7 +162,16 @@ class TestPackaging(unittest.TestCase):
                 "/opt/pypolar/PyPOLAR",
             )
             self.assertTrue(
-                (deb_root / "usr" / "share" / "applications" / "pypolar.desktop").exists()
+                (deb_root / "usr" / "share" / "applications" / f"{LINUX_APP_ID}.desktop").exists()
+            )
+            self.assertTrue(
+                (
+                    deb_root
+                    / "usr"
+                    / "share"
+                    / "metainfo"
+                    / f"{LINUX_APP_ID}.appdata.xml"
+                ).exists()
             )
             self.assertTrue(
                 (
@@ -543,6 +572,8 @@ class TestPackaging(unittest.TestCase):
         import struct
 
         from installer.build_app import (
+            LINUX_APP_ID,
+            LINUX_DEVELOPER_ID,
             _UDIF_KOLY_SIZE,
             _UDIF_XML_LENGTH_POS,
             _UDIF_XML_OFFSET_POS,
@@ -646,18 +677,23 @@ class TestPackaging(unittest.TestCase):
             (fake_bundle / "PyPOLAR").write_bytes(b"bin")
             appdir = stage_linux_appdir(fake_bundle, tmp_path / "AppDir", version="3.0.0")
             self.assertTrue((appdir / "usr" / "share" / "doc" / "pypolar" / "LICENSE").is_file())
-            appdir_meta = appdir / "usr" / "share" / "metainfo" / "pypolar.appdata.xml"
+            appdir_meta = appdir / "usr" / "share" / "metainfo" / f"{LINUX_APP_ID}.appdata.xml"
             self.assertTrue(appdir_meta.is_file())
             meta_xml = appdir_meta.read_text(encoding="utf-8")
             ET.fromstring(meta_xml)
-            self.assertIn("<launchable type=\"desktop-id\">pypolar.desktop</launchable>", meta_xml)
+            self.assertIn(f"<id>{LINUX_APP_ID}</id>", meta_xml)
+            self.assertIn(
+                f'<launchable type="desktop-id">{LINUX_APP_ID}.desktop</launchable>',
+                meta_xml,
+            )
+            self.assertIn(f'<developer id="{LINUX_DEVELOPER_ID}">', meta_xml)
             self.assertIn("<project_license>BSD-2-Clause</project_license>", meta_xml)
             self.assertIn('version="3.0.0"', meta_xml)
 
             deb_root = stage_linux_deb_dir(fake_bundle, tmp_path / "deb", "3.0.0")
             self.assertTrue((deb_root / "usr" / "share" / "doc" / "pypolar" / "copyright").is_file())
             self.assertTrue((deb_root / "opt" / "pypolar" / "LICENSE").is_file())
-            deb_meta = deb_root / "usr" / "share" / "metainfo" / "pypolar.appdata.xml"
+            deb_meta = deb_root / "usr" / "share" / "metainfo" / f"{LINUX_APP_ID}.appdata.xml"
             self.assertTrue(deb_meta.is_file())
             ET.fromstring(deb_meta.read_text(encoding="utf-8"))
 
