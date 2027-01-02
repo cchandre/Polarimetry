@@ -901,6 +901,75 @@ class TestPackaging(unittest.TestCase):
                 "Expected fallback to `hdiutil convert` when `diskutil image create from` fails",
             )
 
+        # 6. macOS minimum deployment target & NEWLAPACK compatibility verifier
+        self.assertEqual(
+            ba._parse_otool_min_macos_version(
+                "Load command 9\n  cmd LC_BUILD_VERSION\n  minos 14.0\n  sdk 14.5\n"
+            ),
+            (14, 0),
+        )
+        self.assertEqual(
+            ba._parse_otool_min_macos_version(
+                "Load command 9\n  cmd LC_VERSION_MIN_MACOSX\n  version 10.9\n"
+            ),
+            (10, 9),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bundle = Path(tmp) / "PyPOLAR.app"
+            fw_dir = fake_bundle / "Contents" / "Frameworks"
+            fw_dir.mkdir(parents=True)
+            bad_so = fw_dir / "_multiarray_umath.so"
+            bad_so.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 16)
+            good_so = fw_dir / "ok.so"
+            good_so.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 16)
+            (fw_dir / "readme.txt").write_text("not macho", encoding="utf-8")
+
+            def _fake_compat_run(cmd, **_kwargs):
+                cmd_s = [str(c) for c in cmd]
+                target = cmd_s[-1]
+                if cmd_s[0].endswith("otool"):
+                    if target.endswith("_multiarray_umath.so"):
+                        return SimpleNamespace(
+                            returncode=0,
+                            stdout="cmd LC_BUILD_VERSION\n  minos 14.0\n",
+                            stderr="",
+                        )
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout="cmd LC_BUILD_VERSION\n  minos 12.0\n",
+                        stderr="",
+                    )
+                if cmd_s[0].endswith("nm"):
+                    if target.endswith("_multiarray_umath.so"):
+                        return SimpleNamespace(
+                            returncode=0,
+                            stdout="                 U _cblas_caxpy$NEWLAPACK$ILP64\n",
+                            stderr="",
+                        )
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with (
+                patch.object(ba.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+                patch.object(ba.subprocess, "run", side_effect=_fake_compat_run),
+            ):
+                issues = ba.verify_macos_bundle_compat(
+                    fake_bundle, max_macos_version="12.0", arch="x86_64"
+                )
+            self.assertEqual(len(issues), 2)
+            self.assertTrue(any("requires macOS 14.0" in m for m in issues))
+            self.assertTrue(any("$NEWLAPACK$ILP64" in m for m in issues))
+
+        # Release workflow targets macosx_12_0_x86_64 wheels & verifies <= 12.0 on Intel
+        wf_dir = (
+            SPEC_FILE.parent.parent / ".github" / "workflows"
+            if (SPEC_FILE.parent.parent / ".github" / "workflows").is_dir()
+            else SPEC_FILE.parent.parent.parent / ".github" / "workflows"
+        )
+        wf_text = (wf_dir / "release-installers.yml").read_text(encoding="utf-8")
+        self.assertIn("macosx_12_0_x86_64", wf_text)
+        self.assertIn("--max-macos-version", wf_text)
+
 
 if __name__ == "__main__":
     unittest.main()

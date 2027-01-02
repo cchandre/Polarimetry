@@ -735,6 +735,140 @@ def _detach_dmg(device: str, mount_point: Path) -> None:
     time.sleep(1.0)
 
 
+_MACHO_MAGICS = frozenset(
+    {
+        b"\xfe\xed\xfa\xce",  # MH_MAGIC
+        b"\xce\xfa\xed\xfe",  # MH_CIGAM
+        b"\xfe\xed\xfa\xcf",  # MH_MAGIC_64
+        b"\xcf\xfa\xed\xfe",  # MH_CIGAM_64
+        b"\xca\xfe\xba\xbe",  # FAT_MAGIC
+        b"\xbe\xba\xfe\xca",  # FAT_CIGAM
+        b"\xca\xfe\xba\xbf",  # FAT_MAGIC_64
+        b"\xbf\xba\xfe\xca",  # FAT_CIGAM_64
+    }
+)
+
+
+def _parse_macos_version_tuple(version_str: str) -> Tuple[int, ...]:
+    """Parse a dotted macOS version string like ``'12.0'`` or ``'13.3.1'`` into ints."""
+    parts = [int(p) for p in re.findall(r"\d+", str(version_str or ""))]
+    if not parts:
+        raise ValueError(f"Invalid macOS version: {version_str!r}")
+    while len(parts) < 2:
+        parts.append(0)
+    return tuple(parts)
+
+
+def _is_macho_file(path: Path) -> bool:
+    """Return True if ``path`` begins with a Mach-O or universal binary magic header."""
+    try:
+        with path.open("rb") as fh:
+            return fh.read(4) in _MACHO_MAGICS
+    except OSError:
+        return False
+
+
+def _parse_otool_min_macos_version(otool_output: str) -> Optional[Tuple[int, ...]]:
+    """Extract the highest macOS ``minos`` / ``LC_VERSION_MIN_MACOSX`` version from ``otool -l``."""
+    found: List[Tuple[int, ...]] = []
+    in_build_ver = False
+    in_min_macosx = False
+    for raw_line in otool_output.splitlines():
+        line = raw_line.strip()
+        if line.startswith("cmd "):
+            in_build_ver = "LC_BUILD_VERSION" in line
+            in_min_macosx = "LC_VERSION_MIN_MACOSX" in line
+            continue
+        if in_build_ver and line.startswith("minos "):
+            try:
+                found.append(_parse_macos_version_tuple(line.split()[1]))
+            except (IndexError, ValueError):
+                pass
+        elif in_min_macosx and line.startswith("version "):
+            try:
+                found.append(_parse_macos_version_tuple(line.split()[1]))
+            except (IndexError, ValueError):
+                pass
+    return max(found) if found else None
+
+
+def verify_macos_bundle_compat(
+    bundle_path: Path,
+    max_macos_version: str = "12.0",
+    *,
+    arch: Optional[str] = None,
+) -> List[str]:
+    """Verify every Mach-O binary in ``bundle_path`` targets ``<= max_macos_version``.
+
+    Checks ``otool -l`` minimum deployment target (``minos`` / ``LC_VERSION_MIN_MACOSX``)
+    and, when targeting macOS < 13.3, also verifies that no binary imports Accelerate
+    ``$NEWLAPACK`` / ``$ILP64`` symbols absent on macOS 12 Monterey.
+    """
+    bundle_path = Path(bundle_path)
+    max_ver = _parse_macos_version_tuple(max_macos_version)
+    check_newlapack = max_ver < (13, 3)
+    target_arch = arch
+    if target_arch is None:
+        host_m = platform.machine().strip().lower()
+        target_arch = "arm64" if host_m in ("arm64", "aarch64") else "x86_64"
+
+    otool_bin = shutil.which("otool")
+    nm_bin = shutil.which("nm")
+    if not otool_bin:
+        return ["otool not found on PATH; cannot verify macOS minimum deployment target."]
+
+    violations: List[str] = []
+    for path in sorted(bundle_path.rglob("*")):
+        if not path.is_file() or path.is_symlink() or not _is_macho_file(path):
+            continue
+        rel = path.relative_to(bundle_path).as_posix()
+
+        res = subprocess.run(
+            [otool_bin, "-arch", target_arch, "-l", str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            res = subprocess.run(
+                [otool_bin, "-l", str(path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        minos = _parse_otool_min_macos_version(res.stdout)
+        if minos is not None and minos > max_ver:
+            minos_str = ".".join(str(x) for x in minos)
+            violations.append(
+                f"{rel}: requires macOS {minos_str} (max allowed {max_macos_version})"
+            )
+
+        if check_newlapack and nm_bin:
+            nm_res = subprocess.run(
+                [nm_bin, "-u", "-arch", target_arch, str(path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if nm_res.returncode != 0:
+                nm_res = subprocess.run(
+                    [nm_bin, "-u", str(path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            bad_syms = [
+                ln.strip()
+                for ln in nm_res.stdout.splitlines()
+                if "$NEWLAPACK" in ln or "$ILP64" in ln
+            ]
+            if bad_syms:
+                violations.append(
+                    f"{rel}: references macOS 13.3+ Accelerate symbol ({bad_syms[0]})"
+                )
+    return violations
+
+
 def macos_arch_label(
     app_path: Optional[Path] = None,
     *,
@@ -1917,6 +2051,12 @@ def main(argv: List[str] | None = None) -> int:
         action="store_true",
         help="Generate installer/LICENSE.rtf (Template 4 with PyPOLAR logo) and exit.",
     )
+    parser.add_argument(
+        "--max-macos-version",
+        default=None,
+        metavar="X.Y",
+        help="On macOS, verify every bundled Mach-O binary targets <= macOS X.Y (e.g. 12.0).",
+    )
     args = parser.parse_args(argv)
 
     sys.path.insert(0, str(ROOT_DIR))
@@ -1975,6 +2115,22 @@ def main(argv: List[str] | None = None) -> int:
         if bundle.exists():
             install_macos_document_icons(bundle)
         print(f"Built macOS bundle: {bundle}")
+        if args.max_macos_version and bundle.exists():
+            compat_issues = verify_macos_bundle_compat(
+                bundle, max_macos_version=args.max_macos_version
+            )
+            if compat_issues:
+                print(
+                    f"macOS {args.max_macos_version} compatibility check failed "
+                    f"({len(compat_issues)} issue(s)):",
+                    file=sys.stderr,
+                )
+                for msg in compat_issues[:25]:
+                    print(f"  - {msg}", file=sys.stderr)
+                return 1
+            print(
+                f"Verified macOS {args.max_macos_version} binary compatibility cleanly."
+            )
         if args.dmg and bundle.exists():
             dmg = create_macos_dmg(bundle, __version__)
             print(f"Created macOS DMG: {dmg}")

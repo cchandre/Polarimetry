@@ -10,6 +10,7 @@ or via the helper script:
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
@@ -168,7 +169,9 @@ if IS_MACOS:
             "CFBundleShortVersionString": __version__,
             "CFBundleVersion": __version__,
             "NSHighResolutionCapable": True,
-            "LSMinimumSystemVersion": "11.0",
+            "LSMinimumSystemVersion": os.environ.get(
+                "PYPOLAR_MACOS_MIN_VERSION", "12.0"
+            ),
             "CFBundleDocumentTypes": [
                 {
                     "CFBundleTypeName": "PyPOLAR ROI",
