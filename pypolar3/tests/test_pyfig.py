@@ -79,7 +79,7 @@ class TestPyfigFormat(unittest.TestCase):
 
     def test_version_3_0_1_and_date(self) -> None:
         self.assertEqual(__version__, "3.0.1")
-        self.assertEqual(__version_date__, "December 31, 2026")
+        self.assertEqual(__version_date__, "January 2, 2027")
 
     def test_roundtrip_all_four_figure_types_structured_zip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:

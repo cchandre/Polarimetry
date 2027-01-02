@@ -120,17 +120,93 @@ COLORBAR_VARIABLES: Dict[str, ColorbarVariableInfo] = {
 COLORBAR_TYPES: Tuple[str, ...] = ("vertical", "horizontal", "polar90", "polar180")
 COLORBAR_COLORS: Tuple[str, ...] = ("black", "white")
 COLORBAR_LABEL_SIDES: Tuple[str, ...] = ("bottom", "top", "left", "right", "none")
+COLORBAR_TICK_TYPES: Tuple[str, ...] = (
+    "no ticks",
+    "ticks inwards",
+    "single tick outwards",
+)
 COLORBAR_FONTS: Tuple[str, ...] = (
     "Nunito",
+    "Arial",
+    "Helvetica",
+    "Helvetica Neue",
+    "Calibri",
+    "Verdana",
+    "Times New Roman",
+    "Georgia",
     "STIXGeneral",
     "DejaVu Sans",
+    "DejaVu Serif",
     "DejaVu Sans Mono",
     "Liberation Sans",
     "Liberation Sans Narrow",
+    "Liberation Serif",
 )
+_COLORBAR_FONT_FALLBACKS: Dict[str, Tuple[str, ...]] = {
+    "Arial": ("Liberation Sans", "Helvetica", "Helvetica Neue", "DejaVu Sans"),
+    "Helvetica": ("Helvetica Neue", "Arial", "Liberation Sans", "DejaVu Sans"),
+    "Helvetica Neue": ("Helvetica", "Arial", "Liberation Sans", "DejaVu Sans"),
+    "Calibri": ("Arial", "Liberation Sans", "DejaVu Sans"),
+    "Verdana": ("DejaVu Sans", "Arial", "Liberation Sans"),
+    "Times New Roman": ("STIXGeneral", "Liberation Serif", "DejaVu Serif"),
+    "Georgia": ("Times New Roman", "STIXGeneral", "DejaVu Serif"),
+    "Liberation Sans": ("Arial", "Helvetica", "DejaVu Sans"),
+    "Liberation Sans Narrow": ("Arial Narrow", "Liberation Sans", "Arial", "DejaVu Sans"),
+    "Liberation Serif": ("Times New Roman", "STIXGeneral", "DejaVu Serif"),
+}
+
+
+def resolve_colorbar_font(requested: str) -> str:
+    """Resolve ``requested`` to an installed Matplotlib font family with graceful fallbacks."""
+    _ensure_bundled_fonts_registered()
+    name = (requested or "Nunito").strip()
+    try:
+        from matplotlib import font_manager
+
+        installed = {
+            f.name.lower(): f.name for f in font_manager.fontManager.ttflist
+        }
+        candidates = (name, *_COLORBAR_FONT_FALLBACKS.get(name, ()), "DejaVu Sans")
+        for cand in candidates:
+            hit = installed.get(cand.lower())
+            if hit is not None:
+                return hit
+    except Exception:
+        pass
+    return name
 COLORBAR_FONT_STYLES: Tuple[str, ...] = ("bold", "normal")
-COLORBAR_EXTENSIONS: Tuple[str, ...] = (".tif", ".png", ".pdf", ".svg")
+COLORBAR_EXTENSIONS: Tuple[str, ...] = (".pdf", ".png", ".tif", ".svg")
 COLORBAR_RESOLUTIONS: Tuple[int, ...] = (150, 300, 600)
+
+
+def default_colorbar_figsize(colorbar_type: str) -> float:
+    """Return the fixed figure size (inches) for ``colorbar_type``."""
+    ctype = (colorbar_type or "horizontal").strip().lower()
+    if ctype == "polar180":
+        return 2.5
+    if ctype == "polar90":
+        return 1.5
+    return 5.0
+
+
+def default_colorbar_ticks(variable: str, colorbar_type: str) -> int:
+    """Return the default tick count for ``(variable, colorbar_type)``."""
+    ctype = (colorbar_type or "horizontal").strip().lower()
+    if ctype == "polar90":
+        return 3
+    if ctype == "polar180":
+        return 5
+    if variable == "Psi":
+        return 8
+    if variable == "Eta":
+        return 7
+    if variable.startswith("Rho"):
+        return 10
+    if variable == "S2":
+        return 6
+    if variable in ("S4", "S_SHG"):
+        return 5
+    return 10
 
 
 @dataclass(frozen=True)
@@ -141,16 +217,23 @@ class ColorbarSpec:
     colorbar_type: str = "horizontal"
     color: str = "black"
     label_side: str = "bottom"
+    tick_type: str = "ticks inwards"
     colorblind: bool = True
     nbr_ticks: int = 10
-    figsize: float = 5.0
-    aspect_ratio: int = 20
-    font_size: int = 12
+    figsize: Optional[float] = None
+    aspect_ratio: int = 15
+    font_size: int = 18
     font: str = "Nunito"
     font_style: str = "bold"
-    save_extension: str = ".tif"
+    save_extension: str = ".pdf"
     resolution: int = 150
     value_range: Optional[Tuple[float, float]] = None
+
+    def effective_figsize(self) -> float:
+        """Return explicit ``figsize`` override or the type-specific default."""
+        if self.figsize is not None:
+            return max(1.0, float(self.figsize))
+        return default_colorbar_figsize(self.colorbar_type)
 
     def allowed_bounds(self) -> Tuple[float, float]:
         """Return the physical ``(min_allowed, max_allowed)`` bounds for this variable/type."""
@@ -235,10 +318,16 @@ def build_colorbar_figure(
         )
 
     nbr_ticks = max(2, int(spec.nbr_ticks))
-    figsize = max(1.0, float(spec.figsize))
+    figsize = spec.effective_figsize()
     aspect_input = max(1, int(spec.aspect_ratio))
     font_size = max(4, int(spec.font_size))
     label_side = (spec.label_side or "none").lower()
+    tick_type = (spec.tick_type or "ticks inwards").strip().lower()
+    if tick_type not in COLORBAR_TICK_TYPES:
+        raise ValueError(
+            f"Tick type {spec.tick_type!r} is not available. "
+            f"Expected one of {COLORBAR_TICK_TYPES}."
+        )
 
     cmap_token = info.colormaps[1] if spec.colorblind else info.colormaps[0]
     colormap = resolve_colormap(cmap_token)
@@ -256,7 +345,7 @@ def build_colorbar_figure(
     if preview_bg is None:
         preview_bg = "#1B1E24" if _is_light_color(spec.color) else "#FFFFFF"
 
-    _ensure_bundled_fonts_registered()
+    resolved_font = resolve_colorbar_font(spec.font)
 
     rc_overrides = {
         "axes.linewidth": 2.0,
@@ -264,8 +353,8 @@ def build_colorbar_figure(
         "xtick.labelsize": font_size,
         "ytick.labelsize": font_size,
         "axes.edgecolor": spec.color,
-        "font.family": spec.font,
-        "font.sans-serif": [spec.font, "DejaVu Sans"],
+        "font.family": resolved_font,
+        "font.sans-serif": [resolved_font, "DejaVu Sans"],
         "font.weight": spec.font_style,
     }
 
@@ -275,9 +364,8 @@ def build_colorbar_figure(
         if not spec.colorbar_type.startswith("polar"):
             ax = fig.add_subplot(111)
             ax.set_facecolor(preview_bg)
-            gradient = np.linspace(0.0, 1.0, 256)
+            gradient = np.linspace(0.0, 1.0, 1024)
             gradient_2d = np.vstack((gradient, gradient))
-            ax.tick_params("both", colors=spec.color, width=2, length=6, direction="in")
             for spine in ax.spines.values():
                 spine.set_edgecolor(spec.color)
                 spine.set_linewidth(2.0)
@@ -299,13 +387,50 @@ def build_colorbar_figure(
                     labelbottom=False,
                     labeltop=False,
                 )
-                ax.tick_params(axis="y", which="both", right=True, left=True)
-                ax.pcolormesh(
-                    np.linspace(0.0, 1.0, 2),
-                    np.linspace(0.0, 1.0, 256),
+                if tick_type == "no ticks":
+                    ax.tick_params(
+                        axis="y",
+                        which="both",
+                        left=False,
+                        right=False,
+                        length=0,
+                        pad=6,
+                        colors=spec.color,
+                    )
+                elif tick_type == "single tick outwards":
+                    out_left = label_side not in ("right", "none")
+                    ax.tick_params(
+                        axis="y",
+                        which="both",
+                        left=out_left,
+                        right=not out_left,
+                        colors=spec.color,
+                        width=2,
+                        length=6,
+                        direction="out",
+                        pad=6,
+                    )
+                else:
+                    ax.tick_params(
+                        axis="y",
+                        which="both",
+                        left=True,
+                        right=True,
+                        colors=spec.color,
+                        width=2,
+                        length=6,
+                        direction="in",
+                        pad=6,
+                    )
+                ax.imshow(
                     gradient_2d.T,
                     cmap=colormap,
-                    shading="auto",
+                    origin="lower",
+                    extent=(0.0, 1.0, 0.0, 1.0),
+                    aspect="auto",
+                    interpolation="bicubic",
+                    vmin=0.0,
+                    vmax=1.0,
                 )
                 ax.set_yticks(ticks_norm)
                 ax.set_yticklabels(
@@ -313,7 +438,7 @@ def build_colorbar_figure(
                     color=spec.color,
                     fontsize=font_size,
                     fontweight=spec.font_style,
-                    fontfamily=spec.font,
+                    fontfamily=resolved_font,
                 )
                 ax.set_xlim(0.0, 1.0)
                 ax.set_ylim(0.0, 1.0)
@@ -325,7 +450,41 @@ def build_colorbar_figure(
                     ax.tick_params(labeltop=False, labelbottom=False)
                 else:
                     ax.tick_params(labelbottom=True, labeltop=False)
-                ax.tick_params(axis="x", which="both", bottom=True, top=True)
+                if tick_type == "no ticks":
+                    ax.tick_params(
+                        axis="x",
+                        which="both",
+                        bottom=False,
+                        top=False,
+                        length=0,
+                        pad=6,
+                        colors=spec.color,
+                    )
+                elif tick_type == "single tick outwards":
+                    out_top = label_side == "top"
+                    ax.tick_params(
+                        axis="x",
+                        which="both",
+                        top=out_top,
+                        bottom=not out_top,
+                        colors=spec.color,
+                        width=2,
+                        length=6,
+                        direction="out",
+                        pad=6,
+                    )
+                else:
+                    ax.tick_params(
+                        axis="x",
+                        which="both",
+                        bottom=True,
+                        top=True,
+                        colors=spec.color,
+                        width=2,
+                        length=6,
+                        direction="in",
+                        pad=6,
+                    )
                 ax.tick_params(
                     axis="y",
                     which="both",
@@ -334,12 +493,15 @@ def build_colorbar_figure(
                     labelleft=False,
                     labelright=False,
                 )
-                ax.pcolormesh(
-                    np.linspace(0.0, 1.0, 256),
-                    np.linspace(0.0, 1.0, 2),
+                ax.imshow(
                     gradient_2d,
                     cmap=colormap,
-                    shading="auto",
+                    origin="lower",
+                    extent=(0.0, 1.0, 0.0, 1.0),
+                    aspect="auto",
+                    interpolation="bicubic",
+                    vmin=0.0,
+                    vmax=1.0,
                 )
                 ax.set_xticks(ticks_norm)
                 ax.set_xticklabels(
@@ -347,7 +509,7 @@ def build_colorbar_figure(
                     color=spec.color,
                     fontsize=font_size,
                     fontweight=spec.font_style,
-                    fontfamily=spec.font,
+                    fontfamily=resolved_font,
                 )
                 ax.set_xlim(0.0, 1.0)
                 ax.set_ylim(0.0, 1.0)
@@ -365,8 +527,8 @@ def build_colorbar_figure(
             theta_min_rad = np.deg2rad(var_range[0])
             theta_max_rad = np.deg2rad(var_range[1])
             theta_grid, r_grid = np.meshgrid(
-                np.linspace(theta_min_rad, theta_max_rad, 360),
-                np.linspace(0.0, outer_radius, 32),
+                np.linspace(theta_min_rad, theta_max_rad, 720),
+                np.linspace(0.0, outer_radius, 64),
             )
             color_vmin = (
                 0.0
@@ -385,7 +547,8 @@ def build_colorbar_figure(
                 cmap=colormap,
                 vmin=color_vmin,
                 vmax=color_vmax,
-                shading="auto",
+                shading="gouraud",
+                rasterized=True,
             )
             ax.set_rticks([])
             ax.set_rorigin(rorigin)
@@ -406,20 +569,32 @@ def build_colorbar_figure(
             for txt in text_labels:
                 txt.set_fontsize(font_size)
                 txt.set_fontweight(spec.font_style)
-                txt.set_fontfamily(spec.font)
+                txt.set_fontfamily(resolved_font)
             ax.grid(False)
             for spine in ax.spines.values():
                 spine.set_edgecolor(spec.color)
                 spine.set_linewidth(2.0)
 
-            for angle_rad in np.deg2rad(ticks_raw):
-                ax.plot(
-                    [angle_rad, angle_rad],
-                    [outer_radius, outer_radius - 5.0],
-                    lw=2.0,
-                    color=spec.color,
-                )
-                ax.plot([angle_rad, angle_rad], [0.0, 5.0], lw=2.0, color=spec.color)
+            if tick_type == "ticks inwards":
+                for angle_rad in np.deg2rad(ticks_raw):
+                    ax.plot(
+                        [angle_rad, angle_rad],
+                        [outer_radius, outer_radius - 5.0],
+                        lw=2.0,
+                        color=spec.color,
+                    )
+                    ax.plot([angle_rad, angle_rad], [0.0, 5.0], lw=2.0, color=spec.color)
+            elif tick_type == "single tick outwards":
+                ax.tick_params(axis="x", pad=8)
+                for angle_rad in np.deg2rad(ticks_raw):
+                    ax.plot(
+                        [angle_rad, angle_rad],
+                        [outer_radius, outer_radius + 3.5],
+                        lw=2.0,
+                        color=spec.color,
+                        clip_on=False,
+                        zorder=5,
+                    )
             ax.set_rmax(outer_radius)
 
         try:
@@ -451,9 +626,12 @@ def save_colorbar_figure(
             fig.patch.set_alpha(0.0)
             for ax in fig.axes:
                 ax.patch.set_alpha(0.0)
+        effective_dpi = max(36, int(dpi))
+        if dest.suffix.lower() in (".pdf", ".svg"):
+            effective_dpi = max(600, effective_dpi)
         fig.savefig(
             dest,
-            dpi=max(36, int(dpi)),
+            dpi=effective_dpi,
             transparent=transparent,
             bbox_inches="tight",
         )

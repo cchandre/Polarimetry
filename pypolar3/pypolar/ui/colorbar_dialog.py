@@ -38,9 +38,12 @@ from pypolar.plotting.colorbar import (
     COLORBAR_FONTS,
     COLORBAR_LABEL_SIDES,
     COLORBAR_RESOLUTIONS,
+    COLORBAR_TICK_TYPES,
     COLORBAR_VARIABLES,
     ColorbarSpec,
     build_colorbar_figure,
+    default_colorbar_figsize,
+    default_colorbar_ticks,
     save_colorbar_figure,
 )
 from pypolar.plotting.toolbar import PyPOLARCanvasWidget
@@ -207,8 +210,8 @@ class ColorbarDialog(QDialog):
         self.setWindowTitle("PyPOLAR Colorbar Generator")
         install_close_shortcut(self)
         self.setWindowFlag(Qt.WindowType.Window, True)
-        self.setMinimumWidth(620)
-        self.setMinimumHeight(380)
+        self.setMinimumWidth(720)
+        self.setMinimumHeight(460)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 10, 12, 10)
@@ -331,17 +334,17 @@ class ColorbarDialog(QDialog):
         self.ticks_spin.setToolTip("Number of evenly spaced ticks along the colorbar")
         layout_form.addRow("Number of ticks:", self.ticks_spin)
 
-        self.figsize_spin = QDoubleSpinBox(layout_card)
-        self.figsize_spin.setRange(1.5, 20.0)
-        self.figsize_spin.setDecimals(1)
-        self.figsize_spin.setSingleStep(0.5)
-        self.figsize_spin.setValue(5.0)
-        self.figsize_spin.setToolTip("Figure width and height in inches")
-        layout_form.addRow("Figure size (in):", self.figsize_spin)
+        self.tick_type_combo = QComboBox(layout_card)
+        self.tick_type_combo.addItems(list(COLORBAR_TICK_TYPES))
+        self.tick_type_combo.setCurrentText("ticks inwards")
+        self.tick_type_combo.setToolTip(
+            "Tick style along the colorbar ('single tick outwards' points toward the tick labels)"
+        )
+        layout_form.addRow("Tick type:", self.tick_type_combo)
 
         self.aspect_spin = QSpinBox(layout_card)
         self.aspect_spin.setRange(1, 100)
-        self.aspect_spin.setValue(20)
+        self.aspect_spin.setValue(15)
         self.aspect_spin.setToolTip(
             "Length-to-thickness ratio for linear colorbars (unused for polar arcs)"
         )
@@ -372,7 +375,7 @@ class ColorbarDialog(QDialog):
 
         self.font_size_spin = QSpinBox(typo_card)
         self.font_size_spin.setRange(6, 48)
-        self.font_size_spin.setValue(12)
+        self.font_size_spin.setValue(18)
         left_form.addRow("Font size (pt):", self.font_size_spin)
 
         right_form = QFormLayout()
@@ -380,7 +383,7 @@ class ColorbarDialog(QDialog):
         right_form.setVerticalSpacing(5)
         self.extension_combo = QComboBox(typo_card)
         self.extension_combo.addItems(list(COLORBAR_EXTENSIONS))
-        self.extension_combo.setCurrentText(".tif")
+        self.extension_combo.setCurrentText(".pdf")
         self.extension_combo.setToolTip("Default file format when saving colorbars")
         right_form.addRow("Save format:", self.extension_combo)
 
@@ -402,7 +405,7 @@ class ColorbarDialog(QDialog):
         grid.setColumnStretch(1, 1)
         content_layout.addLayout(grid)
 
-        # --- Card 4: Live Preview (compact height with minimal vertical whitespace) ---
+        # --- Card 4: Live Preview (sized so all tick labels stay visible) ---
         self.preview_info_label = QLabel("", content)
         self.preview_info_label.setObjectName("MutedLabel")
         preview_card = _compact_card(
@@ -410,9 +413,9 @@ class ColorbarDialog(QDialog):
         )
         self.preview_frame = QFrame(preview_card)
         self.preview_frame.setObjectName("ColorbarPreviewFrame")
-        self.preview_frame.setFixedHeight(104)
+        self.preview_frame.setMinimumHeight(160)
         self.preview_frame.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
         self._preview_layout = QVBoxLayout(self.preview_frame)
         self._preview_layout.setContentsMargins(0, 0, 0, 0)
@@ -424,8 +427,8 @@ class ColorbarDialog(QDialog):
         self.preview_error_label.setWordWrap(True)
         self.preview_error_label.setVisible(False)
         self._preview_layout.addWidget(self.preview_error_label)
-        preview_card.body_layout.addWidget(self.preview_frame)
-        content_layout.addWidget(preview_card)
+        preview_card.body_layout.addWidget(self.preview_frame, stretch=1)
+        content_layout.addWidget(preview_card, stretch=1)
 
         scroll.setWidget(content)
         root.addWidget(scroll, stretch=1)
@@ -469,7 +472,6 @@ class ColorbarDialog(QDialog):
             self.vmin_spin,
             self.vmax_spin,
             self.ticks_spin,
-            self.figsize_spin,
             self.aspect_spin,
             self.font_size_spin,
         ):
@@ -480,6 +482,7 @@ class ColorbarDialog(QDialog):
         for combo in (
             self.color_combo,
             self.label_side_combo,
+            self.tick_type_combo,
             self.font_combo,
             self.font_style_combo,
             self.resolution_combo,
@@ -492,10 +495,14 @@ class ColorbarDialog(QDialog):
         apply_uniform_icon_spacing(self)
         self.refresh_preview()
 
-        # Fit comfortably on small screens without overflowing available screen height
+        # Fit comfortably with generous room for Live Preview labels without overflowing small screens
         content_hint = content.sizeHint()
-        desired_w = max(self.minimumWidth(), content_hint.width() + 28)
-        desired_h = content_hint.height() + btn_row.sizeHint().height() + 32
+        desired_w = max(760, self.minimumWidth(), content_hint.width() + 40)
+        desired_h = max(
+            640,
+            self.minimumHeight(),
+            content_hint.height() + btn_row.sizeHint().height() + 40,
+        )
         screen = self.screen() or QGuiApplication.primaryScreen()
         if screen is not None:
             avail = screen.availableGeometry()
@@ -608,6 +615,10 @@ class ColorbarDialog(QDialog):
             )
             spin.blockSignals(False)
 
+        self.ticks_spin.blockSignals(True)
+        self.ticks_spin.setValue(default_colorbar_ticks(variable, cbar_type))
+        self.ticks_spin.blockSignals(False)
+
         # Keep label side aligned with orientation when switching vertical <-> horizontal
         current_side = self.label_side_combo.currentText()
         if cbar_type == "vertical" and current_side in ("bottom", "top"):
@@ -661,11 +672,11 @@ class ColorbarDialog(QDialog):
 
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", UserWarning)
-                    if not spec.colorbar_type.startswith("polar"):
-                        fig.set_size_inches(5.4, 1.0, forward=False)
-                    else:
-                        fig.set_size_inches(2.4, 1.05, forward=False)
-                    fig.tight_layout(pad=0.15)
+                    fig_dpi = float(fig.get_dpi() or 100.0)
+                    preview_w = max(6.8, self.preview_frame.width() / fig_dpi)
+                    preview_h = max(1.55, self.preview_frame.height() / fig_dpi)
+                    fig.set_size_inches(preview_w, preview_h, forward=False)
+                    fig.tight_layout(pad=0.35)
             except Exception:
                 pass
         except Exception as exc:
@@ -716,14 +727,14 @@ class ColorbarDialog(QDialog):
         self._last_theme_default_color = _default_axis_text_color()
         self.color_combo.setCurrentText(self._last_theme_default_color)
         self.label_side_combo.setCurrentText("bottom")
+        self.tick_type_combo.setCurrentText("ticks inwards")
         self.colorblind_switch.setChecked(self._initial_colorblind)
-        self.ticks_spin.setValue(10)
-        self.figsize_spin.setValue(5.0)
-        self.aspect_spin.setValue(20)
+        self.ticks_spin.setValue(default_colorbar_ticks("Rho", "horizontal"))
+        self.aspect_spin.setValue(15)
         self.font_combo.setCurrentText("Nunito")
         self.font_style_combo.setCurrentText("bold")
-        self.font_size_spin.setValue(12)
-        self.extension_combo.setCurrentText(".tif")
+        self.font_size_spin.setValue(18)
+        self.extension_combo.setCurrentText(".pdf")
         self.resolution_combo.setCurrentText("150")
         self.refresh_preview()
 
@@ -741,14 +752,16 @@ class ColorbarDialog(QDialog):
         if vmax <= vmin:
             raise ValueError("Maximum value must be strictly greater than minimum value.")
 
+        cbar_type = self.type_combo.currentText()
         return ColorbarSpec(
             variable=self.variable_combo.currentText(),
-            colorbar_type=self.type_combo.currentText(),
+            colorbar_type=cbar_type,
             color=color_text,
             label_side=self.label_side_combo.currentText(),
+            tick_type=self.tick_type_combo.currentText(),
             colorblind=self.colorblind_switch.isChecked(),
             nbr_ticks=int(self.ticks_spin.value()),
-            figsize=float(self.figsize_spin.value()),
+            figsize=default_colorbar_figsize(cbar_type),
             aspect_ratio=int(self.aspect_spin.value()),
             font_size=int(self.font_size_spin.value()),
             font=self.font_combo.currentText(),

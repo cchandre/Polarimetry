@@ -11,9 +11,14 @@ import matplotlib as mpl
 from PIL import Image
 
 from pypolar.plotting.colorbar import (
+    COLORBAR_FONTS,
+    COLORBAR_TICK_TYPES,
     COLORBAR_VARIABLES,
     ColorbarSpec,
     build_colorbar_figure,
+    default_colorbar_figsize,
+    default_colorbar_ticks,
+    resolve_colorbar_font,
     save_colorbar_figure,
 )
 
@@ -120,23 +125,49 @@ class TestColorbarGenerator(unittest.TestCase):
         # Axis/text color defaults opposite to active theme (white in dark mode)
         self.assertEqual(dlg.color_combo.currentText(), "white")
         self.assertEqual(dlg.font_combo.currentText(), "Nunito")
+        combo_fonts = [dlg.font_combo.itemText(i) for i in range(dlg.font_combo.count())]
+        for bio_font in (
+            "Arial",
+            "Helvetica",
+            "Helvetica Neue",
+            "Calibri",
+            "Verdana",
+            "Times New Roman",
+            "Georgia",
+            "STIXGeneral",
+            "DejaVu Sans",
+            "DejaVu Serif",
+        ):
+            self.assertIn(bio_font, combo_fonts)
+            self.assertIn(bio_font, COLORBAR_FONTS)
+            self.assertTrue(bool(resolve_colorbar_font(bio_font)))
+        self.assertEqual(dlg.font_size_spin.value(), 18)
+        self.assertEqual(dlg.aspect_spin.value(), 15)
+        self.assertEqual(dlg.extension_combo.currentText(), ".pdf")
         self.assertEqual(dlg.ticks_spin.value(), 10)
+        self.assertFalse(hasattr(dlg, "figsize_spin"))
+        self.assertEqual(
+            [dlg.tick_type_combo.itemText(i) for i in range(dlg.tick_type_combo.count())],
+            list(COLORBAR_TICK_TYPES),
+        )
+        self.assertEqual(dlg.tick_type_combo.currentText(), "ticks inwards")
+        self.assertEqual(dlg.current_spec().effective_figsize(), 5.0)
         dlg.show()
         app.processEvents()
         for spin in (
             dlg.vmin_spin,
             dlg.vmax_spin,
             dlg.ticks_spin,
-            dlg.figsize_spin,
             dlg.aspect_spin,
             dlg.font_size_spin,
         ):
             self.assertGreaterEqual(spin.width(), 116)
             self.assertLessEqual(spin.width(), 124)
 
-        # Live preview renders on open with compact height and matches the active theme card background
-        self.assertLessEqual(dlg.preview_frame.height(), 110)
-        self.assertLessEqual(dlg.height(), 680)
+        # Live preview renders on open with enough space to show all labels and matches active theme card background
+        self.assertGreaterEqual(dlg.preview_frame.height(), 160)
+        self.assertGreaterEqual(dlg.width(), 720)
+        self.assertLessEqual(dlg.height(), 760)
         self.assertIsNotNone(dlg._preview_canvas)
         self.assertTrue(dlg.preview_error_label.isHidden())
         self.assertTrue(dlg.refresh_preview())
@@ -157,7 +188,7 @@ class TestColorbarGenerator(unittest.TestCase):
             ]
             self.assertTrue(tick_sizes)
             self.assertEqual(tick_sizes[0], float(pt))
-        dlg.font_size_spin.setValue(12)
+        dlg.font_size_spin.setValue(18)
         self.assertTrue(dlg.refresh_preview())
         apply_theme(app, theme_mode="light")
         dlg.apply_theme_palette()
@@ -177,10 +208,12 @@ class TestColorbarGenerator(unittest.TestCase):
         dlg.apply_theme_palette()
         self.assertEqual(dlg.color_combo.currentText(), "white")
 
-        # Switching to Psi restricts types to linear only and enforces [0, 180] bounds
+        # Switching to Psi restricts types to linear only, sets default ticks to 8, and enforces [0, 180] bounds
         dlg.variable_combo.setCurrentText("Psi")
         types_psi = [dlg.type_combo.itemText(i) for i in range(dlg.type_combo.count())]
         self.assertEqual(types_psi, ["vertical", "horizontal"])
+        self.assertEqual(dlg.ticks_spin.value(), 8)
+        self.assertEqual(dlg.current_spec().effective_figsize(), 5.0)
         self.assertEqual((dlg.vmin_spin.minimum(), dlg.vmin_spin.maximum()), (0.0, 180.0))
         self.assertEqual((dlg.vmax_spin.minimum(), dlg.vmax_spin.maximum()), (0.0, 180.0))
         self.assertEqual(dlg.vmin_spin.value(), 40.0)
@@ -235,12 +268,27 @@ class TestColorbarGenerator(unittest.TestCase):
         dlg.reset_defaults()
         self.assertTrue(dlg.preview_error_label.isHidden())
 
-        # Switching to Eta -> polar90 disables aspect ratio and sets [0, 90]
+        # Switching to Eta uses 7 ticks for horizontal/vertical, and 3 ticks + figsize=1.5 for polar90
         dlg.variable_combo.setCurrentText("Eta")
+        dlg.type_combo.setCurrentText("horizontal")
+        self.assertEqual(dlg.ticks_spin.value(), 7)
+        self.assertEqual(dlg.current_spec().effective_figsize(), 5.0)
+        dlg.type_combo.setCurrentText("vertical")
+        self.assertEqual(dlg.ticks_spin.value(), 7)
+        self.assertEqual(dlg.current_spec().effective_figsize(), 5.0)
         dlg.type_combo.setCurrentText("polar90")
         self.assertFalse(dlg.aspect_spin.isEnabled())
         self.assertEqual(dlg.vmin_spin.value(), 0.0)
         self.assertEqual(dlg.vmax_spin.value(), 90.0)
+        self.assertEqual(dlg.ticks_spin.value(), 3)
+        self.assertEqual(dlg.current_spec().effective_figsize(), 1.5)
+        self.assertTrue(dlg.refresh_preview())
+
+        # Switching to Rho -> polar180 sets 5 ticks and figsize=2.5
+        dlg.variable_combo.setCurrentText("Rho")
+        dlg.type_combo.setCurrentText("polar180")
+        self.assertEqual(dlg.ticks_spin.value(), 5)
+        self.assertEqual(dlg.current_spec().effective_figsize(), 2.5)
         self.assertTrue(dlg.refresh_preview())
 
         # Clicking outside the window deactivates active spinners and the Resolution (DPI) box
@@ -292,8 +340,100 @@ class TestColorbarGenerator(unittest.TestCase):
             # Rho_contour spans 0..180° in the colormap (so 90° is half-cycle, not wrapped to 0°)
             self.assertAlmostEqual(float(mesh.norm.vmin), 0.0, places=5)
             self.assertAlmostEqual(float(mesh.norm.vmax), math.pi, places=5)
+            self.assertTrue(mesh.get_rasterized())
         finally:
             plt.close(fig)
+
+    def test_tick_types_fixed_figsizes_default_ticks_and_smooth_rendering(self) -> None:
+        import matplotlib.pyplot as plt
+
+        # Automatic figsize & default tick rules
+        self.assertEqual(default_colorbar_figsize("horizontal"), 5.0)
+        self.assertEqual(default_colorbar_figsize("vertical"), 5.0)
+        self.assertEqual(default_colorbar_figsize("polar180"), 2.5)
+        self.assertEqual(default_colorbar_figsize("polar90"), 1.5)
+
+        self.assertEqual(default_colorbar_ticks("Rho", "horizontal"), 10)
+        self.assertEqual(default_colorbar_ticks("Rho", "vertical"), 10)
+        self.assertEqual(default_colorbar_ticks("Psi", "horizontal"), 8)
+        self.assertEqual(default_colorbar_ticks("Psi", "vertical"), 8)
+        self.assertEqual(default_colorbar_ticks("Eta", "horizontal"), 7)
+        self.assertEqual(default_colorbar_ticks("Eta", "vertical"), 7)
+        self.assertEqual(default_colorbar_ticks("Rho", "polar180"), 5)
+        self.assertEqual(default_colorbar_ticks("Eta", "polar90"), 3)
+
+        # Linear horizontal uses smooth high-res imshow (no discrete pcolormesh rectangles)
+        # and respects all 3 tick types (no ticks, ticks inwards, single tick outwards toward label)
+        for tick_type, label_side, expect_bottom, expect_top in (
+            ("no ticks", "bottom", False, False),
+            ("ticks inwards", "bottom", True, True),
+            ("single tick outwards", "bottom", True, False),
+            ("single tick outwards", "top", False, True),
+        ):
+            fig = build_colorbar_figure(
+                ColorbarSpec(
+                    variable="Rho",
+                    colorbar_type="horizontal",
+                    label_side=label_side,
+                    tick_type=tick_type,
+                )
+            )
+            try:
+                ax = fig.axes[0]
+                self.assertEqual(len(ax.images), 1)
+                self.assertEqual(len(ax.collections), 0)
+                self.assertEqual(tuple(fig.get_size_inches()), (5.0, 5.0))
+                tick_obj = ax.xaxis.get_major_ticks()[0]
+                self.assertEqual(tick_obj.tick1line.get_visible(), expect_bottom)
+                self.assertEqual(tick_obj.tick2line.get_visible(), expect_top)
+            finally:
+                plt.close(fig)
+
+        # Linear vertical single tick outwards points toward left or right label
+        for label_side, expect_left, expect_right in (
+            ("left", True, False),
+            ("right", False, True),
+        ):
+            fig = build_colorbar_figure(
+                ColorbarSpec(
+                    variable="Psi",
+                    colorbar_type="vertical",
+                    label_side=label_side,
+                    tick_type="single tick outwards",
+                    nbr_ticks=8,
+                )
+            )
+            try:
+                ax = fig.axes[0]
+                self.assertEqual(len(ax.images), 1)
+                tick_obj = ax.yaxis.get_major_ticks()[0]
+                self.assertEqual(tick_obj.tick1line.get_visible(), expect_left)
+                self.assertEqual(tick_obj.tick2line.get_visible(), expect_right)
+            finally:
+                plt.close(fig)
+
+        # Polar tick types: 0 lines (no ticks), 2*N lines (ticks inwards), N outward lines (single tick outwards)
+        for tick_type, expected_lines in (
+            ("no ticks", 0),
+            ("ticks inwards", 10),
+            ("single tick outwards", 5),
+        ):
+            fig = build_colorbar_figure(
+                ColorbarSpec(
+                    variable="Rho",
+                    colorbar_type="polar180",
+                    nbr_ticks=5,
+                    tick_type=tick_type,
+                )
+            )
+            try:
+                ax = fig.axes[0]
+                self.assertEqual(tuple(fig.get_size_inches()), (2.5, 2.5))
+                self.assertEqual(len(ax.lines), expected_lines)
+                if tick_type == "single tick outwards":
+                    self.assertGreater(float(max(ax.lines[0].get_ydata())), 20.0)
+            finally:
+                plt.close(fig)
 
 
 if __name__ == "__main__":
