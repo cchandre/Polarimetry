@@ -22,7 +22,11 @@ from pypolar.core.analysis import get_slice_roi
 from pypolar.core.math_utils import angle_edge, image_axis_limits, rotate_points
 from pypolar.core.models import COLORWHEEL_TOKEN, DataStack, Variable, resolve_colormap
 from pypolar.io.pyfig import PyfigSpec, plot_options_to_dict
-from pypolar.io.writers import save_figure, save_imagej_composite_tif
+from pypolar.io.writers import (
+    normalize_figure_extension,
+    save_figure,
+    save_imagej_composite_tif,
+)
 from pypolar.plotting.links import FigureLinkManager
 from pypolar.theme import DEFAULT_FONTSIZE, HEADER_FONTSIZE, ORANGE, get_palette
 
@@ -763,15 +767,16 @@ def plot_composite(
         )
 
         if save_to_disk:
-            if options.figure_extension == ".tif (ImageJ)":
+            if options.figure_extension.strip().lower() == ".tif (imagej)":
                 save_imagej_composite_tif(
                     datastack, var, colorblind=options.colorblind
                 )
             else:
+                ext = normalize_figure_extension(options.figure_extension)
                 out_file = datastack.file.with_name(
-                    f"{datastack.stem}_{var.name}Composite{options.figure_extension}"
+                    f"{datastack.stem}_{var.name}Composite{ext}"
                 )
-                save_figure(fig, out_file, options.figure_extension)
+                save_figure(fig, out_file, ext)
 
         if show_ui and link_manager is not None:
             link_manager.register(
@@ -858,10 +863,11 @@ def plot_sticks(
         )
 
         if save_to_disk:
+            ext = normalize_figure_extension(options.figure_extension)
             out_file = datastack.file.with_name(
-                f"{datastack.stem}_{var.name}_Sticks{options.figure_extension}"
+                f"{datastack.stem}_{var.name}_Sticks{ext}"
             )
-            save_figure(fig, out_file, options.figure_extension)
+            save_figure(fig, out_file, ext)
 
         if show_ui and link_manager is not None:
             link_manager.register(
@@ -936,13 +942,14 @@ def plot_histogram(
             )
 
             if save_to_disk:
+                ext = normalize_figure_extension(options.figure_extension)
                 roi_suffix = f"_perROI_{roi['indx']}" if roi is not None else ""
                 histo_tag = "(0-90)" if htype == "polar3" else ""
                 out_file = datastack.file.with_name(
                     f"{datastack.stem}_Histo{histo_tag}{var.name}"
-                    f"{roi_suffix}{options.figure_extension}"
+                    f"{roi_suffix}{ext}"
                 )
-                save_figure(fig, out_file, options.figure_extension)
+                save_figure(fig, out_file, ext)
 
             if use_docked:
                 docked_figs.append((fig, title))
@@ -1033,10 +1040,11 @@ def plot_intensity(
         )
 
         if save_to_disk:
+            ext = normalize_figure_extension(options.figure_extension)
             out_file = datastack.file.with_name(
-                f"{datastack.stem}_Intensity{options.figure_extension}"
+                f"{datastack.stem}_Intensity{ext}"
             )
-            save_figure(fig, out_file, options.figure_extension)
+            save_figure(fig, out_file, ext)
 
         if show_ui and link_manager is not None:
             link_manager.register(

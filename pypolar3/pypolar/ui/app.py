@@ -140,6 +140,7 @@ from pypolar.io.readers import (
 from pypolar.io.writers import (
     merge_csv_files,
     merge_mat_files,
+    normalize_figure_extension,
     save_figure,
     save_mask_png,
     save_registration,
@@ -8279,12 +8280,13 @@ class Polarimetry(EdgeDetectionMixin, FigureActionsMixin, LiveFitMixin, QMainWin
                         )
                         apply_figure_theme(fig, self.theme_mode)
                         if self.save_checks[2].isChecked():
+                            ext = normalize_figure_extension(opts.figure_extension)
                             suffix = "(0-90)" if htype == "polar3" else ""
                             out_path = (
                                 folder
-                                / f"{folder.stem}_ConcatHisto{suffix}{var_obj.name}{opts.figure_extension}"
+                                / f"{folder.stem}_ConcatHisto{suffix}{var_obj.name}{ext}"
                             )
-                            save_figure(fig, out_path, opts.figure_extension)
+                            save_figure(fig, out_path, ext)
                     finally:
                         if not self.show_checks[2].isChecked():
                             plt.close(fig)

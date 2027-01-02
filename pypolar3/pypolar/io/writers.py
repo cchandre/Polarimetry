@@ -206,14 +206,29 @@ def save_registration(registration: Dict[str, Any], file: Path) -> None:
     _atomic_write_bytes(out_path, zip_buf.getvalue(), prefix=".pyreg_tmp_")
 
 
+def normalize_figure_extension(extension: str) -> str:
+    """Normalize a UI/CLI figure export extension to an actual file suffix.
+
+    Maps ``'.tif (ImageJ)'`` to ``'.tif'`` for non-composite Matplotlib figures
+    (Composite figures handle ``'.tif (ImageJ)'`` separately via
+    :func:`save_imagej_composite_tif`).
+    """
+    ext = (extension or "").strip().lower()
+    if ext in (".tif (imagej)", "tif (imagej)"):
+        return ".tif"
+    if ext and not ext.startswith("."):
+        ext = f".{ext}"
+    return ext
+
+
 def save_figure(fig: Any, file: Path, extension: str) -> None:
     """Save a Matplotlib figure as an image/PDF or a portable ``.pyfig`` archive."""
     from pypolar.io.pyfig import save_pyfig
 
     file = Path(file)
-    ext = extension.strip().lower()
-    if ext and not ext.startswith("."):
-        ext = f".{ext}"
+    ext = normalize_figure_extension(extension)
+    if file.name.lower().endswith(".tif (imagej)"):
+        file = file.with_name(file.name[: -len(".tif (imagej)")] + ".tif")
     if ext in (".pdf", ".png", ".jpeg", ".jpg", ".tif", ".tiff", ".svg"):
         fig.savefig(file, bbox_inches="tight")
     elif ext == ".pyfig":

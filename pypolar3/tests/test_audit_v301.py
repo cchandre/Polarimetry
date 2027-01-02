@@ -1530,6 +1530,57 @@ class TestButtonActionsAudit(unittest.TestCase):
             self.assertIn('href="#page-tutorial-1"', html_doc)
             self.assertEqual(html_doc.count("<ol"), html_doc.count("</ol>"))
 
+    def test_tif_imagej_figure_export_handles_all_figure_types_without_error(self) -> None:
+        from pypolar.io.writers import normalize_figure_extension, save_figure
+        from pypolar.plotting.figures import (
+            plot_composite,
+            plot_histogram,
+            plot_intensity,
+            plot_sticks,
+        )
+
+        self.assertEqual(normalize_figure_extension(".tif (ImageJ)"), ".tif")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tif = _make_shg_stack_file(root / "ij_sample.tif", size=16)
+            st = load_tiff_stack(tif)
+            st.intensity = st.get_intensity(dark=0.0)
+            ds = DataStack(st)
+            ds.method = "SHG"
+            mask = np.ones((st.height, st.width), dtype=bool)
+            compute_fields(st.values, ds, mask, method="SHG")
+            roi_map = np.ones((st.height, st.width), dtype=int)
+
+            opts = PlotOptions(figsize=(4.0, 4.0), figure_extension=".tif (ImageJ)")
+            rho = ds.get_var("Rho")
+            assert rho is not None
+
+            plot_composite(rho, ds, 0.0, 180.0, opts, show_ui=False, save_to_disk=True)
+            plot_sticks(rho, ds, 0.0, 180.0, opts, show_ui=False, save_to_disk=True)
+            plot_histogram(
+                rho, ds, roi_map, 0.0, 180.0, opts, show_ui=False, save_to_disk=True
+            )
+            plot_intensity(ds, opts, show_ui=False, save_to_disk=True)
+
+            # Composite saves 2-channel ImageJ TIFF; other figure types save standard .tif
+            ij_comp = root / "ij_sample_RhoComposite_ImageJ.tif"
+            self.assertTrue(ij_comp.is_file())
+            self.assertEqual(tifffile.imread(ij_comp).shape, (2, 16, 16))
+            self.assertTrue((root / "ij_sample_Rho_Sticks.tif").is_file())
+            self.assertTrue((root / "ij_sample_HistoRho.tif").is_file())
+            self.assertTrue((root / "ij_sample_Intensity.tif").is_file())
+
+            # Direct save_figure call with '.tif (ImageJ)' also normalizes filename & extension cleanly
+            fig, ax = plt.subplots()
+            try:
+                ax.plot([0, 1], [0, 1])
+                save_figure(fig, root / "direct.tif (ImageJ)", ".tif (ImageJ)")
+                self.assertTrue((root / "direct.tif").is_file())
+                self.assertFalse((root / "direct.tif (ImageJ)").exists())
+            finally:
+                plt.close(fig)
+
 
 if __name__ == "__main__":
     unittest.main()
